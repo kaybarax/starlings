@@ -63,7 +63,7 @@ class AuthorityContractTests(unittest.TestCase):
             "policy.trust", "signer.initialize", "signer.rotate", "authority.upgrade",
             "state.restore", "authority.import", "provenance.baseline.set",
             "history.accept_out_of_band", "authority.discard", "deputy.claim.approve",
-            "authority.protection.configure", "role.grant",
+            "authority.protection.configure", "role.grant", "authority.mode.configure",
         }
         self.assertTrue(uid_zero.issubset(rows))
         self.assertTrue(all(rows[name] == "uid-0" for name in uid_zero))
@@ -133,6 +133,39 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertNotIn("uid", rules["cooperative"])
         self.assertIn("within each mode", rules["parity"])
 
+    def test_service_mode_is_server_bound_and_not_client_selectable(self):
+        methods = {v["properties"]["method"]["const"]: v for v in self.api["oneOf"]}
+        for name, variant in methods.items():
+            if name == "authority.mode.configure":
+                continue
+            self.assertNotIn("serviceMode", variant["properties"])
+            self.assertNotIn("mode", variant["properties"])
+            self.assertNotIn("deploymentMode", variant["properties"])
+            params = variant["properties"].get("params", {}).get("properties", {})
+            self.assertNotIn("serviceMode", params)
+            self.assertNotIn("mode", params)
+            self.assertNotIn("deploymentMode", params)
+        handshake = self.api["$defs"]["HandshakeParams"]
+        self.assertNotIn("serviceMode", handshake["properties"])
+        self.assertNotIn("deploymentMode", handshake["properties"])
+        self.assertNotIn("desiredCapabilities", handshake["properties"])
+        self.assertEqual(methods["authority.mode.configure"]["properties"]["params"]["properties"]["arguments"]["$ref"], "#/$defs/modeConfiguration")
+        mode_row = next(row for row in self.matrix["operations"] if row["method"] == "authority.mode.configure")
+        self.assertEqual(mode_row["authority"], "uid-0")
+        self.assertIn("enforced-context-only", mode_row["availability"])
+        self.assertIn("legacy_compat_default", self.matrix["modeBinding"]["legacyBootstrap"]["modeSource"])
+        config = self.api["$defs"]["DeploymentModeConfiguration"]
+        self.assertIn("legacy_compat_default", config["properties"]["modeSource"]["enum"])
+        self.assertIn("modeGeneration", self.api["$defs"]["AuthorityEvaluation"]["required"])
+        self.assertIn("modeConfigurationDigest", self.api["$defs"]["AuthorityEvaluation"]["required"])
+        self.assertIn("fails closed", self.matrix["modeBinding"]["enforcedStartup"])
+        self.assertIn("root-owned", self.matrix["modeBinding"]["enforcedStartup"])
+        self.assertIn("not tamper-resistant", self.matrix["modeBinding"]["cooperativeConfig"])
+        self.assertEqual(self.matrix["modeBinding"]["requestContextIncludes"], ["deploymentMode", "modeGeneration", "modeConfigurationDigest"])
+        self.assertIn("modeConfigurationDigest", self.api["$defs"]["Capabilities"]["required"])
+        self.assertEqual(self.api["$defs"]["DeploymentModeConfiguration"]["allOf"][0]["then"]["properties"]["deploymentMode"]["const"], "cooperative")
+        self.assertIn("configDigest", self.api["$defs"]["DeploymentModeConfiguration"]["required"])
+
     def test_uid_zero_audit_has_distinct_mode_shapes(self):
         evaluation = self.api["$defs"]["AuthorityEvaluation"]
         self.assertTrue({"rule", "mode", "requiredAuthority", "result", "identitySource"}.issubset(evaluation["required"]))
@@ -142,7 +175,19 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertIn("peerUid", cooperative_rule["then"]["not"]["required"])
         enforced_rule = next(rule for rule in evaluation["allOf"] if rule["if"]["properties"]["mode"]["const"] == "enforced")
         self.assertIn("peerUid", enforced_rule["then"]["required"])
-        self.assertEqual(enforced_rule["then"]["properties"]["peerUid"]["const"], 0)
+        observed_uid = enforced_rule["then"]["properties"]["peerUid"]
+        self.assertEqual(observed_uid, {"type": "integer", "minimum": 0})
+        outcomes = {rule["if"]["properties"]["result"]["const"]: rule for rule in enforced_rule["then"]["allOf"]}
+        allowed_uid = outcomes["authorized_enforced"]["then"]["properties"]["peerUid"]["const"]
+        denied_uid = outcomes["denied_enforced"]["then"]["properties"]["peerUid"]
+        denied_peer = {"mode": "enforced", "requiredAuthority": "uid-0", "result": "denied_enforced", "identitySource": "kernel-peer-uid", "peerUid": 501, "modeGeneration": "17", "modeConfigurationDigest": "sha256:cfg"}
+        self.assertGreaterEqual(denied_peer["peerUid"], observed_uid["minimum"])
+        self.assertEqual(denied_uid, observed_uid)
+        self.assertEqual(allowed_uid, 0)
+        self.assertNotEqual(denied_peer["peerUid"], allowed_uid)
+        allowed_nonzero = denied_peer.copy()
+        allowed_nonzero["result"] = "authorized_enforced"
+        self.assertNotEqual(allowed_nonzero["peerUid"], allowed_uid)  # Fails the authorized result's schema const.
         self.assertIn("authorityEvaluations", self.api["$defs"]["AuditRecord"]["required"])
 
     def test_candidate_and_independent_approval_arguments_bind_exactly(self):
@@ -166,6 +211,11 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(set(result["required"]), {"apiVersion", "schemaId", "data"})
         self.assertEqual(result["properties"]["apiVersion"]["const"], "1.0")
         self.assertEqual(result["properties"]["schemaId"]["const"], "urn:starlings:authority-api:1")
+        handshake_result = self.api["$defs"]["HandshakeResult"]
+        self.assertIn("serviceMode", handshake_result["required"])
+        self.assertIn("modeGeneration", handshake_result["required"])
+        self.assertIn("modeConfigurationDigest", handshake_result["required"])
+        self.assertEqual(handshake_result["properties"]["serviceMode"]["enum"], ["cooperative", "enforced"])
         self.assertEqual(self.api["$defs"]["HandshakeError"]["properties"]["code"]["const"], "incompatible_version")
 
     def test_errors_have_stable_codes_and_remediation_fields(self):

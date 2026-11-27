@@ -3099,6 +3099,67 @@
           }
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "schemaId",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        },
+        "method": {
+          "const": "authority.mode.configure"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "idempotencyKey",
+            "expected",
+            "arguments"
+          ],
+          "properties": {
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128
+            },
+            "expected": {
+              "$ref": "#/$defs/ExpectedFence",
+              "required": [
+                "resourceVersion"
+              ]
+            },
+            "arguments": {
+              "$ref": "#/$defs/modeConfiguration"
+            },
+            "delegationToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -3163,19 +3224,14 @@
       "additionalProperties": false,
       "required": [
         "apiVersion",
-        "mode",
+        "serviceMode",
         "capabilityIds",
-        "unsupported"
+        "unsupported",
+        "modeConfigurationDigest"
       ],
       "properties": {
         "apiVersion": {
           "const": "1.0"
-        },
-        "mode": {
-          "enum": [
-            "cooperative",
-            "enforced"
-          ]
         },
         "capabilityIds": {
           "type": "array",
@@ -3192,6 +3248,20 @@
             "minLength": 1
           },
           "uniqueItems": true
+        },
+        "serviceMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "modeGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeConfigurationDigest": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -4718,7 +4788,10 @@
         "supportedMinorRange",
         "selectedMinor",
         "capabilityIds",
-        "schemaIds"
+        "schemaIds",
+        "serviceMode",
+        "modeGeneration",
+        "modeConfigurationDigest"
       ],
       "properties": {
         "apiMajor": {
@@ -4759,6 +4832,20 @@
             "minLength": 1
           },
           "uniqueItems": true
+        },
+        "serviceMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "modeGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeConfigurationDigest": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -5023,7 +5110,9 @@
         "mode",
         "requiredAuthority",
         "result",
-        "identitySource"
+        "identitySource",
+        "modeGeneration",
+        "modeConfigurationDigest"
       ],
       "properties": {
         "rule": {
@@ -5071,6 +5160,14 @@
         "peerUid": {
           "type": "integer",
           "minimum": 0
+        },
+        "modeGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeConfigurationDigest": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "allOf": [
@@ -5132,11 +5229,56 @@
                 "const": "kernel-peer-uid"
               },
               "peerUid": {
-                "const": 0
+                "type": "integer",
+                "minimum": 0
               }
             },
             "required": [
               "peerUid"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "result": {
+                      "const": "authorized_enforced"
+                    }
+                  },
+                  "required": [
+                    "result"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "peerUid": {
+                      "const": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "result": {
+                      "const": "denied_enforced"
+                    }
+                  },
+                  "required": [
+                    "result"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "peerUid"
+                  ],
+                  "properties": {
+                    "peerUid": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
             ]
           }
         }
@@ -5177,6 +5319,115 @@
           "default": false
         }
       }
+    },
+    "modeConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deploymentMode",
+        "expectedGeneration",
+        "reviewRef",
+        "reason"
+      ],
+      "properties": {
+        "deploymentMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "expectedGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "DeploymentModeConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deploymentMode",
+        "generation",
+        "modeSource",
+        "configDigest"
+      ],
+      "properties": {
+        "deploymentMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "generation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeSource": {
+          "enum": [
+            "legacy_compat_default",
+            "reviewed_admin_change",
+            "reviewed_root_install"
+          ]
+        },
+        "reviewRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "configDigest": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "modeSource": {
+                "const": "legacy_compat_default"
+              }
+            },
+            "required": [
+              "modeSource"
+            ]
+          },
+          "then": {
+            "properties": {
+              "deploymentMode": {
+                "const": "cooperative"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "modeSource": {
+                "enum": [
+                  "reviewed_admin_change",
+                  "reviewed_root_install"
+                ]
+              }
+            },
+            "required": [
+              "modeSource"
+            ]
+          },
+          "then": {
+            "required": [
+              "reviewRef",
+              "configDigest"
+            ]
+          }
+        }
+      ]
     }
   },
   "readOnlyMethods": [

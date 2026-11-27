@@ -54,6 +54,13 @@
       "requestSchema": "admin"
     },
     {
+      "method": "authority.mode.configure",
+      "authority": "uid-0",
+      "rationale": "Changes trusted deployment configuration only through a reviewed administrative operation; it applies after controlled restart and never changes the active request context. Initial cooperative-to-enforced migration uses the reviewed root-owned install/configuration path.",
+      "requestSchema": "modeConfiguration",
+      "availability": "enforced-context-only; config applies after controlled restart"
+    },
+    {
       "method": "authority.protection.configure",
       "authority": "uid-0",
       "rationale": "Changing protected-ref coverage or hook enforcement is a boundary change.",
@@ -296,14 +303,37 @@
   ],
   "modeRules": {
     "enforced": {
-      "uid-0": "Require kernel-authenticated peer UID 0. Principal labels, roles, and delegation tokens do not satisfy this minimum.",
-      "auditResult": "authorized_enforced_or_denied"
+      "uid-0": "For authorization, require kernel-authenticated peer UID 0. Record the actual kernel peer UID for both allowed and denied evaluations; only authorized_enforced requires peer UID 0, while denied_enforced preserves any observed nonnegative UID.",
+      "auditResult": "authorized_enforced_or_denied",
+      "entryPath": "Disable direct in-process cooperative entry for this authority instance."
     },
     "cooperative": {
       "uid-0": "Record-only requirement for an implemented and capability-advertised operation invoked by the cooperative local state owner. Record not_enforced_cooperative, omit numeric UID, and never claim uid-0 approval. This preserves existing 0.2 owner operations and permits new MS1 cooperative operations once implemented; a method absent from negotiated capabilities returns unsupported.",
       "auditResult": "not_enforced_cooperative",
-      "availability": "Require the method capability and cooperative local-owner context. Capability absence is unsupported; caller-provided labels cannot create availability or authority."
+      "availability": "Require the method capability and cooperative local-owner context. Capability absence is unsupported; caller-provided labels cannot create availability or authority.",
+      "modeSelection": "The trusted authority configuration selects cooperative mode; requests and clients cannot select it.",
+      "modeChange": "authority.mode.configure is unsupported in cooperative mode because this context cannot prove UID 0. Initial move to enforced uses the reviewed root-owned installation/configuration path."
     },
     "parity": "Direct API, CLI, and MCP decisions must match within each mode. The documented uid-0 result may differ between cooperative and enforced modes."
+  },
+  "modeBinding": {
+    "source": "trusted authority registry/startup configuration, distinct from project policy and request data",
+    "requestContext": "Captured before handshake and immutable for the full request/operation lifetime.",
+    "clientSelection": "No request, handshake, client option, header, capability requirement, or principal label can choose or downgrade service mode.",
+    "legacyBootstrap": {
+      "condition": "existing schema-1 0.2 state has no service configuration",
+      "deploymentMode": "cooperative",
+      "modeSource": "legacy_compat_default"
+    },
+    "newInstall": "Must specify deploymentMode explicitly.",
+    "enforcedStartup": "Read deploymentMode from root-owned, non-agent-writable startup configuration and verify its trusted registered digest before accepting requests. Missing, malformed, changed, or untrusted enforced-mode configuration fails closed; it never falls back to cooperative.",
+    "switching": "Only reviewed protected administrative configuration can change deployment mode. Mode changes do not alter an active context and apply after controlled restart.",
+    "configShape": "DeploymentModeConfiguration in the API schema; deploymentMode is server startup configuration, not a request selector.",
+    "requestContextIncludes": [
+      "deploymentMode",
+      "modeGeneration",
+      "modeConfigurationDigest"
+    ],
+    "cooperativeConfig": "The local state owner controls the cooperative install/configuration; this is not tamper-resistant. The in-process authority context still fixes mode for each request/operation lifetime."
   }
 }
