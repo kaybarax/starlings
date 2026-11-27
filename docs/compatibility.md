@@ -1,0 +1,39 @@
+# Compatibility statement
+
+This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. New behavior is not present until implemented and qualified.
+
+## Defaults and policy files
+
+An existing schema-1 policy retains its required `authority.mode`: mirror policies keep the existing 0.2 mirror workflow, and local-bare policies remain local-bare. Upgrading Starlings alone does not enable managed lanes, change branch publication, or alter staging and release semantics. Managed-lane behavior is an explicit, versioned opt-in. A policy migration preserves the original authority mode, upstream, branch names, checks, limits, approvals, and opaque binding values.
+
+Schema-1 opaque port bindings remain usable where their existing contract is accepted. Because Starlings cannot compare a structured base and head plan for an opaque binding, weakening detection is reported as unsupported. Unsupported is not equivalent to passed and does not manufacture a `test-weakening` result. The operator may retain the old behavior or provide a supported explicit binding through ordinary policy review. Changing the binding or its protected contract remains a protected policy change.
+
+Schema 2 introduces the `[port]` binding and managed-lane mode keys. The exact key names and validation are defined by the policy schema shipped with the implementation. Unknown schema versions, malformed values, a missing required authority mode, or a managed-lane key under an incompatible schema fail closed with an actionable diagnostic. No mode is inferred from a branch name or remote configuration.
+
+## State and receipts
+
+The existing schema-6 state store is the first supported source for the next migration. A successful migration preserves batch, task, lane, approval, receipt, signer, and journal records and their meaning. Migration failure leaves the source recoverable and does not enable writes. An unknown or newer schema is refused rather than reset or downgraded.
+
+Existing schema-1 receipts and schema-2 plans retain their original content identities and are checked with their original format rules. They are not rewritten during store migration. A receipt unsupported by the installed verifier is reported unsupported, never silently accepted as valid. New receipt fields or semantics require a new receipt schema, and new APIs or clients negotiate their own versions separately.
+
+## Hooks and protected refs
+
+Existing 0.2 hooks continue their documented local-bare behavior in cooperative mode. They are a guard against accidents and unjournaled updates when intact; they do not create credential separation. Enforced service mode applies its own service authorization and hook-integrity checks. An absent, modified, symlinked, unknown-version, or mismatched hook on an authority recorded as protected blocks the protected operation until repaired or an explicitly authorized bypass is used. It must not be interpreted as an unprotected success.
+
+A migration or upgrade does not silently change the protected ref set or accept unexplained remote history. Existing 0.2 mirror sync and discard semantics remain the default for schema-1 policy. Any new mode that changes lane publication or provenance is explicit and versioned.
+
+## CLI and structured output
+
+Existing 0.2 commands retain their names and meanings when those meanings remain applicable. In particular, the current `release`, `authority sync`, `authority publish`, and `authority discard` flows keep their mirror semantics under the default policy. New service, API or managed-lane operations are additive and explicitly selected. If an old command cannot safely preserve its semantics in a new mode, it returns a clear compatibility error rather than silently performing a different operation.
+
+Human-readable help may gain options. Machine-readable JSON keeps a declared output schema version. A change to the meaning or required shape of an existing JSON field is a versioned contract change; clients that require an unknown version fail closed. CLI and MCP clients both call the same authority API in enforced mode and must receive equivalent policy decisions.
+
+## Compatibility guarantees and limits
+
+- Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.
+- Store schema 6 is migrated forward deterministically; unsupported future versions are not opened for writes.
+- Existing receipts are verified under their original schema and are never rewritten to appear current.
+- Existing hooks remain defense in depth in cooperative mode; hook presence is not evidence of a one-Mac security boundary.
+- Existing commands are preserved or receive an explicit migration/error path; no command silently switches authority mode.
+- Compatibility does not guarantee arbitrary third-party scripts that depend on undocumented output, internal database tables, or private implementation details.
+- A migration cannot recover records or Git objects already deleted outside Starlings. Backups and restore qualification remain operational requirements.

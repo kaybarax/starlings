@@ -1,0 +1,49 @@
+# Versioning and migration plan
+
+Starlings has several independent compatibility surfaces. Each version is explicit, validated before use, and migrated only by a deterministic, documented path. The current source baseline is package 0.2.0, policy schema 1, store schema 6, and receipt schema 1 (plan records are schema 2). New version labels described here are design targets for the next implementation; they do not assert that those features are implemented.
+
+The baseline values are defined by the package metadata, [`policy.py`](../src/starlings/policy.py), [`store.py`](../src/starlings/store.py), and [`contracts.py`](../src/starlings/contracts.py). The current CLI JSON envelope is emitted in [`cli.py`](../src/starlings/cli.py). The migration and protocol rules below are proposed contracts pending implementation and qualification.
+
+## Versioned surfaces
+
+| Surface | Baseline | Planned next contract | Compatibility rule |
+|---|---|---|---|
+| Package | `0.2.0` | Version chosen at the publication gate | Package version is not a substitute for any data or protocol version. |
+| Policy | Schema 1 | Schema 2 adds the `[port]` binding and versioned managed-lane mode keys | Preserve the schema-1 `authority.mode`: existing mirror policies stay mirror and local-bare policies stay local-bare. Managed lanes remain disabled. Preserve opaque bindings and report weakening detection as `unsupported`, never passed. |
+| State store | Schema 6 | Next integer schema after 6 | Apply ordered transactional migrations from every supported prior schema, including 6. Keep migration deterministic and preserve IDs, journal meaning, and recoverability. |
+| Content records | Receipt schema 1; plan schema 2; other record schemas are explicit in each record | Version any changed record shape independently | Record schema participates in content identity. A change that alters canonical fields or meaning uses a new schema and new ID; never reinterpret an old ID. |
+| Authority API | No socket API in 0.2 | API major/minor handshake; JSON-RPC 2.0 with length-prefixed framing | Major must match. Negotiate a mutually supported minor and capabilities; reject incompatible majors before mutations. |
+| API schemas | None in 0.2 | Shipped JSON Schema 2020-12 documents | Each request/response schema has a stable identifier/version. Validate inputs and outputs at the boundary. |
+| MCP adapter | No official MCP adapter in 0.2 | Adapter declares its MCP protocol/schema version and required API range | Client-side optional package; it uses the authority client port and must not invent server behavior. |
+| Hooks | Generated local hooks in 0.2 | Hook manifest records format version and digest | Unknown or mismatched format/digest is an enforcement failure requiring explicit repair, never silently accepted. |
+| CLI and JSON | Existing command surface; `--json` envelope schema 1 | Preserve commands where semantics remain equivalent; retain envelope schema 1 while its shape and meaning remain stable | Existing machine-readable output already declares schema 1. Version structured output when shape or meaning changes; consumers that require a known contract reject unknown versions. |
+
+The API transport, schema format, managed-lane opt-in, and mirror default follow the recorded product decisions. Compatibility promises in this document apply only to contracts with implemented tests and release evidence.
+
+## Proposed deterministic migration acceptance rules
+
+These are design and acceptance requirements for the migration implementation, not guarantees provided by the current 0.2.0 code.
+
+1. Read and validate a source version before changing data. A missing, duplicated, malformed, negative, or unsupported version is an error. Do not guess from table shape or silently initialize over a non-empty unknown store.
+2. For the SQLite store, migrate one version at a time in a transaction, in a fixed order. Each step validates its preconditions and postconditions. A failure rolls back that step and leaves the previous schema usable. Record the resulting schema only after the migration succeeds.
+3. Migration must preserve existing records and their externally visible identities wherever the data model permits. If a new representation cannot preserve meaning exactly, stop and require an explicit operator migration; never discard or synthesize approvals, receipts, refs, or journal outcomes.
+4. Policy migration is a pure, deterministic transformation. Preserve every existing value, including the required schema-1 `authority.mode`. Existing mirror policies remain mirror; existing local-bare policies remain local-bare. Schema 1 policies map to schema 2 with managed-lane mode disabled. Do not infer a port contract from an opaque legacy binding. Keep the binding available and mark weakening comparison unsupported until a supported explicit binding is supplied.
+5. A migration tool must support preview, write to a new output or use an atomic replacement, preserve a recoverable backup, and report input/output digests. Re-running the same migration on the same input produces byte-identical normalized output.
+6. Unknown newer schema versions are not downgraded. An older binary must refuse a newer store, policy, receipt, API major or hook format without writing to it. Downgrade requires a separately designed and reviewed reverse migration; it is not implied by forward migration.
+7. Validate migrated data with the target schema and integrity checks before enabling writes. On any mismatch, fail closed and retain the original bytes and evidence for recovery.
+
+## API and MCP negotiation
+
+The socket connection begins with a version handshake before any operation. Both sides state API major, supported minor range, and capability identifiers. The server accepts only an equal major and selects the highest mutually supported minor. If there is no compatible major or minor, it rejects the connection before any operation. Mutating calls are unavailable until negotiation succeeds.
+
+API request and response objects carry a schema identifier/version. Unknown required fields, malformed frames, unsupported operation versions, and unknown capability requirements are rejected with a structured compatibility error. A client may ignore explicitly optional fields only when the negotiated schema says they are optional. The MCP adapter reports its own protocol version and required API range, translates to the same API operations, and does not bypass authorization or schema validation.
+
+## Receipts and content identity
+
+A signed receipt binds a versioned canonical payload. The verifier selects the parser by the receipt's declared kind and schema, validates the complete known shape, recomputes the content ID and verifies the signature under the corresponding rules. Unknown versions, missing fields, extra fields where the schema is closed, invalid types, or non-canonical identity mismatches are invalid; they are never upgraded by changing the signed payload.
+
+A later receipt format that adds or changes signed fields receives a new receipt schema. Existing schema-1 receipts remain verifiable under their original parser while that parser is supported. A new verifier may report a legacy receipt as valid, stale or unsupported according to its existing evidence and trust context; it must not rewrite or re-sign the receipt. Retention duration and eventual removal of old verifiers require a separately documented release policy.
+
+## Release gates for a version change
+
+Every migration or protocol change needs source and target fixtures, positive and negative compatibility tests, deterministic output comparison, interrupted-migration recovery, and evidence tied to the candidate commit. Package metadata, policy schema, store schema, content records, API and MCP protocol versions are reported independently. The public package version remains gated by the recorded publication decision.
