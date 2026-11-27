@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Iterable, Mapping
 
@@ -96,11 +97,23 @@ def scan_tracked_files(
     operator_terms = tuple(operator_terms)
     for index, path in enumerate(tracked_files(root), start=1):
         safe_id = f"tracked file #{index}"
-        if not path.exists():
+        try:
+            entry_stat = path.lstat()
+        except FileNotFoundError:
             raise RuntimeError(f"{safe_id} is missing during publication guard")
+        except OSError as exc:
+            raise RuntimeError(f"could not inspect {safe_id}") from exc
         file_terms = (*always_terms, *operator_terms)
-        hits.extend(_find_hits(f"{safe_id} filename", path.name.encode("utf-8"), file_terms))
-        if not path.is_file():
+        relative_path = path.relative_to(root).as_posix()
+        hits.extend(_find_hits(f"{safe_id} path", os.fsencode(relative_path), file_terms))
+        if path.is_symlink():
+            try:
+                content = os.fsencode(os.readlink(path))
+            except OSError as exc:
+                raise RuntimeError(f"could not read link text for {safe_id}") from exc
+            hits.extend(_find_hits(safe_id, content, file_terms))
+            continue
+        if not path.is_file() or not stat.S_ISREG(entry_stat.st_mode):
             continue  # Git submodules and other non-file entries have no text payload.
         try:
             content = path.read_bytes()

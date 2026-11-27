@@ -112,7 +112,7 @@ class PrivateTermsTests(unittest.TestCase):
                 root=root,
             )
             self.assertEqual(2, len(hits))
-            self.assertTrue(any("filename" in hit for hit in hits))
+            self.assertTrue(any("path" in hit for hit in hits))
             self.assertTrue(all(token not in hit for hit in hits))
 
     def test_guard_source_has_no_built_in_pattern_exemption(self):
@@ -155,6 +155,63 @@ class PrivateTermsTests(unittest.TestCase):
                 denylist.write_text("synthetic-marker\n", encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, "tracked file #1 is missing"):
                     check_publication(denylist=denylist, root=root)
+            finally:
+                denylist.unlink(missing_ok=True)
+
+    def test_operator_denylist_scans_full_tracked_relative_path(self):
+        token = "fixture-" + "directory-marker"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            nested = root / token
+            nested.mkdir()
+            fixture = nested / "clean.txt"
+            fixture.write_text("clean content", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", str(fixture.relative_to(root))], check=True)
+            denylist = root.parent / (root.name + "-denylist.txt")
+            try:
+                denylist.write_text(token + "\n", encoding="utf-8")
+                result = check_publication(denylist=denylist, root=root)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.violations)
+                self.assertTrue(all(token not in hit for hit in result.violations))
+            finally:
+                denylist.unlink(missing_ok=True)
+
+    def test_tracked_symlink_scans_link_text_not_target_content(self):
+        token = "fixture-" + "symlink-marker"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            target = root / token
+            target.write_text("clean untracked target", encoding="utf-8")
+            link = root / "public-link"
+            link.symlink_to(target.name)
+            subprocess.run(["git", "-C", str(root), "add", "public-link"], check=True)
+            denylist = root.parent / (root.name + "-denylist.txt")
+            try:
+                denylist.write_text(token + "\n", encoding="utf-8")
+                result = check_publication(denylist=denylist, root=root)
+                self.assertFalse(result.ok)
+                self.assertTrue(any("tracked file #1" in hit for hit in result.violations))
+                self.assertTrue(all(token not in hit for hit in result.violations))
+            finally:
+                denylist.unlink(missing_ok=True)
+
+    def test_dangling_tracked_symlink_scans_link_text(self):
+        token = "fixture-" + "dangling-marker"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            link = root / "public-link"
+            link.symlink_to(token)
+            subprocess.run(["git", "-C", str(root), "add", "public-link"], check=True)
+            denylist = root.parent / (root.name + "-denylist.txt")
+            try:
+                denylist.write_text(token + "\n", encoding="utf-8")
+                result = check_publication(denylist=denylist, root=root)
+                self.assertFalse(result.ok)
+                self.assertTrue(all(token not in hit for hit in result.violations))
             finally:
                 denylist.unlink(missing_ok=True)
 
