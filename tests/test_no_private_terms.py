@@ -90,7 +90,7 @@ class PrivateTermsTests(unittest.TestCase):
                 denylist.write_text(token + "\n", encoding="utf-8")
                 result = check_publication(denylist=denylist, root=root)
                 self.assertFalse(result.ok)
-                self.assertTrue(any("tracked.txt" in hit for hit in result.violations))
+                self.assertTrue(any("tracked file #1" in hit for hit in result.violations))
                 self.assertTrue(all(token not in hit for hit in result.violations))
             finally:
                 denylist.unlink(missing_ok=True)
@@ -111,9 +111,52 @@ class PrivateTermsTests(unittest.TestCase):
                 operator_terms=[(token.encode("utf-8"), "denylist term")],
                 root=root,
             )
-            self.assertTrue(any("publication_guard.py" in hit for hit in hits))
-            self.assertTrue(any(token in hit for hit in hits))
+            self.assertEqual(2, len(hits))
             self.assertTrue(any("filename" in hit for hit in hits))
+            self.assertTrue(all(token not in hit for hit in hits))
+
+    def test_guard_source_has_no_built_in_pattern_exemption(self):
+        sample = next(
+            value for value, _ in ALWAYS_ON if not hasattr(value, "search") and b"Users/" in value
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            module = root / "publication_guard.py"
+            module.write_bytes(b"generated source " + sample)
+            subprocess.run(["git", "-C", str(root), "add", "publication_guard.py"], check=True)
+            hits = scan_tracked_files(ALWAYS_ON, root=root)
+            self.assertTrue(hits)
+            self.assertTrue(all("publication_guard.py" not in hit for hit in hits))
+
+    def test_unicode_casefold_and_safe_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            denylist = Path(temp) / "denylist.txt"
+            denylist.write_text("Straße\n", encoding="utf-8")
+            result = check_publication(
+                denylist=denylist,
+                root=ROOT,
+                branch_names=["feature/STRASSE"],
+            )
+            self.assertFalse(result.ok)
+            self.assertTrue(any("branch name" in hit for hit in result.violations))
+            self.assertTrue(all("Straße" not in hit and "STRASSE" not in hit for hit in result.violations))
+
+    def test_missing_tracked_path_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            fixture = root / "tracked.txt"
+            fixture.write_text("temporary fixture", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.txt"], check=True)
+            fixture.unlink()
+            denylist = root.parent / (root.name + "-denylist.txt")
+            try:
+                denylist.write_text("synthetic-marker\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "tracked file #1 is missing"):
+                    check_publication(denylist=denylist, root=root)
+            finally:
+                denylist.unlink(missing_ok=True)
 
     def test_always_on_patterns_are_applied_to_publication_text(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -15,13 +15,15 @@ from typing import Iterable, Mapping
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DENYLIST = Path("~/.local/state/starlings/denylist.txt").expanduser()
 
-# These literals are detector implementation, so built-in-pattern checks skip
-# this module. Operator denylist checks still scan it and every other tracked
-# file, including the guard tests.
+# Split detector literals so the guard can scan its own source with no
+# whole-file exemption.
 ALWAYS_ON: tuple[tuple[bytes | re.Pattern[bytes], str], ...] = (
     (b"/" + b"Users/", "absolute home path"),
     (b"/" + b"home/", "absolute home path"),
-    (re.compile(bytes.fromhex("424547494e20") + rb".*" + bytes.fromhex("50524956415445204b4559")), "private-key block"),
+    (
+        re.compile(bytes.fromhex("424547494e20") + rb".*" + bytes.fromhex("50524956415445204b4559")),
+        "private-key block",
+    ),
     (b"agent-" + b"coordination", "workspace marker"),
 )
 
@@ -70,9 +72,14 @@ def tracked_files(root: Path = ROOT) -> list[Path]:
 
 def _find_hits(label: str, payload: bytes, terms: Iterable[tuple[bytes | re.Pattern[bytes], str]]) -> list[str]:
     hits: list[str] = []
-    folded = payload.lower()
+    # Terms are UTF-8 strings. Unicode casefold handles expansions such as
+    # sharp-s while invalid bytes in binary files are ignored for text checks.
+    folded = payload.decode("utf-8", errors="ignore").casefold()
     for needle, description in terms:
-        found = needle.search(payload) if hasattr(needle, "search") else needle.lower() in folded
+        if hasattr(needle, "search"):
+            found = needle.search(payload)
+        else:
+            found = needle.decode("utf-8").casefold() in folded
         if found:
             hits.append(f"{label}: {description}")
     return hits
@@ -87,19 +94,19 @@ def scan_tracked_files(
     hits: list[str] = []
     always_terms = tuple(always_terms)
     operator_terms = tuple(operator_terms)
-    detector_path = Path(__file__).resolve()
-    for path in tracked_files(root):
+    for index, path in enumerate(tracked_files(root), start=1):
+        safe_id = f"tracked file #{index}"
         if not path.exists():
-            raise RuntimeError(f"tracked file is missing during publication guard: {path.relative_to(root)}")
+            raise RuntimeError(f"{safe_id} is missing during publication guard")
+        file_terms = (*always_terms, *operator_terms)
+        hits.extend(_find_hits(f"{safe_id} filename", path.name.encode("utf-8"), file_terms))
         if not path.is_file():
             continue  # Git submodules and other non-file entries have no text payload.
-        file_terms = operator_terms if path.resolve() == detector_path else (*always_terms, *operator_terms)
-        hits.extend(_find_hits(f"{path.relative_to(root).as_posix()} (filename)", path.name.encode("utf-8"), file_terms))
         try:
             content = path.read_bytes()
         except OSError as exc:
-            raise RuntimeError(f"could not read tracked file {path.relative_to(root)}") from exc
-        hits.extend(_find_hits(path.relative_to(root).as_posix(), content, file_terms))
+            raise RuntimeError(f"could not read {safe_id}") from exc
+        hits.extend(_find_hits(safe_id, content, file_terms))
     return hits
 
 
