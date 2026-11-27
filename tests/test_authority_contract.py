@@ -1,0 +1,149 @@
+"""Structural contract coverage; this is not a JSON Schema validator."""
+
+import importlib.resources
+import json
+import re
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_DIR = ROOT / "src" / "starlings" / "schemas"
+
+
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class AuthorityContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.api = load_json(SCHEMA_DIR / "authority-api-v1.json")
+        cls.matrix = load_json(SCHEMA_DIR / "protected-operations-v1.json")
+
+    def test_schemas_are_shipped_as_importable_package_resources(self):
+        package = importlib.resources.files("starlings").joinpath("schemas")
+        for name in ("authority-api-v1.json", "protected-operations-v1.json"):
+            with self.subTest(name=name):
+                self.assertTrue(package.joinpath(name).is_file())
+                self.assertEqual(json.loads(package.joinpath(name).read_text()), load_json(SCHEMA_DIR / name))
+
+    def test_every_mutating_api_method_has_exactly_one_authority_row(self):
+        methods = [variant["properties"]["method"]["const"] for variant in self.api["oneOf"]]
+        rows = self.matrix["operations"]
+        row_methods = [row["method"] for row in rows]
+        self.assertEqual(len(methods), len(set(methods)))
+        self.assertEqual(len(row_methods), len(set(row_methods)))
+        read_methods = [item["method"] for item in self.api["readOnlyMethods"]]
+        self.assertEqual(len(read_methods), len(set(read_methods)))
+        self.assertFalse(set(row_methods) & set(read_methods))
+        self.assertCountEqual(methods, row_methods + read_methods + ["handshake"])
+        for variant, row in zip((v for v in self.api["oneOf"] if v["properties"]["method"]["const"] in row_methods), (next(r for r in rows if r["method"] == v["properties"]["method"]["const"]) for v in self.api["oneOf"] if v["properties"]["method"]["const"] in row_methods)):
+            params = variant["properties"]["params"]
+            self.assertEqual(set(params["required"]), {"idempotencyKey", "arguments", "expected"})
+            self.assertIn(row["requestSchema"], self.api["$defs"])
+            self.assertEqual(params["properties"]["arguments"]["$ref"], f"#/$defs/{row['requestSchema']}")
+            self.assertTrue(row["rationale"].strip())
+            if row["method"] in {
+                "task.handoff", "review.record", "candidate.stage", "candidate.refresh",
+                "release.open", "release.enqueue", "release.advance", "promotion.promote",
+                "run.start", "approval.create", "approval.revoke", "authority.sync", "authority.publish",
+                "policy.trust", "recovery.reconcile", "recovery.resolve", "authority.discard",
+                "provenance.baseline.set", "history.accept_out_of_band", "delegation.mint",
+            }:
+                expected = params["properties"]["expected"]
+                required = set(expected["required"])
+                self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
+                if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
+                    self.assertIn("candidateId", required)
+
+    def test_tier_a_protected_authority_choices_are_encoded(self):
+        rows = {row["method"]: row["authority"] for row in self.matrix["operations"]}
+        uid_zero = {
+            "policy.trust", "signer.initialize", "signer.rotate", "authority.upgrade",
+            "state.restore", "authority.import", "provenance.baseline.set",
+            "history.accept_out_of_band", "authority.discard", "deputy.claim.approve",
+            "authority.protection.configure", "role.grant",
+        }
+        self.assertTrue(uid_zero.issubset(rows))
+        self.assertTrue(all(rows[name] == "uid-0" for name in uid_zero))
+        self.assertEqual(rows["principal.session.mint"], "coordinator")
+        self.assertEqual(rows["delegation.mint"], "coordinator")
+        self.assertEqual(rows["delegation.revoke"], "grantor-or-uid-0")
+        self.assertEqual(rows["test_weakening.approve"], "distinct_approver_role")
+        self.assertEqual(rows["contract_break.approve"], "distinct_approver_role")
+        self.assertEqual(rows["intake.garbage_collect"], "service_policy")
+        self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("delegation.mint")]["requestSchema"], "delegationMint")
+        self.assertEqual(self.matrix["policyMayRaiseTo"], "uid-0")
+        for operation in ("test_weakening.approve", "contract_break.approve"):
+            self.assertTrue(self.matrix["distinctApproverRoles"][operation]["audited"])
+            self.assertEqual(self.matrix["distinctApproverRoles"][operation]["distinctFrom"], "every_author_principal")
+
+    def test_handoff_request_and_resource_fixtures_are_representable(self):
+        handoff = next(
+            variant for variant in self.api["oneOf"]
+            if variant["properties"]["method"]["const"] == "task.handoff"
+        )
+        argument_ref = handoff["properties"]["params"]["properties"]["arguments"]["$ref"]
+        argument_name = argument_ref.rsplit("/", 1)[1]
+        argument_schema = self.api["$defs"][argument_name]
+        fixture = {
+            "taskId": "task-17", "candidateId": "candidate:sha256-abc",
+            "head": "c4f11f0000000000000000000000000000000000", "reviewRequestId": "review-17", "expectedVersion": 4,
+        }
+        self.assertTrue(set(argument_schema["required"]).issubset(fixture))
+        self.assertTrue(set(fixture).issubset(argument_schema["properties"]))
+        self.assertFalse(argument_schema["additionalProperties"])
+        self.assertTrue(all(isinstance(value, str) and value for value in fixture.values() if not isinstance(value, int)))
+        expected = handoff["properties"]["params"]["properties"]["expected"]
+        self.assertEqual(expected["$ref"], "#/$defs/ExpectedFence")
+        self.assertEqual(set(expected["required"]), {"resourceVersion", "expectedRef", "expectedObjectId", "candidateId"})
+        self.assertIn("resourceVersion", self.api["$defs"]["ExpectedFence"]["required"])
+        self.assertTrue(re.fullmatch(self.api["$defs"]["ExpectedFence"]["properties"]["expectedObjectId"]["pattern"][1:-1], fixture["head"]))
+
+        resources = self.api["$defs"]
+        for name in (
+            "EffectivePolicy", "Capabilities", "Principal", "Assignment", "Dependency",
+            "Lane", "Candidate", "Review", "Operation", "Release", "Receipt", "AuditRecord",
+        ):
+            self.assertEqual(resources[name]["type"], "object")
+            self.assertFalse(resources[name]["additionalProperties"])
+            self.assertTrue(resources[name]["required"])
+
+    def test_candidate_and_independent_approval_arguments_bind_exactly(self):
+        defs = self.api["$defs"]
+        self.assertNotIn("candidateId", defs["candidate_stage"]["required"])
+        self.assertTrue({"expectedRef", "expectedHead", "laneIds"}.issubset(defs["candidate_stage"]["required"]))
+        self.assertIn("candidateId", defs["candidate_refresh"]["required"])
+        self.assertTrue({"principalId", "operation", "candidateId", "expectedRef", "expectedObjectId", "fenceVersion", "expiresAt"}.issubset(defs["delegationMint"]["required"]))
+        approval = defs["independentApproval"]
+        self.assertTrue({"candidateId", "expectedRef", "expectedHead", "authors", "approverPrincipalId"}.issubset(approval["required"]))
+        self.assertEqual(approval["properties"]["authors"]["uniqueItems"], True)
+        self.assertEqual(set(approval["properties"]["gate"]["enum"]), {"test-weakening", "contract-break"})
+
+    def test_handshake_and_versioned_result_envelopes_are_typed(self):
+        handshake = self.api["$defs"]["HandshakeRequest"]
+        self.assertEqual(handshake["properties"]["method"]["const"], "handshake")
+        params = self.api["$defs"]["HandshakeParams"]
+        self.assertEqual(set(params["required"]), {"apiMajor", "minorRange", "requiredCapabilities"})
+        self.assertEqual(params["properties"]["minorRange"]["$ref"], "#/$defs/MinorRange")
+        result = self.api["$defs"]["ApiResponse"]["properties"]["result"]
+        self.assertEqual(set(result["required"]), {"apiVersion", "schemaId", "data"})
+        self.assertEqual(result["properties"]["apiVersion"]["const"], "1.0")
+        self.assertEqual(result["properties"]["schemaId"]["const"], "urn:starlings:authority-api:1")
+        self.assertEqual(self.api["$defs"]["HandshakeError"]["properties"]["code"]["const"], "incompatible_version")
+
+    def test_errors_have_stable_codes_and_remediation_fields(self):
+        error = self.api["$defs"]["ApiError"]
+        codes = set(error["properties"]["code"]["enum"])
+        self.assertTrue({
+            "policy_denied", "stale_candidate", "stale_review", "failed_check",
+            "parked_conflict", "missing_dependency", "expired_authority",
+            "ambiguous_publication", "idempotency_conflict",
+        }.issubset(codes))
+        self.assertEqual(set(error["required"]), {"code", "message", "retryable", "remediation", "apiVersion", "schemaId"})
+        self.assertEqual(set(error["properties"]["remediation"]["required"]), {"action"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starlings.dev/schemas/protected-operations-v1.json",
+  "title": "Protected operation authority matrix v1",
+  "schemaVersion": 1,
+  "status": "design",
+  "defaultPolicy": "minimum_authority_cannot_be_lowered",
+  "policyMayRaiseTo": "uid-0",
+  "distinctApproverRoles": {
+    "test_weakening.approve": {
+      "distinctFrom": "every_author_principal",
+      "audited": true
+    },
+    "contract_break.approve": {
+      "distinctFrom": "every_author_principal",
+      "audited": true
+    }
+  },
+  "operations": [
+    {
+      "method": "setup.initialize",
+      "authority": "operator",
+      "rationale": "Creates local project metadata without changing protected refs.",
+      "requestSchema": "setup"
+    },
+    {
+      "method": "assignment.create",
+      "authority": "coordinator",
+      "rationale": "Only the coordinator allocates work and records its lane/prerequisites.",
+      "requestSchema": "assignment"
+    },
+    {
+      "method": "assignment.reassign",
+      "authority": "coordinator",
+      "rationale": "Reassignment changes durable ownership and must preserve history.",
+      "requestSchema": "assignment"
+    },
+    {
+      "method": "task.handoff",
+      "authority": "worker",
+      "rationale": "A worker may hand off only its assigned task and exact candidate head.",
+      "requestSchema": "handoff"
+    },
+    {
+      "method": "review.record",
+      "authority": "reviewer",
+      "rationale": "A review is a principal-bound verdict on one exact candidate and target fence.",
+      "requestSchema": "review"
+    },
+    {
+      "method": "lane.assemble",
+      "authority": "staging",
+      "rationale": "Assembly changes the candidate input set and must be serialized by the staging authority.",
+      "requestSchema": "lane"
+    },
+    {
+      "method": "lane.resolve",
+      "authority": "staging",
+      "rationale": "Conflict resolution changes the exact lane result under the staging fence.",
+      "requestSchema": "lane"
+    },
+    {
+      "method": "lane.freeze",
+      "authority": "staging",
+      "rationale": "Freeze fixes the lane input set used by downstream candidates.",
+      "requestSchema": "lane"
+    },
+    {
+      "method": "candidate.stage",
+      "authority": "staging",
+      "rationale": "Staging materializes a candidate from frozen, dependency-closed inputs.",
+      "requestSchema": "candidate_stage"
+    },
+    {
+      "method": "candidate.refresh",
+      "authority": "staging",
+      "rationale": "Refresh changes the candidate base and invalidates dependent review/check state.",
+      "requestSchema": "candidate_refresh"
+    },
+    {
+      "method": "release.open",
+      "authority": "staging",
+      "rationale": "Opening a release window locks an exact target head and records the release fence.",
+      "requestSchema": "release"
+    },
+    {
+      "method": "release.enqueue",
+      "authority": "worker",
+      "rationale": "A worker may request staging for its assignment; the request is queued and not self-approved.",
+      "requestSchema": "release"
+    },
+    {
+      "method": "release.advance",
+      "authority": "staging",
+      "rationale": "Advancing the queue selects an exact ready candidate under the window fence.",
+      "requestSchema": "release"
+    },
+    {
+      "method": "release.close",
+      "authority": "staging",
+      "rationale": "Closing releases the window fence and records unresolved queue entries.",
+      "requestSchema": "release"
+    },
+    {
+      "method": "run.start",
+      "authority": "policy_role",
+      "rationale": "The effective gate policy selects which authorized service path may start checks.",
+      "requestSchema": "run"
+    },
+    {
+      "method": "run.cancel",
+      "authority": "policy_role",
+      "rationale": "Cancellation is limited to policy-authorized run operators and remains cooperative.",
+      "requestSchema": "run"
+    },
+    {
+      "method": "approval.create",
+      "authority": "policy_role",
+      "rationale": "The effective gate determines the approval role and reviewer-independence rule.",
+      "requestSchema": "approval"
+    },
+    {
+      "method": "approval.revoke",
+      "authority": "policy_role",
+      "rationale": "Revocation follows the approval gate policy and is audited.",
+      "requestSchema": "approval"
+    },
+    {
+      "method": "promotion.promote",
+      "authority": "staging",
+      "rationale": "Promotion requires the staging authority, current passing evidence, approval and exact ref fence.",
+      "requestSchema": "promotion"
+    },
+    {
+      "method": "recovery.reconcile",
+      "authority": "coordinator",
+      "rationale": "Reconciliation changes durable interpretations only from journal and observed-ref evidence.",
+      "requestSchema": "recovery"
+    },
+    {
+      "method": "recovery.resolve",
+      "authority": "coordinator",
+      "rationale": "Explicit ambiguity resolution requires an authorized operator and evidence-backed choice.",
+      "requestSchema": "recovery"
+    },
+    {
+      "method": "policy.trust",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves policy trust for uid 0.",
+      "requestSchema": "policyTrust"
+    },
+    {
+      "method": "signer.initialize",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves signer initialization for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "signer.rotate",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves signer rotation for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.protection.configure",
+      "authority": "uid-0",
+      "rationale": "Changing protected-ref coverage or hook enforcement is a boundary change.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "role.grant",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves role grants for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.upgrade",
+      "authority": "uid-0",
+      "rationale": "Upgrade changes trusted service code and state interpretation.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "state.restore",
+      "authority": "uid-0",
+      "rationale": "Restore can replace authority history and protected state.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.import",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves cooperative-state import for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "provenance.baseline.set",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves the provenance baseline for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "history.accept_out_of_band",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves unexplained external history acceptance for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.discard",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves authority discard for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "deputy.claim.approve",
+      "authority": "uid-0",
+      "rationale": "Tier A ST-D27 reserves human approval of a deputy claim for uid 0.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "principal.session.mint",
+      "authority": "coordinator",
+      "rationale": "Tier A ST-D27 makes principal minting coordinator-authorized and audited.",
+      "requestSchema": "principalMint"
+    },
+    {
+      "method": "delegation.mint",
+      "authority": "coordinator",
+      "rationale": "Tier A ST-D27 makes scoped delegation coordinator-authorized and audited.",
+      "requestSchema": "delegationMint"
+    },
+    {
+      "method": "delegation.revoke",
+      "authority": "grantor-or-uid-0",
+      "rationale": "Tier A ST-D27 permits the grantor or uid 0 to revoke a delegation.",
+      "requestSchema": "delegationRevoke"
+    },
+    {
+      "method": "test_weakening.approve",
+      "authority": "distinct_approver_role",
+      "rationale": "Tier A ST-D27 requires audited approver distinct from every author; policy may raise to uid 0.",
+      "requestSchema": "independentApproval"
+    },
+    {
+      "method": "contract_break.approve",
+      "authority": "distinct_approver_role",
+      "rationale": "Tier A ST-D27 requires audited approver distinct from every author; policy may raise to uid 0.",
+      "requestSchema": "independentApproval"
+    },
+    {
+      "method": "intake.garbage_collect",
+      "authority": "service_policy",
+      "rationale": "Tier A ST-D27 assigns intake collection to service policy, not a caller-controlled path.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.sync",
+      "authority": "coordinator",
+      "rationale": "Mirror reconciliation changes authority refs and must be serialized and audited.",
+      "requestSchema": "admin"
+    },
+    {
+      "method": "authority.publish",
+      "authority": "coordinator",
+      "rationale": "Publishing is an external protected ref effect and requires the coordinator path and expected-value fence.",
+      "requestSchema": "admin"
+    }
+  ]
+}
