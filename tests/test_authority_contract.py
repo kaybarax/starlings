@@ -47,7 +47,7 @@ class AuthorityContractTests(unittest.TestCase):
             if row["method"] in {
                 "task.handoff", "review.record", "candidate.stage", "candidate.refresh",
                 "release.open", "release.enqueue", "release.advance", "promotion.promote",
-                "run.start", "approval.create", "approval.revoke", "authority.sync", "authority.publish",
+                "run.start", "approval.create", "approval.revoke", "authority.sync", "authority.publish", "release.execute",
                 "policy.trust", "recovery.reconcile", "recovery.resolve", "authority.discard",
                 "provenance.baseline.set", "history.accept_out_of_band", "delegation.mint",
             }:
@@ -74,7 +74,17 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(rows["contract_break.approve"], "distinct_approver_role")
         self.assertEqual(rows["intake.garbage_collect"], "service_policy")
         self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("delegation.mint")]["requestSchema"], "delegationMint")
+        self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("release.execute")]["requestSchema"], "release_execute")
         self.assertEqual(self.matrix["policyMayRaiseTo"], "uid-0")
+        bypass_methods = {"candidate.stage", "promotion.promote", "release.execute"}
+        actual_bypass = {row["method"] for row in self.matrix["operations"] if "allowUnprotected" in row.get("conditionalAuthorities", {})}
+        self.assertEqual(actual_bypass, bypass_methods)
+        api_methods = {variant["properties"]["method"]["const"]: variant for variant in self.api["oneOf"] if "properties" in variant}
+        for method in bypass_methods:
+            self.assertEqual(api_methods[method]["properties"]["params"]["properties"]["allowUnprotected"]["type"], "boolean")
+            row = next(item for item in self.matrix["operations"] if item["method"] == method)
+            self.assertEqual(row["conditionalAuthorities"]["allowUnprotected"]["authority"], "uid-0")
+            self.assertEqual(row["conditionalAuthorities"]["allowUnprotected"]["scope"], "single-operation")
         for operation in ("test_weakening.approve", "contract_break.approve"):
             self.assertTrue(self.matrix["distinctApproverRoles"][operation]["audited"])
             self.assertEqual(self.matrix["distinctApproverRoles"][operation]["distinctFrom"], "every_author_principal")
@@ -109,6 +119,31 @@ class AuthorityContractTests(unittest.TestCase):
             self.assertEqual(resources[name]["type"], "object")
             self.assertFalse(resources[name]["additionalProperties"])
             self.assertTrue(resources[name]["required"])
+
+    def test_close_fence_and_mode_specific_uid_zero_rule_are_explicit(self):
+        close = next(v for v in self.api["oneOf"] if v["properties"]["method"]["const"] == "release.close")
+        expected = close["properties"]["params"]["properties"]["expected"]
+        self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(expected["required"]))
+        rules = self.matrix["modeRules"]
+        self.assertIn("kernel-authenticated peer UID 0", rules["enforced"]["uid-0"])
+        self.assertIn("omit numeric UID", rules["cooperative"]["uid-0"])
+        self.assertIn("capability-advertised", rules["cooperative"]["uid-0"])
+        self.assertIn("unsupported", rules["cooperative"]["availability"])
+        self.assertEqual(rules["cooperative"]["auditResult"], "not_enforced_cooperative")
+        self.assertNotIn("uid", rules["cooperative"])
+        self.assertIn("within each mode", rules["parity"])
+
+    def test_uid_zero_audit_has_distinct_mode_shapes(self):
+        evaluation = self.api["$defs"]["AuthorityEvaluation"]
+        self.assertTrue({"rule", "mode", "requiredAuthority", "result", "identitySource"}.issubset(evaluation["required"]))
+        self.assertIn("peerUid", evaluation["properties"])
+        cooperative_rule = next(rule for rule in evaluation["allOf"] if rule["if"]["properties"]["mode"]["const"] == "cooperative")
+        self.assertEqual(cooperative_rule["then"]["properties"]["result"]["const"], "not_enforced_cooperative")
+        self.assertIn("peerUid", cooperative_rule["then"]["not"]["required"])
+        enforced_rule = next(rule for rule in evaluation["allOf"] if rule["if"]["properties"]["mode"]["const"] == "enforced")
+        self.assertIn("peerUid", enforced_rule["then"]["required"])
+        self.assertEqual(enforced_rule["then"]["properties"]["peerUid"]["const"], 0)
+        self.assertIn("authorityEvaluations", self.api["$defs"]["AuditRecord"]["required"])
 
     def test_candidate_and_independent_approval_arguments_bind_exactly(self):
         defs = self.api["$defs"]

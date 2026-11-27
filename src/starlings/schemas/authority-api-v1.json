@@ -535,6 +535,11 @@
             "delegationToken": {
               "type": "string",
               "minLength": 1
+            },
+            "allowUnprotected": {
+              "type": "boolean",
+              "default": false,
+              "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
             }
           }
         },
@@ -841,7 +846,12 @@
               "$ref": "#/$defs/release"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence"
+              "$ref": "#/$defs/ExpectedFence",
+              "required": [
+                "resourceVersion",
+                "expectedRef",
+                "expectedObjectId"
+              ]
             },
             "delegationToken": {
               "type": "string",
@@ -1160,6 +1170,11 @@
             "delegationToken": {
               "type": "string",
               "minLength": 1
+            },
+            "allowUnprotected": {
+              "type": "boolean",
+              "default": false,
+              "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
             }
           }
         },
@@ -3016,6 +3031,74 @@
           }
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "schemaId",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        },
+        "method": {
+          "const": "release.execute"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "idempotencyKey",
+            "expected",
+            "arguments"
+          ],
+          "properties": {
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128
+            },
+            "expected": {
+              "$ref": "#/$defs/ExpectedFence",
+              "required": [
+                "resourceVersion",
+                "expectedRef",
+                "expectedObjectId"
+              ]
+            },
+            "arguments": {
+              "$ref": "#/$defs/release_execute"
+            },
+            "allowUnprotected": {
+              "type": "boolean",
+              "default": false,
+              "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
+            },
+            "delegationToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -3621,7 +3704,8 @@
         "principalId",
         "operationId",
         "authorityDecision",
-        "outcome"
+        "outcome",
+        "authorityEvaluations"
       ],
       "properties": {
         "id": {
@@ -3672,6 +3756,13 @@
         "outcome": {
           "type": "string",
           "minLength": 1
+        },
+        "authorityEvaluations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/AuthorityEvaluation"
+          }
         }
       }
     },
@@ -4921,6 +5012,169 @@
         "supersedes": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "AuthorityEvaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule",
+        "mode",
+        "requiredAuthority",
+        "result",
+        "identitySource"
+      ],
+      "properties": {
+        "rule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "requiredAuthority": {
+          "enum": [
+            "uid-0",
+            "coordinator",
+            "grantor-or-uid-0",
+            "distinct_approver_role",
+            "policy_role",
+            "service_policy",
+            "any-client"
+          ]
+        },
+        "result": {
+          "enum": [
+            "authorized_enforced",
+            "denied_enforced",
+            "not_enforced_cooperative",
+            "authorized_role",
+            "denied_role",
+            "authorized_policy",
+            "denied_policy"
+          ]
+        },
+        "identitySource": {
+          "enum": [
+            "kernel-peer-uid",
+            "cooperative-local-owner",
+            "mapped-role-principal",
+            "session-principal",
+            "delegated-token",
+            "service-policy"
+          ]
+        },
+        "peerUid": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "cooperative"
+              },
+              "requiredAuthority": {
+                "const": "uid-0"
+              }
+            },
+            "required": [
+              "mode",
+              "requiredAuthority"
+            ]
+          },
+          "then": {
+            "properties": {
+              "result": {
+                "const": "not_enforced_cooperative"
+              },
+              "identitySource": {
+                "const": "cooperative-local-owner"
+              }
+            },
+            "not": {
+              "required": [
+                "peerUid"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "enforced"
+              },
+              "requiredAuthority": {
+                "const": "uid-0"
+              }
+            },
+            "required": [
+              "mode",
+              "requiredAuthority"
+            ]
+          },
+          "then": {
+            "properties": {
+              "result": {
+                "enum": [
+                  "authorized_enforced",
+                  "denied_enforced"
+                ]
+              },
+              "identitySource": {
+                "const": "kernel-peer-uid"
+              },
+              "peerUid": {
+                "const": 0
+              }
+            },
+            "required": [
+              "peerUid"
+            ]
+          }
+        }
+      ]
+    },
+    "release_execute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "targetRef",
+        "expectedHead",
+        "expectedVersion",
+        "laneIds"
+      ],
+      "properties": {
+        "targetRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectedHead": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "laneIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "publish": {
+          "type": "boolean",
+          "default": false
         }
       }
     }
