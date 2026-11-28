@@ -59,7 +59,7 @@ def _managed_target(policy):
     selected = topology.managed_topology(policy)
     if selected is None or selected.topology != "trunk-only":
         raise ValueError("trunk candidate construction requires an explicitly selected trunk topology")
-    return selected.target if selected.target.startswith("refs/heads/") else "refs/heads/" + selected.target
+    return topology.managed_target_ref(policy)
 
 
 def _assert_fences(ctx, window, target, permit):
