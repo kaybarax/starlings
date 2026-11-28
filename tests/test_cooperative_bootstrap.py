@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -42,6 +43,48 @@ def _write_raw_schema6(fixture):
         connection.commit()
     finally:
         connection.close()
+    database.chmod(0o600)
+
+
+def rewind_current_store_to_raw_schema6(fixture):
+    """Project compatible real store rows into a raw schema-6 test fixture."""
+    database = fixture.state / "starlings.db"
+    temporary = fixture.state / ".starlings-schema6-fixture.db"
+    source = sqlite3.connect(database)
+    source.row_factory = sqlite3.Row
+    target = sqlite3.connect(temporary)
+    try:
+        target.execute("PRAGMA foreign_keys=OFF")
+        for statement in store._schema_statements(store.SCHEMA_V7):
+            target.execute(statement)
+        target.execute("INSERT INTO schema_version(version) VALUES (6)")
+        target_tables = {row[0] for row in target.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'",
+        )}
+        source_tables = {row[0] for row in source.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'",
+        )}
+        for table in sorted((target_tables & source_tables) - {"schema_version", "schema_migrations"}):
+            destination_columns = {row[1] for row in target.execute(f'PRAGMA table_info("{table}")')}
+            source_columns = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
+            columns = sorted(destination_columns & source_columns)
+            if not columns:
+                continue
+            quoted = ",".join('"' + name + '"' for name in columns)
+            rows = source.execute(f'SELECT {quoted} FROM "{table}"').fetchall()
+            placeholders = ",".join("?" for _ in columns)
+            for row in rows:
+                target.execute(f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders})',
+                               tuple(row[column] for column in columns))
+        target.commit()
+    finally:
+        target.close()
+        source.close()
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(database) + suffix)
+        if path.exists():
+            path.unlink()
+    temporary.replace(database)
     database.chmod(0o600)
 
 

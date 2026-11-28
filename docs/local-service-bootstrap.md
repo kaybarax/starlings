@@ -103,7 +103,11 @@ resource_id, expected_authority, store)`, which independently validates the
 legacy store proof and resolves the resource authority while holding the
 activation lock. The read-only inspection factory parses the same bundle from
 its validated database snapshot but calls neither activation function and
-does not open a write `Context`.
+does not open a write `Context`. Inspection contexts always use an empty role
+set, including for schema-1, schema-2, and positively proven legacy snapshots,
+so an unactivated role list cannot become mutation authority through a reader.
+Quality receipt checks are also role-free reads: result-artifact and audit
+persistence do not activate a role grant.
 
 The current mutation factory is
 `local_mutation_client(args, command, resource_id)`. Its closed command mapping
