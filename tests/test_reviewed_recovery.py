@@ -25,6 +25,39 @@ def cooperative_context(**kwargs):
     return AuthorityContext(mode, **kwargs)
 
 
+class ReviewedHistoryGraphTests(unittest.TestCase):
+    def test_ordinary_reviewed_and_publication_choices_share_a_bounded_walk(self):
+        proof = provenance._HistoryProof(None, None, "authority", None)
+        reviewed = {
+            "head": [provenance._HistoryEdge("reviewed", "review-id")],
+            "staged": [provenance._HistoryEdge("head", "cycle-id")],
+        }
+
+        def baseline(head, version):
+            return {"record": {"id": f"baseline-{head}", "baseline_head": head}, "version": version}
+
+        with (
+            patch.object(provenance, "_external_transitions", side_effect=lambda _, a, r, h, limit: reviewed.get(h, [])),
+            patch.object(proof, "stage_predecessor", side_effect=lambda _, head: {"head": "staged"}.get(head)),
+            patch.object(proof, "publication_predecessor", side_effect=lambda _, head: {"head": "root", "reviewed": "root"}.get(head)),
+        ):
+            # Both ordinary publication and reviewed paths reach this root.
+            ordinary = proof.history_path("refs/heads/dev", "head", baseline("root", 1))
+            self.assertEqual(ordinary.depth, 1)
+            self.assertEqual(ordinary.reviewed_ids(), [])
+            external = proof.history_path("refs/heads/dev", "head", baseline("reviewed", 2))
+            self.assertEqual(external.depth, 1)
+            self.assertEqual(external.reviewed_ids(), ["review-id"])
+            with self.assertRaises(provenance.ProvenanceError) as dead_end:
+                proof.history_path("refs/heads/dev", "head", baseline("unrelated", 3))
+            self.assertEqual(dead_end.exception.code, "provenance-unexplained")
+            self.assertIn("no exact transition path", str(dead_end.exception))
+            proof.remaining = 0
+            with self.assertRaises(provenance.ProvenanceError) as bounded:
+                proof.history_path("refs/heads/dev", "head", baseline("root", 4))
+            self.assertIn("history bound", str(bounded.exception))
+
+
 class ReviewedRecoveryMirrorTests(unittest.TestCase):
     def call(self, mirror, function, *args):
         with mirror.context() as ctx:
@@ -68,6 +101,111 @@ class ReviewedRecoveryMirrorTests(unittest.TestCase):
             "reviewed-helper-idempotency-001",
         )
         return mirror, context, client, request, park, baseline, predecessor, accepted
+
+    def select_baseline(self, mirror, context, client, target_ref, head, request_key):
+        authority = str(mirror.authority)
+        previous = provenance.get_active_baseline(context.store, authority, target_ref)
+        response = client.call(Request(
+            "provenance.baseline.set",
+            {"targetRef": target_ref, "reason": "Reviewed explicit baseline selection"},
+            {"resourceVersion": previous["version"], "expectedRef": target_ref,
+             "expectedObjectId": head, "expectedBaselineRecordId": previous["record"]["id"]},
+            request_key,
+        ))
+        self.assertTrue(response.ok, response.error)
+        return provenance.get_active_baseline(context.store, authority, target_ref)
+
+    def accept_repeated_endpoint(self, mirror, context, client, target_ref, previous_id, head, accepted):
+        authority = str(mirror.authority)
+        baseline = self.select_baseline(mirror, context, client, target_ref, head, f"repeat-baseline-{target_ref}")
+        with mirror.context() as ctx:
+            with self.assertRaises(batches.Failure) as failure:
+                upstream.sync(ctx)
+            self.assertEqual(failure.exception.code, "provenance-unexplained")
+            park = provenance.active_park(ctx.store, authority, target_ref)
+        self.assertNotEqual(park["park_id"], previous_id)
+        self.assertEqual((park["expected_head"], park["observed_head"]), (head, accepted))
+        response = client.call(Request(
+            "history.accept_out_of_band",
+            {"parkId": park["park_id"], "acceptedHead": accepted, "sourceDirection": "upstream",
+             "reviewReason": "Reviewed the same endpoint under a new baseline", "evidenceRefs": []},
+            {"resourceVersion": baseline["version"], "expectedRef": target_ref,
+             "expectedLocalObjectId": head, "expectedOtherObjectId": accepted,
+             "expectedBaselineRecordId": baseline["record"]["id"],
+             "expectedParkExpectedHead": head, "expectedParkObservedHead": accepted},
+            f"repeat-review-{target_ref}",
+        ))
+        self.assertTrue(response.ok, response.error)
+        return baseline, response.data["record"]["id"]
+
+    def test_repeated_staging_endpoint_uses_the_selected_baseline_including_restored_root(self):
+        mirror, context, client, request, park, baseline_a, root, accepted = self.parked_upstream_mirror()
+        target_ref = "refs/heads/dev"
+        authority = str(mirror.authority)
+        first = client.call(request)
+        self.assertTrue(first.ok, first.error)
+        first_id = first.data["record"]["id"]
+        self.call(mirror, upstream.sync)
+        self.call(mirror, batches.prepare, "repeat-stage", ["ledger"], authority)
+        assigned = self.call(mirror, batches.assign, "repeat-stage", "change", "ledger", "worker-a", [])
+        worktree = Path(assigned["worktree"])
+        (worktree / "ledger.txt").write_text("total = 7\n")
+        git(worktree, "add", "ledger.txt")
+        git(worktree, "commit", "--quiet", "-m", "stage after first reviewed incident")
+        tip = git(worktree, "rev-parse", "HEAD")
+        self.call(mirror, batches.handoff, "repeat-stage", "change", tip, "review:repeated-endpoint", [])
+        self.call(mirror, batches.assemble, "repeat-stage", "ledger")
+        self.call(mirror, batches.freeze, "repeat-stage", "ledger")
+        staged = self.call(mirror, batches.stage, "repeat-stage", ["ledger"])["staging_head"]
+
+        def verify(head, ref=target_ref):
+            return provenance.verify_staged_history(
+                context.store, mirror.authority, authority, ref, head, required=True, ctx=context,
+            )
+
+        self.assertEqual(verify(staged)["transitions"], 2)
+        baseline_b, second_id = self.accept_repeated_endpoint(
+            mirror, context, client, target_ref, park["park_id"], staged, accepted,
+        )
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(verify(accepted)["baseline"], baseline_b)
+        self.assertEqual(verify(accepted)["reviewedExternalTransitions"], [second_id])
+        self.assertEqual(verify(accepted)["transitions"], 1)
+        self.assertEqual(mirror.head("dev", mirror.authority), staged)
+
+        # Restore the old ref in the fixture, then reselect it through the
+        # service. The newer reviewed edge now forms a cycle with the stage.
+        git(mirror.authority, "update-ref", target_ref, root, staged)
+        restored = self.select_baseline(mirror, context, client, target_ref, root, "repeat-stage-restore-root")
+        self.assertEqual(restored["record"], baseline_a["record"])
+        self.assertEqual(restored["version"], baseline_b["version"] + 1)
+        self.assertEqual(verify(accepted)["reviewedExternalTransitions"], [first_id])
+        self.assertEqual(verify(staged)["reviewedExternalTransitions"], [first_id])
+        self.assertEqual(verify(staged)["transitions"], 2)
+        self.assertEqual(context.store.connection.execute(
+            "SELECT COUNT(*) FROM provenance_park_resolutions WHERE accepted_head=?", (accepted,),
+        ).fetchone()[0], 2)
+
+        other_ref = "refs/heads/other"
+        git(mirror.authority, "update-ref", other_ref, root)
+        provenance.set_active_baseline(
+            context.store, mirror.authority, authority, other_ref, root,
+            expected_version=0, expected_record_id=None,
+        )
+        with self.assertRaises(provenance.ProvenanceError) as unexplained:
+            verify(accepted, other_ref)
+        self.assertEqual(unexplained.exception.code, "provenance-unexplained")
+
+        other_authority = "other-authority"
+        provenance.set_active_baseline(
+            context.store, mirror.authority, other_authority, target_ref, root,
+            expected_version=0, expected_record_id=None,
+        )
+        with self.assertRaises(provenance.ProvenanceError) as unexplained:
+            provenance.verify_staged_history(
+                context.store, mirror.authority, other_authority, target_ref, accepted, required=True, ctx=context,
+            )
+        self.assertEqual(unexplained.exception.code, "provenance-unexplained")
 
     def test_external_upstream_edge_is_reviewed_then_ordinary_sync_ff_reconciles_it(self):
         mirror = Mirror()
@@ -608,6 +746,24 @@ class ReviewedRecoveryMirrorTests(unittest.TestCase):
             promoted["promotion"]["new"], required=True,
         )
         self.assertIn(accepted.data["record"]["id"], latest_history["reviewedExternalTransitions"])
+
+        release_ref = "refs/heads/main"
+        latest = promoted["promotion"]["new"]
+        _, repeated_id = self.accept_repeated_endpoint(
+            mirror, context, client, release_ref, park["park_id"], latest, accepted_head,
+        )
+        repeated = provenance.verify_release_history(
+            context, mirror.authority, str(mirror.authority), release_ref, accepted_head, required=True,
+        )
+        self.assertEqual(repeated["reviewedExternalTransitions"], [repeated_id])
+        self.assertEqual(repeated["transitions"], 1)
+        git(mirror.authority, "update-ref", release_ref, predecessor, latest)
+        self.select_baseline(mirror, context, client, release_ref, predecessor, "repeat-release-restore-root")
+        restored = provenance.verify_release_history(
+            context, mirror.authority, str(mirror.authority), release_ref, latest, required=True,
+        )
+        self.assertEqual(restored["reviewedExternalTransitions"], [accepted.data["record"]["id"]])
+        self.assertEqual(restored["transitions"], 2)
 
     def test_reviewed_recovery_predecessor_can_walk_prior_publish_staging_bridge(self):
         mirror = Mirror()

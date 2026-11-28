@@ -696,7 +696,7 @@ class AuthorityService:
             return _failure("parked_conflict")
         audit_context = active_context[1]
         target_ref = request.expected["expectedRef"]
-        args, expected = request.arguments, request.expected
+        args = request.arguments
         lease = None
         try:
             lease = self.context.store.acquire(

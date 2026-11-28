@@ -8,6 +8,7 @@ on and proves its Git first parent against the object database before storing.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from contextlib import nullcontext
 from contextlib import contextmanager
@@ -318,22 +319,25 @@ def _validate_park_resolution(store, park, record):
     return record
 
 
-def external_transition_predecessor(store, authority, target_ref, commit):
-    """Return the exact reviewed predecessor for one accepted external endpoint."""
+def _external_transitions(store, authority, target_ref, commit, limit):
     rows = store.connection.execute(
-        "SELECT * FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
-        (authority, target_ref, commit),
+        "SELECT * FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=? "
+        "ORDER BY record_id LIMIT ?",
+        (authority, target_ref, commit, limit + 1),
     ).fetchall()
-    if len(rows) > 1:
-        raise ProvenanceError("provenance-corrupt", "external endpoint has multiple reviewed transitions")
-    if not rows:
-        return None
-    record = dict(rows[0])
-    park_row = store.connection.execute("SELECT * FROM provenance_parks WHERE park_id=?", (record["park_id"],)).fetchone()
-    if park_row is None:
-        raise ProvenanceError("provenance-corrupt", "reviewed transition has no source park")
-    resolution = _validate_park_resolution(store, dict(park_row), record)
-    return resolution["predecessor_head"]
+    if len(rows) > limit:
+        raise ValueError("provenance exceeds the per-verification history bound")
+    transitions = []
+    for row in rows:
+        record = dict(row)
+        park_row = store.connection.execute(
+            "SELECT * FROM provenance_parks WHERE park_id=?", (record["park_id"],),
+        ).fetchone()
+        if park_row is None:
+            raise ProvenanceError("provenance-corrupt", "reviewed transition has no source park")
+        resolution = _validate_park_resolution(store, dict(park_row), record)
+        transitions.append(_HistoryEdge(resolution["predecessor_head"], resolution["record_id"]))
+    return transitions
 
 
 @contextmanager
@@ -450,6 +454,44 @@ def create_park_resolution(store, *, authority, target_ref, park, source_directi
     return value
 
 
+@dataclass(frozen=True)
+class _HistoryEdge:
+    predecessor: str
+    reviewed_id: str | None = None
+    staging_proof: _HistoryPath | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _HistoryPath:
+    depth: int
+    edge: _HistoryEdge | None = None
+    suffix: _HistoryPath | None = None
+
+    def reviewed_ids(self):
+        pending = [self]
+        visited = set()
+        ids = set()
+        while pending:
+            path = pending.pop()
+            if path in visited or path.edge is None:
+                continue
+            visited.add(path)
+            if path.edge.reviewed_id is not None:
+                ids.add(path.edge.reviewed_id)
+            if path.edge.staging_proof is not None:
+                pending.append(path.edge.staging_proof)
+            pending.append(path.suffix)
+        return sorted(ids)
+
+
+class _MissingLandedReleaseEdge(ValueError):
+    pass
+
+
+class _NoHistoryPath(ValueError):
+    pass
+
+
 class _HistoryProof:
     """Transition proofs scoped to one verification call and authority."""
 
@@ -460,8 +502,9 @@ class _HistoryProof:
         self.ctx = ctx
         self.publications = None
         self.releases = {}
-        self.staged_depths = {}
-        self.external_transitions = set()
+        self.paths = {}
+        self.graph_edges = {}
+        self.remaining = _MAX_HISTORY_STEPS
 
     def baseline(self, target_ref, head, required):
         permit = _park_validation.get()
@@ -559,15 +602,7 @@ class _HistoryProof:
             (self.authority, target_ref, commit),
         ).fetchall()
         if not rows:
-            predecessor = external_transition_predecessor(self.store, self.authority, target_ref, commit)
-            if predecessor is not None:
-                record = self.store.connection.execute(
-                    "SELECT record_id FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
-                    (self.authority, target_ref, commit),
-                ).fetchone()
-                if record is not None:
-                    self.external_transitions.add(record["record_id"])
-            return predecessor if predecessor is not None else self.publication_predecessor(target_ref, commit)
+            return None
         if len(rows) != 1:
             raise ValueError("staging commit has multiple staged-candidate records")
         try:
@@ -583,39 +618,87 @@ class _HistoryProof:
             raise ProvenanceError("provenance-corrupt", f"invalid staged-candidate provenance: {exc}") from exc
         return candidate["base"]
 
-    def staged_depth(self, target_ref, head, baseline):
+    def _release_history_edge(self, target_ref, commit):
+        parents = gitops.parents_of(self.repository, commit)
+        if len(parents) != 2:
+            return None
+        previous, staged = parents
+        try:
+            staging_ref, _ = self.release_edge(target_ref, previous, commit)
+        except _MissingLandedReleaseEdge:
+            return None
+        baseline = self.baseline(staging_ref, staged, required=True)
+        try:
+            staging_proof = self.history_path(staging_ref, staged, baseline)
+        except ProvenanceError as exc:
+            if not isinstance(exc.__cause__, _NoHistoryPath):
+                raise
+            # This landed edge cannot prove its staging input under the
+            # selected staging baseline. A reviewed release edge may still
+            # independently prove this endpoint.
+            return None
+        return _HistoryEdge(previous, staging_proof=staging_proof)
+
+    def _history_edges(self, target_ref, commit, release):
+        reviewed = _external_transitions(self.store, self.authority, target_ref, commit, self.remaining)
+        self.remaining -= len(reviewed)
+        if release:
+            landed = self._release_history_edge(target_ref, commit)
+            return ([landed] if landed is not None else []) + reviewed
+        staged = self.stage_predecessor(target_ref, commit)
+        published = self.publication_predecessor(target_ref, commit)
+        return [_HistoryEdge(head) for head in (staged, published) if head is not None] + reviewed
+
+    def history_path(self, target_ref, head, baseline, *, release=False):
         record = baseline["record"]
         base = record["baseline_head"]
-        key = (target_ref, record["id"], baseline["version"])
-        depths = self.staged_depths.setdefault(key, {base: 0})
-        pending = []
-        visited = set()
-        commit = head
+        key = (target_ref, record["id"], baseline["version"], release)
+        paths = self.paths.setdefault(key, {base: _HistoryPath(0)})
+        edges = self.graph_edges.setdefault(key, {})
         try:
-            while commit not in depths:
-                if commit in visited:
-                    raise ValueError("staging provenance contains a cycle")
-                if len(visited) >= _MAX_HISTORY_STEPS:
-                    raise ValueError("staging provenance exceeds the per-verification history bound")
-                visited.add(commit)
-                pending.append(commit)
-                commit = self.stage_predecessor(target_ref, commit)
-                if commit is None:
-                    raise ValueError("staging commit has no exact stage or completed publication transition")
+            return self._find_path(target_ref, head, release, paths, edges)
         except ProvenanceError as exc:
+            # Preserve diagnostics for errors in a release edge's staging proof.
+            if exc.baseline is not None:
+                raise
             raise ProvenanceError(
                 exc.code, str(exc), expected_head=base, observed_head=head, baseline=baseline,
             ) from exc
         except Exception as exc:
+            evidence = "release promotion" if release else "staging transition"
             raise ProvenanceError(
-                "provenance-unexplained", f"staging transition evidence is incomplete or inconsistent: {exc}",
+                "provenance-unexplained", f"{evidence} evidence is incomplete or inconsistent: {exc}",
                 expected_head=base, observed_head=head, baseline=baseline,
             ) from exc
-        depth = depths[commit]
-        for commit in reversed(pending):
-            depth += 1
-            depths[commit] = depth
-        return depth
+
+    def _find_path(self, target_ref, head, release, paths, edges):
+        pending = deque([head])
+        incoming = {head: None}
+        while pending:
+            commit = pending.popleft()
+            if commit in paths:
+                path = paths[commit]
+                if path is None:
+                    continue
+                while commit != head:
+                    child, edge = incoming[commit]
+                    path = _HistoryPath(path.depth + 1, edge, path)
+                    paths[child] = path
+                    commit = child
+                return path
+            if self.remaining <= 0:
+                raise ValueError("provenance exceeds the per-verification history bound")
+            self.remaining -= 1
+            if commit not in edges:
+                edges[commit] = self._history_edges(target_ref, commit, release)
+            for edge in edges[commit]:
+                if edge.predecessor not in incoming:
+                    incoming[edge.predecessor] = (commit, edge)
+                    pending.append(edge.predecessor)
+        # Only an exhausted search can prove that every visited node is a dead
+        # end. A back edge alone says nothing about reachability.
+        paths.update(dict.fromkeys(incoming))
+        raise _NoHistoryPath("no exact transition path reaches the selected baseline")
 
 
 def verify_staged_history(store, repository, authority, target_ref, head, *, required=False, ctx=None):
@@ -624,11 +707,11 @@ def verify_staged_history(store, repository, authority, target_ref, head, *, req
     baseline = proof.baseline(target_ref, head, required)
     if baseline is None:
         return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
-    transitions = proof.staged_depth(target_ref, head, baseline)
+    path = proof.history_path(target_ref, head, baseline)
     return {
         "status": "verified", "baseline": baseline, "head": head,
-        "transitions": transitions,
-        "reviewedExternalTransitions": sorted(proof.external_transitions),
+        "transitions": path.depth,
+        "reviewedExternalTransitions": path.reviewed_ids(),
     }
 
 
@@ -638,50 +721,11 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
     baseline = proof.baseline(target_ref, head, required)
     if baseline is None:
         return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
-    base = baseline["record"]["baseline_head"]
-    current = head
-    transitions = 0
-    visited = set()
-    try:
-        while current != base:
-            if current in visited:
-                raise ValueError("release provenance contains a cycle")
-            if len(visited) >= _MAX_HISTORY_STEPS:
-                raise ValueError("release provenance exceeds the per-verification history bound")
-            visited.add(current)
-            external_predecessor = external_transition_predecessor(
-                ctx.store, authority, target_ref, current,
-            )
-            if external_predecessor is not None:
-                row = ctx.store.connection.execute(
-                    "SELECT record_id FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
-                    (authority, target_ref, current),
-                ).fetchone()
-                if row is not None:
-                    proof.external_transitions.add(row["record_id"])
-                current = external_predecessor
-                transitions += 1
-                continue
-            parents = gitops.parents_of(repository, current)
-            if len(parents) != 2:
-                raise ValueError("release transition has no exact release and staging parents")
-            previous, staged = parents
-            staging_ref, _ = proof.release_edge(target_ref, previous, current)
-            staging_baseline = proof.baseline(staging_ref, staged, required=True)
-            proof.staged_depth(staging_ref, staged, staging_baseline)
-            current = previous
-            transitions += 1
-    except ProvenanceError:
-        raise
-    except Exception as exc:
-        raise ProvenanceError(
-            "provenance-unexplained", f"release promotion evidence is incomplete or inconsistent: {exc}",
-            expected_head=base, observed_head=head, baseline=baseline,
-        ) from exc
+    path = proof.history_path(target_ref, head, baseline, release=True)
     return {
         "status": "verified", "baseline": baseline, "head": head,
-        "transitions": transitions,
-        "reviewedExternalTransitions": sorted(proof.external_transitions),
+        "transitions": path.depth,
+        "reviewedExternalTransitions": path.reviewed_ids(),
     }
 
 
@@ -693,6 +737,8 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
         "AND gate='release' AND state='landed'",
         (authority, str(repository), target_ref, previous, commit),
     ).fetchall()
+    if not rows:
+        raise _MissingLandedReleaseEdge("release transition has no unique landed release promotion")
     if len(rows) != 1:
         raise ValueError("release transition has no unique landed release promotion")
     row = rows[0]
