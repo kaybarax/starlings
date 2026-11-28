@@ -3499,6 +3499,41 @@
           "const": "1.0"
         },
         "method": {
+          "const": "artifact.read"
+        },
+        "params": {
+          "$ref": "#/$defs/ArtifactReadQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
           "const": "authority.fence.get"
         },
         "params": {
@@ -5260,6 +5295,9 @@
                   "$ref": "#/$defs/Capabilities"
                 },
                 {
+                  "$ref": "#/$defs/ArtifactPage"
+                },
+                {
                   "$ref": "#/$defs/Principal"
                 },
                 {
@@ -6649,6 +6687,9 @@
         "candidateId": {
           "type": "string",
           "minLength": 1
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
         }
       }
     },
@@ -6704,6 +6745,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
         }
       }
     },
@@ -6779,6 +6823,9 @@
         },
         "testWeakening": {
           "type": "object"
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
         }
       }
     },
@@ -7193,9 +7240,102 @@
           "maxLength": 128
         }
       }
+    },
+    "ArtifactRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "profile",
+        "kind",
+        "resourceId",
+        "authorityScope",
+        "digest",
+        "byteLength"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "profile": {
+          "const": "legacy_cooperative"
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]{0,63}$"
+        },
+        "resourceId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,256}$"
+        },
+        "authorityScope": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 33554432
+        }
+      }
+    },
+    "ArtifactReadQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      }
+    },
+    "ArtifactPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "offset",
+        "contentBase64",
+        "nextCursor"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contentBase64": {
+          "type": "string",
+          "maxLength": 43692,
+          "contentEncoding": "base64"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2048
+        }
+      }
     }
   },
   "readOnlyMethods": [
+    {
+      "method": "artifact.read",
+      "paramsSchema": "ArtifactReadQuery"
+    },
     {
       "method": "assignment.get",
       "paramsSchema": "ResourceQuery"

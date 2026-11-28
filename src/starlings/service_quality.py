@@ -13,6 +13,7 @@ import re
 
 from . import audit, batches, gitops, runner, verifier
 from .errors import ApiError
+from .service_artifacts import ArtifactError, ArtifactRef, capture_service_result, read_service_result_page
 from .service import Response, _failure
 
 
@@ -227,7 +228,19 @@ def create_plan(service, request):
         parents = result.get("candidate", {}).get("parents")
         if parents != [expected["expectedObjectId"], expected["expectedStagingObjectId"]]:
             return _failure("stale_candidate")
-    return Response(True, plan_projection(result))
+    plan_id = result.get("plan_id")
+    if type(plan_id) is not str or not plan_id:
+        return _failure("parked_conflict", details={"reason": "artifact_invalid_content"})
+    try:
+        artifact = capture_service_result(
+            service, kind="plan.result", resource_id=plan_id,
+            payload={"status": status, "data": result},
+        )
+    except ArtifactError as exc:
+        return _artifact_failure(exc)
+    data = plan_projection(result)
+    data["resultArtifact"] = artifact.to_dict()
+    return Response(True, data)
 
 
 def plan_projection(result):
@@ -344,11 +357,22 @@ def start_run(service, request):
             return Response(False, error=ApiError.create("failed_check", details=details))
         return _owner_failure(exc)
     data = _run_projection(status, result)
+    resource_id = result.get("run_id") or result.get("receipt_id") or result.get("plan_id")
+    if type(resource_id) is not str or not resource_id:
+        return _failure("parked_conflict", details={"reason": "artifact_invalid_content"})
+    try:
+        artifact = capture_service_result(
+            service, kind="run.result", resource_id=resource_id,
+            payload={"status": status, "data": result},
+        )
+    except ArtifactError as exc:
+        return _artifact_failure(exc)
+    data["resultArtifact"] = artifact.to_dict()
     if status == "failed":
         return Response(False, error=ApiError.create("failed_check", details={
             key: data[key] for key in ("status", "runId", "receiptId", "planId", "outcome")
             if key in data and type(data[key]) in (str, int, bool, type(None))
-        }))
+        } | {"resultArtifact": artifact.to_dict()}))
     return Response(True, data)
 
 
@@ -480,7 +504,54 @@ def check_receipt(service, request):
         status, data = verifier.check(service.context, request.arguments["receiptId"], request.arguments.get("target"))
     except batches.Failure as exc:
         return _owner_failure(exc)
-    return Response(True, receipt_check_projection(data.get("status", status), data))
+    # This call intentionally executes verifier.check first every time. The
+    # artifact freezes this invocation's result; it is never used as a cached
+    # substitute for current verification.
+    receipt_id = request.arguments["receiptId"]
+    try:
+        artifact = capture_service_result(
+            service, kind="receipt.check", resource_id=receipt_id,
+            payload={"status": status, "data": data},
+        )
+    except ArtifactError as exc:
+        return _artifact_failure(exc)
+    result = receipt_check_projection(data.get("status", status), data)
+    result["resultArtifact"] = artifact.to_dict()
+    return Response(True, result)
+
+
+def _artifact_failure(exc):
+    # Keep the API catalog stable; the bounded reason distinguishes capacity,
+    # storage, and malformed-producer failures without exposing OS text.
+    reason = exc.code if type(exc.code) is str and len(exc.code) <= 64 else "artifact_invalid_content"
+    return _failure("parked_conflict", details={"reason": reason})
+
+
+def read_artifact(service, request):
+    """Read one immutable artifact page through the public client port."""
+    args = request.arguments
+    if (set(args) - {"reference", "cursor"} or "reference" not in args or request.expected
+            or ("cursor" in args and type(args["cursor"]) is not str)):
+        return _failure("invalid_request")
+    try:
+        reference = ArtifactRef.parse(args["reference"])
+    except ArtifactError:
+        return _failure("invalid_request")
+    try:
+        page = read_service_result_page(
+            service, reference, resource_id=reference.resource_id, kind=reference.kind,
+            cursor=args.get("cursor"),
+        )
+    except ArtifactError as exc:
+        if exc.code == "artifact_profile_denied":
+            return _failure("policy_denied")
+        if exc.code in {
+            "artifact_invalid_reference", "artifact_invalid_cursor", "artifact_stale_cursor",
+            "artifact_not_found", "artifact_authority_mismatch",
+        }:
+            return _failure("invalid_request")
+        return _artifact_failure(exc)
+    return Response(True, page.to_dict())
 
 
 def receipt_check_projection(status, data):
