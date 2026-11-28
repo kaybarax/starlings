@@ -365,6 +365,182 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(json.loads(plan["record"])["kind"], "approval-plan")
 
+    def make_recovery_service(self, ctx, local, generation):
+        mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative", "modeGeneration": generation,
+            "modeConfigurationDigest": "sha256:" + "f" * 64,
+        })
+        authority_context = AuthorityContext(
+            mode, principal_id=f"{generation}-principal", roles=frozenset({"coordinator"}),
+        )
+        return AuthorityService(ctx, authority_context, local)
+
+    def reconcile_ambiguous_window(self, ctx, local, window_id, generation):
+        coordinator = self.make_recovery_service(ctx, local, generation)
+        fence = coordinator.call(Request(
+            "recovery.fence.get", {"resourceType": "release-window", "windowId": window_id},
+        ))
+        if not fence.ok:
+            from starlings import service_recovery_window_read
+            import hashlib
+            from starlings import release_windows
+            window = ctx.store.connection.execute(
+                "SELECT * FROM release_windows WHERE id=?", (window_id,),
+            ).fetchone()
+            binding = release_windows._window_binding(ctx.store, window)
+            leases = [dict(row) for row in ctx.store.connection.execute(
+                "SELECT resource,owner,expires FROM leases WHERE resource LIKE 'target:%' OR resource=?",
+                ("release-window:" + window_id,),
+            ).fetchall()]
+            owner_lease = ctx.store.connection.execute(
+                "SELECT owner,token,expires FROM leases WHERE resource=?",
+                ("release-window:" + window_id,),
+            ).fetchone()
+            frozen = release_windows.frozen_inputs(ctx.store, window_id)
+            prefix = f"target:{coordinator.authority}:"
+            protected = binding.get("protectedTargets")
+            diagnostics = {
+                "state": window["state"], "closed": window["closed"],
+                "version": window["version"], "target": window["target"],
+                "request_digest_length": len(window["request_digest"]),
+                "binding": binding, "now": ctx.store.clock(), "leases": leases,
+                "authority_digest_matches": binding.get("authorityDigest") == hashlib.sha256(
+                    window["authority"].encode("utf-8"),
+                ).hexdigest(),
+                "binding_matches": {
+                    "resource": binding.get("resource") == "release-window:" + window_id,
+                    "request_digest": binding.get("requestDigest") == window["request_digest"],
+                    "target": binding.get("target") == window["target"],
+                    "owner": binding.get("owner") == window["operation_id"],
+                    "correlation": binding.get("correlationId") == window["correlation_id"],
+                    "deadline": type(binding.get("deadline")) in (int, float),
+                    "seconds": type(binding.get("seconds")) is int and 0 < binding["seconds"] <= 86400,
+                    "version": type(window["version"]) is int and window["version"] >= 1,
+                    "target_ref": type(window["target"]) is str and window["target"].startswith("refs/heads/"),
+                },
+                "owner_token_matches": hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() == binding["tokenDigest"],
+                "protected_valid": type(protected) is list and all(
+                    type(resource) is str and resource.startswith(prefix)
+                    and resource[len(prefix):].startswith("refs/heads/") for resource in protected
+                ),
+                "protected_live": [dict(row) for row in ctx.store.connection.execute(
+                    "SELECT resource,expires FROM leases WHERE resource IN ("
+                    + ",".join("?" for _ in protected) + ")", protected,
+                ).fetchall()],
+                "input_digest_matches": frozen is not None and hashlib.sha256(json.dumps(
+                    frozen["inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest() == frozen["digest"],
+                "observed": git(local, "rev-parse", window["target"]),
+            }
+            direct = service_recovery_window_read.fence(coordinator, Request(
+                "recovery.fence.get", {"resourceType": "release-window", "windowId": window_id},
+            ))
+            self.fail(f"window recovery fence failed: {fence.error}; direct={direct}; facts={diagnostics}")
+        response = coordinator.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window_id,
+             "requestDigest": fence.data["requestDigest"],
+             "inputDigest": fence.data["inputDigest"],
+             "evidenceRef": "fixture:trunk-window-recovery"},
+            {"resourceVersion": fence.data["resourceVersion"],
+             "expectedRef": fence.data["targetRef"],
+             "expectedObjectId": fence.data["observedObjectId"]},
+        ))
+        return response
+
+    def expire_recovery_leases(self, ctx, local, window_id):
+        with ctx.store.transaction() as tx:
+            tx.execute(
+                "UPDATE leases SET expires=0 WHERE resource IN (?, ?)",
+                ("release-window:" + window_id, f"target:{local}:refs/heads/main"),
+            )
+
+    def test_real_service_recovery_reconciles_exact_completed_mirror_proof(self):
+        ctx, local = self.prepare()
+        service = self.make_trunk_service(ctx, local, "trunk-window-recovery-success")
+        fence = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(fence.ok, fence.error)
+        release_response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "publish", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            fence.data,
+            "trunk-window-recovery-success-release",
+        ))
+        self.assertTrue(release_response.ok, release_response.error)
+        window_id = release_response.data["releaseWindowId"]
+        with ctx.store.transaction() as tx:
+            tx.execute(
+                "UPDATE release_windows SET state='ambiguous',outcome=NULL,closed=NULL WHERE id=?",
+                (window_id,),
+            )
+        self.expire_recovery_leases(ctx, local, window_id)
+        reconciled = self.reconcile_ambiguous_window(
+            ctx, local, window_id, "trunk-window-recovery-coordinator",
+        )
+        self.assertTrue(reconciled.ok, reconciled.error)
+        self.assertEqual(reconciled.data["outcome"], "reconciled")
+        self.assertEqual(reconciled.data["evidence"]["resolution"], "landed")
+        self.assertEqual(
+            reconciled.data["evidence"]["basis"],
+            "same-operation-trunk-promotion-and-provider-proof",
+        )
+        self.assertEqual(
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"),
+            release_response.data["commit"],
+        )
+        window = ctx.store.connection.execute(
+            "SELECT state,outcome FROM release_windows WHERE id=?", (window_id,),
+        ).fetchone()
+        self.assertEqual((window["state"], window["outcome"]), ("closed", "reconciled"))
+
+    def test_real_service_recovery_leaves_local_only_provider_intent_ambiguous(self):
+        ctx, local = self.prepare()
+        service = self.make_trunk_service(ctx, local, "trunk-window-recovery-pending")
+        fence = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(fence.ok, fence.error)
+        provider_before = fence.data["expectedUpstreamTargetObjectId"]
+
+        def interrupt_before_provider_dispatch(point, _facts):
+            if point == "trunk-provider-before-dispatch":
+                raise RuntimeError("fixture interruption before provider dispatch")
+
+        ctx.hook = interrupt_before_provider_dispatch
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "publish", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            fence.data,
+            "trunk-window-recovery-pending-release",
+        ))
+        self.assertFalse(response.ok)
+        window = ctx.store.connection.execute(
+            "SELECT id,state,outcome FROM release_windows",
+        ).fetchone()
+        self.assertEqual(window["state"], "ambiguous")
+        self.assertEqual(
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"), provider_before,
+        )
+        local_after = git(local, "rev-parse", "refs/heads/main")
+        self.assertNotEqual(local_after, provider_before)
+        promotion = ctx.store.connection.execute(
+            "SELECT state,new FROM promotions",
+        ).fetchone()
+        self.assertIn(promotion["state"], {"intent", "ambiguous"})
+        self.assertEqual(promotion["new"], local_after)
+        provider_journal = ctx.store.connection.execute(
+            "SELECT state FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()
+        self.assertEqual(provider_journal["state"], "intent")
+        self.expire_recovery_leases(ctx, local, window["id"])
+        reconciled = self.reconcile_ambiguous_window(
+            ctx, local, window["id"], "trunk-window-recovery-pending-coordinator",
+        )
+        self.assertTrue(reconciled.ok, reconciled.error)
+        self.assertEqual(reconciled.data["outcome"], "ambiguous")
+        self.assertEqual(reconciled.data["state"], "ambiguous")
+        self.assertEqual(
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"), provider_before,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
