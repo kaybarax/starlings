@@ -1,0 +1,11 @@
+# MS1-17 staging publication transitions
+
+The prior guard followed the release commit's first parent when the staging baseline was also on the release lineage. In the normal mirror flow, the first parent is the old release head and the second parent is the staging head that the publication replaced. The original public sync regression parks staging after the first successful two-ref publication.
+
+Staging verification now walks backwards from the observed head to the selected staging baseline. An immutable stage record supplies the actual first parent. A unique completed two-ref publish journal supplies the staging predecessor after matching the release and staging refspecs, their recorded preheads, and the confirmed postheads. The matching landed release independently binds the authority, repository identity, batch, targets, exact Git parents and tree, canonical plan and candidate, passing signed receipt, and approval grants at promotion intent. Release verification checks its own first-parent transitions and proves their staging inputs. Each check uses a per-call cache for the release edge evidence and the staging paths it has proved.
+
+When both upstream refs reflect an exact push whose journal is unfinished, sync returns `publish-recovery` before updating protected refs or parking staging. Publish uses the existing recovery operation to finish the known effect under the existing target leases and verifies the completed staging history. An unrelated upstream head still creates a persistent park.
+
+The disposable mirror tests exercise three consecutive releases with both targets anchored at the original commit and with only staging anchored at the first staged commit. They verify public sync after each publication and show that each landed edge is checked once in a release proof. Further cases cover a release-only publication copied onto staging, an ambiguous duplicate publication journal, a cross-authority plan, revoked approvals after publication, missing retained receipt evidence, the exact after-push interruption, and an unrelated upstream advance with an unfinished publication.
+
+The common-baseline regression failed against the prior source with exit status 1. The focused tests, operator-denylist guard, and Ruff passed on the corrected source. Raw fixture output is retained in the private review evidence directory.

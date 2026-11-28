@@ -201,6 +201,170 @@ class SyncTests(MirrorCase):
             )
         self.assertEqual(result["status"], "verified")
 
+    def stage_for_publication(self, m, number):
+        batch = f"stage-{number}"
+        self.call(m, batches.prepare, batch, ["ledger"], str(m.authority))
+        assigned = self.call(m, batches.assign, batch, "change", "ledger", "worker-a", [])
+        worktree = Path(assigned["worktree"])
+        (worktree / "ledger.txt").write_text(f"total = {number}\n")
+        git(worktree, "add", "ledger.txt")
+        git(worktree, "commit", "--quiet", "-m", f"stage change {number}")
+        tip = git(worktree, "rev-parse", "HEAD")
+        self.call(m, batches.handoff, batch, "change", tip, f"review:{batch}", [])
+        self.call(m, batches.assemble, batch, "ledger")
+        self.call(m, batches.freeze, batch, "ledger")
+        staged = self.call(m, batches.stage, batch, ["ledger"])["staging_head"]
+        git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        self.sync(m)
+        return staged
+
+    def enroll(self, m, *branches):
+        with m.context() as ctx:
+            for branch in branches:
+                provenance.set_active_baseline(
+                    ctx.store, m.authority, str(m.authority), f"refs/heads/{branch}",
+                    m.head(branch, m.authority), expected_version=0, expected_record_id=None,
+                )
+
+    def check_publication_rounds(self, m, rounds, initial_steps):
+        for number in range(1, rounds + 1):
+            staging = self.stage_for_publication(m, number) if number > 1 or initial_steps else m.head("dev")
+            release = m.head("main")
+            plan, _, _ = self.land(m, f"release-{number}")
+            self.assertEqual(plan["candidate"]["parents"], [release, staging])
+            published = self.call(m, upstream.publish, str(m.authority))
+            self.assertTrue(published["published"])
+            self.assertEqual(m.head("main"), m.head("dev"))
+            status = self.sync(m)["provenance"]
+            expected_steps = initial_steps + 2 * number - 1
+            self.assertEqual(status["dev"]["upstream"]["transitions"], expected_steps)
+            self.assertEqual(status["dev"]["authority"]["transitions"], expected_steps)
+            with m.context() as ctx:
+                result = provenance.verify_staged_history(
+                    ctx.store, m.authority, str(m.authority), "refs/heads/dev",
+                    m.head("dev"), required=True, ctx=ctx,
+                )
+            self.assertEqual(result["transitions"], expected_steps)
+
+    def test_published_staging_walk_uses_journalled_staging_parent_even_with_shared_baseline(self):
+        m = self.make()
+        self.ready(m)
+        self.assertEqual(m.head("main"), m.head("dev"))
+        self.enroll(m, "main", "dev")
+        self.check_publication_rounds(m, rounds=3, initial_steps=1)
+        with m.context() as ctx, patch.object(
+            provenance, "verify_landed_release_edge", wraps=provenance.verify_landed_release_edge,
+        ) as edge:
+            release = provenance.verify_release_history(
+                ctx, m.authority, str(m.authority), "refs/heads/main",
+                m.head("main"), required=True,
+            )
+        self.assertEqual(release["transitions"], 3)
+        self.assertEqual(edge.call_count, 3)
+
+    def test_published_staging_walk_across_three_releases_with_only_dev_enrolled(self):
+        m = self.make()
+        self.ready(m)
+        self.stage_for_publication(m, 99)
+        self.enroll(m, "dev")
+        self.check_publication_rounds(m, rounds=3, initial_steps=0)
+        self.assertEqual(self.sync(m)["provenance"]["main"]["status"], "unsupported")
+
+    def test_published_staging_rejects_cross_authority_plan_evidence(self):
+        m = self.make()
+        self.ready(m)
+        self.enroll(m, "dev")
+        self.stage_for_publication(m, 1)
+        plan, _, _ = self.land(m)
+        self.call(m, upstream.publish, str(m.authority))
+        with m.context() as ctx:
+            ctx.store.connection.execute(
+                "UPDATE plans SET authority=? WHERE id=?", ("different-authority", plan["plan_id"]),
+            )
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
+        self.assertEqual(park["observed_head"], m.head("dev"))
+
+    def test_published_staging_requires_one_exact_completed_journal(self):
+        m = self.make()
+        self.ready(m)
+        self.enroll(m, "dev")
+        self.stage_for_publication(m, 1)
+        self.land(m)
+        self.call(m, upstream.publish, str(m.authority))
+        with m.context() as ctx:
+            ctx.store.connection.execute(
+                "INSERT INTO authority_journal(id, operation, state, details, created, updated) "
+                "SELECT 'duplicate-publication', operation, state, details, created, updated "
+                "FROM authority_journal WHERE operation='publish' AND state='complete'",
+            )
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
+        self.assertEqual(park["observed_head"], m.head("dev"))
+
+    def interrupt_staging_publication(self, m):
+        self.ready(m)
+        self.enroll(m, "main", "dev")
+        staging = self.stage_for_publication(m, 1)
+        plan, _, _ = self.land(m)
+
+        def interrupt(point, _):
+            if point == "after-push":
+                raise RuntimeError("interrupted after publication push")
+
+        with m.context(hook=interrupt) as ctx, self.assertRaisesRegex(RuntimeError, "interrupted after publication push"):
+            upstream.publish(ctx, str(m.authority))
+        commit = plan["candidate"]["commit"]
+        self.assertEqual((m.head("main"), m.head("dev"), m.head("dev", m.authority)), (commit, commit, staging))
+        return staging, commit
+
+    def test_enrolled_sync_leaves_exact_incomplete_publication_for_publish_recovery(self):
+        m = self.make()
+        staging, commit = self.interrupt_staging_publication(m)
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "publish-recovery")
+        self.assertEqual(m.head("dev", m.authority), staging)
+        with m.context() as ctx:
+            self.assertIsNone(provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev"))
+        recovered = self.call(m, upstream.publish, str(m.authority))
+        self.assertTrue(recovered["recovered"])
+        self.assertFalse(recovered["published"])
+        self.assertEqual(m.head("dev", m.authority), commit)
+        self.assertEqual(self.sync(m)["provenance"]["dev"]["upstream"]["transitions"], 2)
+
+    def test_enrolled_sync_parks_unexplained_head_despite_incomplete_publish_intent(self):
+        m = self.make()
+        staging, _ = self.interrupt_staging_publication(m)
+        unrelated = m.commit({"out-of-band.txt": "external\n"}, branch="dev")
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        self.assertEqual(m.head("dev", m.authority), staging)
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
+        self.assertEqual(park["observed_head"], unrelated)
+
+    def test_published_staging_uses_approval_at_landing_and_requires_retained_receipt(self):
+        m = self.make(approvals=1)
+        self.ready(m)
+        self.enroll(m, "dev")
+        self.stage_for_publication(m, 1)
+        self.call(m, batches.prepare, "approved-release", ["release"], str(m.authority))
+        plan = self.call(m, verifier.plan, "approved-release", "release")
+        grant = self.call(m, promotion.approve, plan["plan_id"], "reviewer", 86400, "review:release")
+        run = self.call(m, runner.run, plan["plan_id"])
+        self.call(m, promotion.promote, plan["plan_id"], run["receipt_id"])
+        self.call(m, upstream.publish, str(m.authority))
+        self.call(m, promotion.revoke, grant["approval_id"])
+        self.assertEqual(self.sync(m)["provenance"]["dev"]["upstream"]["transitions"], 2)
+        retained = m.state / run["receipt"]["artifacts"][0][0]
+        retained.unlink()
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+
     def test_release_commit_copied_to_dev_without_publish_staging_is_parked(self):
         m = self.make(publish_staging=False)
         m.commit({"feature.txt": "one\n"})

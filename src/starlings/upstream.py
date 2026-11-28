@@ -256,9 +256,46 @@ def ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_
         raise Failure("stale", "policy-changed", "the governing policy or trust record changed before target leases were acquired; retry using the current policy", {"expected_trust_digest": initial_trust_digest, "current_trust_digest": digest})
 
 
-def verify_enrolled_heads(ctx, authority, policy, ours, upstream_heads, result):
+def _pending_publish_effect(ctx, authority, policy, ours, remote):
+    """Identify the exact observed effect of one unfinished two-ref publication."""
+    release, staging = branches(policy)
+    commit = remote[release]
+    if commit is None or remote[staging] != commit or ours[release] != commit:
+        return None
+    try:
+        pending = pending_journals(ctx, "publish", authority)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if len(pending) != 1:
+        return None
+    row, details = pending[0]
+    release_ref, staging_ref = f"refs/heads/{release}", f"refs/heads/{staging}"
+    parents = gitops.parents_of(authority, commit)
+    if len(parents) != 2:
+        return None
+    old_release, old_staging = parents
+    if (details.get("commit") != commit or details.get("publish_staging") is not True
+            or details.get("upstream") != redact(policy["authority"]["upstream"])
+            or details.get("refspecs") != [f"{commit}:{release_ref}", f"{commit}:{staging_ref}"]
+            or details.get("expected") != {release: old_release, staging: old_staging}
+            or details.get("authority_before") != {release: commit, staging: old_staging}
+            or ours[staging] not in (old_staging, commit)):
+        return None
+    try:
+        proven_staging, landed_at = provenance.verify_landed_release_edge(
+            ctx, authority, str(authority), release_ref, old_release, commit,
+        )
+    except (ValueError, TypeError, KeyError, Failure, gitops.GitError):
+        return None
+    if proven_staging != staging_ref or landed_at > row["created"]:
+        return None
+    return row["id"], old_staging
+
+
+def verify_enrolled_heads(ctx, authority, policy, ours, upstream_heads, result, *, allow_publish_recovery=False):
     """Validate all explicitly enrolled mirror heads before any local ref update."""
     states = {}
+    pending_publish = None
     release, staging = branches(policy)
     for branch in (release, staging):
         target_ref = f"refs/heads/{branch}"
@@ -299,17 +336,34 @@ def verify_enrolled_heads(ctx, authority, policy, ours, upstream_heads, result):
                 }, "park": incident,
             }) from exc
 
+        local_head, remote_head = ours[branch], upstream_heads[branch]
+        if branch == staging:
+            pending_publish = _pending_publish_effect(ctx, authority, policy, ours, upstream_heads)
+            if pending_publish is not None:
+                # Until the journal completes, prove the prior staging head and
+                # keep the observed postcondition out of verified history.
+                _, prior_head = pending_publish
+                local_head = remote_head = prior_head
         try:
-            remote_state = validate(upstream_heads[branch])
+            remote_state = validate(remote_head)
         except provenance.ProvenanceError as exc:
             reject(exc, ours.get(branch), upstream_heads.get(branch))
-        local_head = ours.get(branch)
         try:
             local_state = validate(local_head)
         except provenance.ProvenanceError as exc:
             reject(exc, upstream_heads.get(branch), local_head)
         states[branch] = {"status": "verified", "upstream": remote_state, "authority": local_state}
-    result["provenance"] = states
+    if pending_publish is not None:
+        journal_id, _ = pending_publish
+        if not allow_publish_recovery:
+            raise Failure(
+                "blocked", "publish-recovery",
+                "upstream reflects a recorded publication that still needs starlings authority publish to finish",
+                {"journal_id": journal_id, "upstream_heads": upstream_heads},
+            )
+    else:
+        result["provenance"] = states
+    return pending_publish is not None
 
 
 def unresolved_failure(operation, row, details, observed):
@@ -484,13 +538,20 @@ def publish(ctx, authority=None, owner=None, seconds=600):
         result["commit"] = held
         if held is None:
             raise Failure("blocked", "nothing-to-publish", f"the authority has no {release} branch; run starlings authority sync first", result)
-        verify_enrolled_heads(
+        pending_effect = verify_enrolled_heads(
             ctx, authority, policy,
             {release: held, staging: ours_staging},
             {release: release_head, staging: staging_head}, result,
+            allow_publish_recovery=True,
         )
         still_held()
         retry_journal, recovered = recover_publish(ctx, authority, policy, release_head, staging_head, held)
+        if pending_effect:
+            verify_enrolled_heads(
+                ctx, authority, policy,
+                {release: held, staging: gitops.resolve(authority, f"refs/heads/{staging}")},
+                {release: release_head, staging: staging_head}, result,
+            )
         if held == release_head or (has_commit(authority, release_head) and gitops.is_ancestor(authority, held, release_head)):
             result.update({"published": False, "state": "up-to-date", "recovered": recovered, "note": f"the upstream {release} already contains the authority {release} {held}; nothing to publish"})
             return "ok", result

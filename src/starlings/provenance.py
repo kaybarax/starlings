@@ -225,321 +225,327 @@ def park(store, authority, target_ref, *, expected_head, observed_head, baseline
         return dict(tx.execute("SELECT * FROM provenance_parks WHERE park_id=?", (park_id,)).fetchone())
 
 
-def _published_staging_bridge(ctx, repository, authority, target_ref, old_head, commit):
-    """Prove this exact release commit was explicitly published to staging.
+class _HistoryProof:
+    """Transition proofs scoped to one verification call and authority."""
 
-    A release commit's first parent is the release head, so publishing it to
-    staging does not make the previous staging head part of its first-parent
-    chain.  The completed publication journal is the narrowly scoped bridge.
-    """
-    staging = target_ref.removeprefix("refs/heads/")
-    journals = ctx.store.connection.execute(
-        "SELECT * FROM authority_journal WHERE operation='publish' AND state='complete' ORDER BY created"
-    ).fetchall()
-    matches = []
-    for row in journals:
-        try:
-            details = json.loads(row["details"])
-            expected = details.get("expected")
-            before = details.get("authority_before")
+    def __init__(self, store, repository, authority, ctx):
+        self.store = store
+        self.repository = repository
+        self.authority = authority
+        self.ctx = ctx
+        self.publications = None
+        self.releases = {}
+        self.staged_depths = {}
+
+    def baseline(self, target_ref, head, required):
+        assert_unparked(self.store, self.authority, target_ref)
+        baseline = get_active_baseline(self.store, self.authority, target_ref)
+        if baseline is None:
+            if required:
+                raise ProvenanceError(
+                    "provenance-not-configured",
+                    f"{target_ref} has no explicitly selected provenance baseline",
+                    observed_head=head,
+                )
+            return None
+        base = baseline["record"]["baseline_head"]
+        if gitops.resolve(self.repository, base) != base:
+            raise ProvenanceError(
+                "provenance-corrupt", "selected provenance baseline is missing from the authority object database",
+                expected_head=base, observed_head=head, baseline=baseline,
+            )
+        if type(head) is not str or gitops.resolve(self.repository, head) != head:
+            raise ProvenanceError(
+                "provenance-unexplained", "observed protected head is not a commit in the authority object database",
+                expected_head=base, observed_head=head, baseline=baseline,
+            )
+        return baseline
+
+    def publication_predecessor(self, target_ref, commit):
+        if self.ctx is None:
+            return None
+        if self.publications is None:
+            self.publications = {}
+            for row in self.store.connection.execute(
+                "SELECT details, created FROM authority_journal WHERE operation='publish' AND state='complete'"
+            ):
+                try:
+                    details = json.loads(row["details"])
+                except (ValueError, TypeError):
+                    continue
+                if (isinstance(details, dict) and details.get("authority") == self.authority
+                        and details.get("publish_staging") is True and isinstance(details.get("commit"), str)):
+                    self.publications.setdefault(details["commit"], []).append((row["created"], details))
+        journals = self.publications.get(commit)
+        if not journals:
+            return None
+        parents = gitops.parents_of(self.repository, commit)
+        if len(parents) != 2:
+            return None
+        old_release, old_staging = parents
+        matches = []
+        for created, details in journals:
             refspecs = details.get("refspecs")
-            if (details.get("authority") != authority
-                    or details.get("commit") != commit
-                    or details.get("publish_staging") is not True
-                    or not isinstance(expected, dict) or not isinstance(before, dict)
-                    or not isinstance(refspecs, list)
-                    or f"{commit}:{target_ref}" not in refspecs
-                    or expected.get(staging) != old_head
-                    or before.get(staging) != old_head):
+            if (not isinstance(refspecs, list) or len(refspecs) != 2
+                    or refspecs[1] != f"{commit}:{target_ref}"
+                    or not isinstance(refspecs[0], str) or not refspecs[0].startswith(f"{commit}:refs/heads/")):
                 continue
-            promotions = ctx.store.connection.execute(
-                "SELECT * FROM promotions WHERE authority=? AND gate='release' AND state='landed' AND new=? ORDER BY created",
-                (authority, commit),
-            ).fetchall()
-            for promotion in promotions:
-                release = promotion["target"].removeprefix("refs/heads/")
-                if (expected.get(release) != promotion["old"]
-                        or before.get(release) != commit
-                        or details.get("upstream_heads") != [commit, commit]
-                        or f"{commit}:refs/heads/{release}" not in refspecs):
-                    continue
-                candidate = ctx.store.connection.execute(
-                    "SELECT staging_head FROM release_candidates WHERE id=? AND commit_sha=?",
-                    (promotion["candidate_id"], commit),
-                ).fetchone()
-                if candidate is None or candidate["staging_head"] != old_head:
-                    continue
-                matches.append({"journal_id": row["id"], "promotion": promotion, "staging_head": old_head})
-        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
-            continue
-    return matches[0] if len(matches) == 1 else None
+            release_ref = refspecs[0].split(":", 1)[1]
+            _authority_ref(self.authority, release_ref)
+            if release_ref == target_ref:
+                continue
+            release = release_ref.removeprefix("refs/heads/")
+            staging = target_ref.removeprefix("refs/heads/")
+            post = {release: commit, staging: commit}
+            confirmed = details.get("upstream_heads") == [commit, commit]
+            recovered = details.get("recovered") is True and details.get("observed_heads") == post
+            if (details.get("expected") == {release: old_release, staging: old_staging}
+                    and details.get("authority_before") == {release: commit, staging: old_staging}
+                    and (confirmed or recovered)):
+                matches.append((created, release_ref))
+        if len(matches) != 1:
+            return None
+        created, release_ref = matches[0]
+        staging_ref, finished = self.release_edge(release_ref, old_release, commit)
+        if staging_ref != target_ref or finished > created:
+            raise ValueError("staging publication does not match the landed release targets or timing")
+        return old_staging
+
+    def release_edge(self, target_ref, previous, commit):
+        # An edge has no baseline dependency. A publication walk proves the
+        # staging parent separately as its next step.
+        key = (target_ref, previous, commit)
+        if key not in self.releases:
+            self.releases[key] = verify_landed_release_edge(
+                self.ctx, self.repository, self.authority, target_ref, previous, commit,
+            )
+        return self.releases[key]
+
+    def stage_predecessor(self, target_ref, commit):
+        rows = self.store.connection.execute(
+            "SELECT candidate_id FROM staged_candidate_provenance WHERE authority=? AND target_ref=? AND candidate_commit=?",
+            (self.authority, target_ref, commit),
+        ).fetchall()
+        if not rows:
+            return self.publication_predecessor(target_ref, commit)
+        if len(rows) != 1:
+            raise ValueError("staging commit has multiple staged-candidate records")
+        try:
+            item = get_staged_candidate(self.store, self.authority, target_ref, rows[0]["candidate_id"])
+            if item is None:
+                raise ValueError("staged-candidate provenance record is missing")
+            candidate = item["candidate"]
+            if (candidate["commit"] != commit
+                    or gitops.parents_of(self.repository, commit) != tuple(candidate["parents"])
+                    or gitops.tree_of(self.repository, commit) != candidate["tree"]):
+                raise ValueError("actual staged-candidate commit, parents or tree differ from the immutable record")
+        except (ValueError, TypeError, KeyError, gitops.GitError) as exc:
+            raise ProvenanceError("provenance-corrupt", f"invalid staged-candidate provenance: {exc}") from exc
+        return candidate["base"]
+
+    def staged_depth(self, target_ref, head, baseline):
+        record = baseline["record"]
+        base = record["baseline_head"]
+        key = (target_ref, record["id"], baseline["version"])
+        depths = self.staged_depths.setdefault(key, {base: 0})
+        pending = []
+        visited = set()
+        commit = head
+        try:
+            while commit not in depths:
+                if commit in visited:
+                    raise ValueError("staging provenance contains a cycle")
+                visited.add(commit)
+                pending.append(commit)
+                commit = self.stage_predecessor(target_ref, commit)
+                if commit is None:
+                    raise ValueError("staging commit has no exact stage or completed publication transition")
+        except ProvenanceError as exc:
+            raise ProvenanceError(
+                exc.code, str(exc), expected_head=base, observed_head=head, baseline=baseline,
+            ) from exc
+        except Exception as exc:
+            raise ProvenanceError(
+                "provenance-unexplained", f"staging transition evidence is incomplete or inconsistent: {exc}",
+                expected_head=base, observed_head=head, baseline=baseline,
+            ) from exc
+        depth = depths[commit]
+        for commit in reversed(pending):
+            depth += 1
+            depths[commit] = depth
+        return depth
 
 
 def verify_staged_history(store, repository, authority, target_ref, head, *, required=False, ctx=None):
-    """Check every first-parent integration transition against immutable stage records."""
-    assert_unparked(store, authority, target_ref)
-    baseline = get_active_baseline(store, authority, target_ref)
+    """Walk the enrolled staging target's exact stage and publication transitions."""
+    proof = _HistoryProof(store, repository, authority, ctx)
+    baseline = proof.baseline(target_ref, head, required)
     if baseline is None:
-        if required:
-            raise ProvenanceError(
-                "provenance-not-configured",
-                f"{target_ref} has no explicitly selected provenance baseline",
-                expected_head=None, observed_head=head,
-            )
         return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
-    baseline_head = baseline["record"]["baseline_head"]
-    if gitops.resolve(repository, baseline_head) != baseline_head:
-        raise ProvenanceError(
-            "provenance-corrupt", "selected provenance baseline is missing from the authority object database",
-            expected_head=baseline_head, observed_head=head, baseline=baseline,
-        )
-    if type(head) is not str or gitops.resolve(repository, head) != head:
-        raise ProvenanceError(
-            "provenance-unexplained", "observed protected head is not a commit in the authority object database",
-            expected_head=baseline_head, observed_head=head, baseline=baseline,
-        )
-    history = gitops.git(repository, "rev-list", "--first-parent", head).stdout.splitlines()
-    if baseline_head in history:
-        baseline_index = history.index(baseline_head)
-        forward = list(reversed(history[:baseline_index]))
-        previous = baseline_head
-    else:
-        # The only allowed gap from the staged first-parent lineage is an
-        # exact publish_staging journal for a release candidate whose second
-        # parent is this previously enrolled staging head.
-        bridge = None
-        bridge_index = None
-        if ctx is not None:
-            for index, commit in enumerate(history):
-                bridge = _published_staging_bridge(
-                    ctx, repository, authority, target_ref, baseline_head, commit,
-                )
-                if bridge is not None:
-                    bridge_index = index
-                    break
-        if bridge is None:
-            raise ProvenanceError(
-                "provenance-unexplained", "observed protected head is not rooted at the selected baseline or an exact staged publication",
-                expected_head=baseline_head, observed_head=head, baseline=baseline,
-            )
-        promotion = bridge["promotion"]
-        release_target = promotion["target"]
-        if ctx is None:
-            raise ProvenanceError("provenance-unexplained", "release publication history is unavailable")
-        verify_release_history(
-            ctx, repository, authority, release_target, history[bridge_index],
-            required=True, _expected_old=promotion["old"],
-        )
-        forward = list(reversed(history[:bridge_index]))
-        previous = history[bridge_index]
-    for commit in forward:
-        rows = store.connection.execute(
-            "SELECT candidate_id FROM staged_candidate_provenance WHERE authority=? AND target_ref=? AND candidate_commit=?",
-            (authority, target_ref, commit),
-        ).fetchall()
-        if not rows and ctx is not None:
-            bridge = _published_staging_bridge(ctx, repository, authority, target_ref, previous, commit)
-            if bridge is not None:
-                try:
-                    verify_release_history(ctx, repository, authority, bridge["promotion"]["target"], commit, required=True)
-                except ProvenanceError:
-                    raise
-                except Exception as exc:
-                    raise ProvenanceError(
-                        "provenance-corrupt", f"published release integration history is invalid: {exc}",
-                        expected_head=previous, observed_head=head, baseline=baseline,
-                    ) from exc
-                previous = commit
-                continue
-        if len(rows) != 1:
-            raise ProvenanceError(
-                "provenance-unexplained", "first-parent history contains a commit without one exact staged-candidate record",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            )
-        try:
-            item = get_staged_candidate(store, authority, target_ref, rows[0]["candidate_id"])
-        except (ValueError, TypeError, KeyError) as exc:
-            raise ProvenanceError(
-                "provenance-corrupt", f"staged-candidate provenance record is malformed: {exc}",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            ) from exc
-        if item is None:
-            raise ProvenanceError(
-                "provenance-corrupt", "staged-candidate provenance record is missing",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            )
-        candidate = item["candidate"]
-        if candidate["commit"] != commit or candidate["base"] != previous or tuple(candidate["parents"])[0] != previous:
-            raise ProvenanceError(
-                "provenance-unexplained", "staged-candidate record does not explain the exact first-parent transition",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            )
-        if gitops.parents_of(repository, commit) != tuple(candidate["parents"]):
-            raise ProvenanceError(
-                "provenance-corrupt", "actual staged-candidate Git parents differ from the immutable record",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            )
-        if gitops.tree_of(repository, commit) != candidate["tree"]:
-            raise ProvenanceError(
-                "provenance-corrupt", "actual staged-candidate tree differs from the immutable record",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            )
-        previous = commit
-    return {
-        "status": "verified", "baseline": baseline,
-        "head": head, "transitions": len(forward),
-    }
+    transitions = proof.staged_depth(target_ref, head, baseline)
+    return {"status": "verified", "baseline": baseline, "head": head, "transitions": transitions}
 
 
-def verify_release_history(ctx, repository, authority, target_ref, head, *, required=False, _expected_old=None):
-    """Check every release first-parent step against its candidate and landed gate evidence."""
-    store = ctx.store
-    assert_unparked(store, authority, target_ref)
-    baseline = get_active_baseline(store, authority, target_ref)
+def verify_release_history(ctx, repository, authority, target_ref, head, *, required=False):
+    """Check release first-parent steps against landed evidence and staged ancestry."""
+    proof = _HistoryProof(ctx.store, repository, authority, ctx)
+    baseline = proof.baseline(target_ref, head, required)
     if baseline is None:
-        if _expected_old is not None:
-            if type(head) is not str or gitops.resolve(repository, head) != head:
-                raise ProvenanceError("provenance-unexplained", "observed release head is missing", expected_head=_expected_old, observed_head=head)
-            if gitops.resolve(repository, _expected_old) != _expected_old:
-                raise ProvenanceError("provenance-corrupt", "recorded release base is missing", expected_head=_expected_old, observed_head=head)
-            forward, previous = [head], _expected_old
-            baseline = {"record": {"id": None, "baseline_head": _expected_old}, "version": 0}
-        elif required:
-            raise ProvenanceError(
-                "provenance-not-configured",
-                f"{target_ref} has no explicitly selected provenance baseline",
-                expected_head=None, observed_head=head,
-            )
-        else:
-            return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
-    else:
-        baseline_head = baseline["record"]["baseline_head"]
-        if type(head) is not str or gitops.resolve(repository, head) != head:
-            raise ProvenanceError("provenance-unexplained", "observed release head is missing", expected_head=baseline_head, observed_head=head, baseline=baseline)
-        history = gitops.git(repository, "rev-list", "--first-parent", head).stdout.splitlines()
-        if baseline_head not in history:
-            raise ProvenanceError("provenance-unexplained", "release history does not descend from the selected baseline", expected_head=baseline_head, observed_head=head, baseline=baseline)
-        baseline_index = history.index(baseline_head)
-        forward = list(reversed(history[:baseline_index]))
-        previous = baseline_head
-    for commit in forward:
-        rows = store.connection.execute(
-            "SELECT * FROM promotions WHERE authority=? AND repository=? AND target=? AND old=? AND new=? ORDER BY created",
-            (authority, str(repository), target_ref, previous, commit),
-        ).fetchall()
-        if len(rows) != 1:
-            raise ProvenanceError("provenance-unexplained", "release first-parent step has no unique landed promotion journal", expected_head=previous, observed_head=head, baseline=baseline)
-        row = rows[0]
-        try:
-            from .contracts import Candidate, Plan, Promotion, Receipt
+        return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
+    base = baseline["record"]["baseline_head"]
+    current = head
+    transitions = 0
+    try:
+        while current != base:
+            parents = gitops.parents_of(repository, current)
+            if len(parents) != 2:
+                raise ValueError("release transition has no exact release and staging parents")
+            previous, staged = parents
+            staging_ref, _ = proof.release_edge(target_ref, previous, current)
+            staging_baseline = proof.baseline(staging_ref, staged, required=True)
+            proof.staged_depth(staging_ref, staged, staging_baseline)
+            current = previous
+            transitions += 1
+    except ProvenanceError:
+        raise
+    except Exception as exc:
+        raise ProvenanceError(
+            "provenance-unexplained", f"release promotion evidence is incomplete or inconsistent: {exc}",
+            expected_head=base, observed_head=head, baseline=baseline,
+        ) from exc
+    return {"status": "verified", "baseline": baseline, "head": head, "transitions": transitions}
 
-            parents = tuple(json.loads(row["parents"]))
-            promotion_value = json.loads(row["record"])
-            promotion = Promotion(
-                promotion_value["plan_id"], promotion_value["receipt_id"],
-                tuple(promotion_value["approvals"]), promotion_value["target"],
-                promotion_value["old"], promotion_value["new"], promotion_value["tree"],
-                tuple(promotion_value["parents"]), promotion_value["landed_at"],
-            )
-            if (row["state"] != "landed" or row["observed"] != commit
-                    or row["record_id"] != promotion.id
-                    or promotion.to_dict() != promotion_value
-                    or (promotion.plan_id, promotion.receipt_id, promotion.target, promotion.old, promotion.new, promotion.tree, promotion.parents)
-                    != (row["plan_id"], row["receipt_id"], target_ref, previous, commit, row["tree"], parents)
-                    or row["finished"] is None or promotion.landed_at != row["finished"]):
-                raise ValueError("landed promotion record conflicts with its journal row")
-            candidate_row = store.connection.execute(
-                "SELECT * FROM release_candidates WHERE id=? AND commit_sha=? AND ref IS NOT NULL",
-                (row["candidate_id"], commit),
-            ).fetchone()
-            if candidate_row is None:
-                raise ValueError("release candidate record is missing")
-            candidate_value = json.loads(candidate_row["record"])
-            candidate = Candidate(
-                candidate_value["repository"], candidate_value["authority"],
-                candidate_value["target"], candidate_value["base"],
-                tuple(candidate_value["parents"]), candidate_value["tree"],
-                candidate_value["commit"],
-            )
-            if (candidate.id != row["candidate_id"] or candidate.to_dict() != candidate_value
-                    or (candidate.target, candidate.base, candidate.commit, candidate.tree, candidate.parents)
-                    != (target_ref, previous, commit, row["tree"], parents)
-                    or candidate_row["release_head"] != previous
-                    or (len(parents) != 2 or candidate_row["staging_head"] != parents[1])):
-                raise ValueError("release candidate does not match its promotion and real parents")
-            if gitops.parents_of(repository, commit) != parents or gitops.tree_of(repository, commit) != candidate.tree:
-                raise ValueError("actual release Git parents/tree differ from the landed candidate")
-            plan = store.connection.execute("SELECT * FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
-            if plan is None or plan["gate"] != "release" or plan["target"] != target_ref or plan["candidate_id"] != candidate.id:
-                raise ValueError("release plan is missing or bound to another candidate/target")
-            if json.loads(plan["candidate"]) != candidate.to_dict():
-                raise ValueError("release plan candidate differs from its immutable release candidate")
-            policy = json.loads(plan["policy"])
-            staged = verify_staged_history(
-                store, repository, authority,
-                f"refs/heads/{policy['staging']}", parents[1], required=True, ctx=ctx,
-            )
-            del staged
-            trusted_at_intent = store.connection.execute(
-                "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
-                (authority, row["created"]),
-            ).fetchone()
-            plan_record = json.loads(plan["record"])
-            plan_model = Plan(
-                plan_record["candidate_id"], plan_record["policy_digest"],
-                plan_record["gate"], tuple(plan_record["checks"]),
-                plan_record["executor"], plan_record["environment"],
-                plan_record["selection"], plan_record["inputs_digest"],
-            )
-            if plan_model.to_dict() != plan_record or plan_model.id != plan["id"]:
-                raise ValueError("release plan content ID or canonical record is invalid")
-            if (plan_model.candidate_id != candidate.id or plan_model.gate != "release"
-                    or plan_model.policy_digest != policy.get("policy_digest", plan_record["policy_digest"])):
-                raise ValueError("release plan record is not bound to its policy and candidate")
-            if trusted_at_intent is None or trusted_at_intent["digest"] != plan_record.get("policy_digest"):
-                raise ValueError("release policy was not the trusted policy when promotion intent was journalled")
-            required_approvals = policy["gates"]["release"].get("approvals", 0)
-            approval_ids = tuple(json.loads(row["approvals"]))
-            if promotion.approvals != approval_ids or len(set(approval_ids)) != len(approval_ids) or len(approval_ids) < required_approvals:
-                raise ValueError("promotion does not contain the required recorded approval identities")
-            for approval_id in approval_ids:
-                approval = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
-                if (approval is None or approval["plan_id"] != plan["id"]
-                        or approval["candidate_id"] != candidate.id
-                        or approval["granted_at"] > row["created"]
-                        or approval["expires_at"] <= row["created"]
-                        or (approval["revoked_at"] is not None and approval["revoked_at"] <= row["created"])):
-                    raise ValueError("an approval was not valid for this candidate at promotion intent")
-            receipt_row = store.connection.execute("SELECT * FROM receipts WHERE id=?", (row["receipt_id"],)).fetchone()
-            if receipt_row is None or receipt_row["plan_id"] != plan["id"] or receipt_row["authority"] != authority:
-                raise ValueError("release receipt is missing or bound to another plan/authority")
-            receipt_value = json.loads(receipt_row["record"])
-            receipt = Receipt.from_dict(receipt_value)
-            if (receipt.id != row["receipt_id"] or receipt.plan_id != plan["id"]
-                    or receipt.candidate_id != candidate.id or receipt.target != target_ref
-                    or receipt.base != previous or receipt.commit != commit or receipt.tree != candidate.tree
-                    or receipt.outcome != "passed"):
-                raise ValueError("release receipt does not record a passing result for this exact candidate")
-            from . import signer
-            from .verifier import assess
 
-            receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref)
-            if receipt_status not in ("valid", "stale") or receipt_check.get("outcome") != "passed":
-                raise ValueError("release receipt evidence or signature cannot be validated")
-            if not signer.verify_historical(
-                ctx.root, receipt.payload(), receipt_row["signature"],
-                receipt.verifier["fingerprint"],
-            ):
-                raise ValueError("release receipt SSHSIG does not verify against its recorded verifier fingerprint")
-        except ProvenanceError:
-            raise
-        except Exception as exc:
-            raise ProvenanceError(
-                "provenance-unexplained", f"release promotion evidence is incomplete or inconsistent: {exc}",
-                expected_head=previous, observed_head=head, baseline=baseline,
-            ) from exc
-        previous = commit
-    return {"status": "verified", "baseline": baseline, "head": head, "transitions": len(forward)}
+def verify_landed_release_edge(ctx, repository, authority, target_ref, previous, commit):
+    """Validate evidence for one landed release as of its recorded intent."""
+    store = ctx.store
+    rows = store.connection.execute(
+        "SELECT * FROM promotions WHERE authority=? AND repository=? AND target=? AND old=? AND new=? "
+        "AND gate='release' AND state='landed'",
+        (authority, str(repository), target_ref, previous, commit),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("release transition has no unique landed release promotion")
+    row = rows[0]
+    from .contracts import Approval, Plan, Promotion, Receipt
+    from .verifier import assess, trusted_policy
+
+    parents = tuple(json.loads(row["parents"]))
+    promotion_value = json.loads(row["record"])
+    promotion = Promotion(
+        promotion_value["plan_id"], promotion_value["receipt_id"],
+        tuple(promotion_value["approvals"]), promotion_value["target"],
+        promotion_value["old"], promotion_value["new"], promotion_value["tree"],
+        tuple(promotion_value["parents"]), promotion_value["landed_at"],
+    )
+    if (row["state"] != "landed" or row["observed"] != commit
+            or row["record_id"] != promotion.id
+            or promotion.to_dict() != promotion_value
+            or (promotion.plan_id, promotion.receipt_id, promotion.target, promotion.old, promotion.new, promotion.tree, promotion.parents)
+            != (row["plan_id"], row["receipt_id"], target_ref, previous, commit, row["tree"], parents)
+            or row["finished"] is None or promotion.landed_at != row["finished"]):
+        raise ValueError("landed promotion record conflicts with its journal row")
+    candidate_row = store.connection.execute(
+        "SELECT * FROM release_candidates WHERE id=? AND commit_sha=? AND ref IS NOT NULL",
+        (row["candidate_id"], commit),
+    ).fetchone()
+    if candidate_row is None:
+        raise ValueError("release candidate record is missing")
+    candidate_value = json.loads(candidate_row["record"])
+    candidate = Candidate(
+        candidate_value["repository"], candidate_value["authority"],
+        candidate_value["target"], candidate_value["base"],
+        tuple(candidate_value["parents"]), candidate_value["tree"],
+        candidate_value["commit"],
+    )
+    if (candidate.id != row["candidate_id"] or candidate.to_dict() != candidate_value
+            or (candidate.authority, candidate.target, candidate.base, candidate.commit, candidate.tree, candidate.parents)
+            != (authority, target_ref, previous, commit, row["tree"], parents)
+            or candidate_row["tree"] != candidate.tree
+            or candidate_row["release_head"] != previous
+            or (len(parents) != 2 or candidate_row["staging_head"] != parents[1])):
+        raise ValueError("release candidate does not match its promotion and real parents")
+    if gitops.parents_of(repository, commit) != parents or gitops.tree_of(repository, commit) != candidate.tree:
+        raise ValueError("actual release Git parents/tree differ from the landed candidate")
+    plan = store.connection.execute("SELECT * FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+    if (plan is None or plan["gate"] != "release" or plan["target"] != target_ref
+            or plan["candidate_id"] != candidate.id or plan["authority"] != authority
+            or plan["batch"] != row["batch"] or candidate_row["batch"] != row["batch"]):
+        raise ValueError("release plan is missing or bound to another candidate/target")
+    if json.loads(plan["candidate"]) != candidate.to_dict():
+        raise ValueError("release plan candidate differs from its immutable release candidate")
+    policy = json.loads(plan["policy"])
+    batch = store.connection.execute("SELECT * FROM batches WHERE name=?", (row["batch"],)).fetchone()
+    if (batch is None or batch["authority"] != authority or batch["project"] != candidate.repository
+            or batch["release"] != policy["release"] or batch["staging"] != policy["staging"]
+            or target_ref != f"refs/heads/{policy['release']}"):
+        raise ValueError("release candidate, batch and policy belong to different repositories or targets")
+    trusted_at_intent = store.connection.execute(
+        "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
+        (authority, row["created"]),
+    ).fetchone()
+    plan_record = json.loads(plan["record"])
+    plan_model = Plan(
+        plan_record["candidate_id"], plan_record["policy_digest"],
+        plan_record["gate"], tuple(plan_record["checks"]),
+        plan_record["executor"], plan_record["environment"],
+        plan_record["selection"], plan_record["inputs_digest"],
+    )
+    if plan_model.to_dict() != plan_record or plan_model.id != plan["id"]:
+        raise ValueError("release plan content ID or canonical record is invalid")
+    if (plan_model.candidate_id != candidate.id or plan_model.gate != "release"
+            or plan_model.policy_digest != batch["policy_digest"]):
+        raise ValueError("release plan record is not bound to its policy and candidate")
+    if trusted_at_intent is None or trusted_at_intent["digest"] != plan_record.get("policy_digest"):
+        raise ValueError("release policy was not the trusted policy when promotion intent was journalled")
+    if trusted_policy(ctx, plan_model.policy_digest) != policy:
+        raise ValueError("release plan policy differs from the retained policy trusted at intent")
+    required_approvals = policy["gates"]["release"].get("approvals", 0)
+    approval_ids = tuple(json.loads(row["approvals"]))
+    if promotion.approvals != approval_ids or len(set(approval_ids)) != len(approval_ids) or len(approval_ids) < required_approvals:
+        raise ValueError("promotion does not contain the required recorded approval identities")
+    for approval_id in approval_ids:
+        approval = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if (approval is None or approval["plan_id"] != plan["id"]
+                or approval["candidate_id"] != candidate.id
+                or approval["granted_at"] > row["created"]
+                or approval["expires_at"] <= row["created"]
+                or (approval["revoked_at"] is not None and approval["revoked_at"] <= row["created"])):
+            raise ValueError("an approval was not valid for this candidate at promotion intent")
+        grant_value = json.loads(approval["record"])
+        grant = Approval(
+            grant_value["plan_id"], grant_value["candidate_id"], grant_value["by"],
+            grant_value["review"], grant_value["granted_at"], grant_value["expires_at"],
+        )
+        if (grant.id != approval_id or grant.to_dict() != grant_value
+                or (grant.plan_id, grant.candidate_id, grant.by, grant.review, grant.granted_at, grant.expires_at)
+                != (approval["plan_id"], approval["candidate_id"], approval["by_identity"],
+                    approval["review"], approval["granted_at"], approval["expires_at"])):
+            raise ValueError("approval row differs from its canonical recorded grant")
+    receipt_row = store.connection.execute("SELECT * FROM receipts WHERE id=?", (row["receipt_id"],)).fetchone()
+    if (receipt_row is None or receipt_row["plan_id"] != plan["id"]
+            or receipt_row["authority"] != authority or receipt_row["outcome"] != "passed"
+            or receipt_row["issued_at"] > row["created"]):
+        raise ValueError("release receipt is missing or bound to another plan/authority")
+    receipt_value = json.loads(receipt_row["record"])
+    receipt = Receipt.from_dict(receipt_value)
+    if (receipt.to_dict() != receipt_value or receipt.issued_at != receipt_row["issued_at"]
+            or receipt.id != row["receipt_id"] or receipt.plan_id != plan["id"]
+            or receipt.candidate_id != candidate.id or receipt.target != target_ref
+            or receipt.base != previous or receipt.commit != commit or receipt.tree != candidate.tree
+            or receipt.outcome != "passed"):
+        raise ValueError("release receipt does not record a passing result for this exact candidate")
+    from . import signer
+
+    receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref)
+    if receipt_status not in ("valid", "stale") or receipt_check.get("outcome") != "passed":
+        raise ValueError("release receipt evidence or signature cannot be validated")
+    if not signer.verify_historical(
+        ctx.root, receipt.payload(), receipt_row["signature"],
+        receipt.verifier["fingerprint"],
+    ):
+        raise ValueError("release receipt SSHSIG does not verify against its recorded verifier fingerprint")
+    return f"refs/heads/{policy['staging']}", row["finished"]
 
 
 def _insert_immutable(connection, table, identity, values, created):
