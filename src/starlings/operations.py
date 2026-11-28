@@ -22,11 +22,47 @@ MAX_REQUEST_BYTES = 256 * 1024
 MAX_TERMINAL_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
 _dispatch_admission: ContextVar[object | None] = ContextVar("operation_dispatch_admission", default=None)
+_release_drain: ContextVar[object | None] = ContextVar("operation_release_drain", default=None)
 
 
 def current_dispatch_admission():
     """Internal service-to-owner handoff; never serialized or request supplied."""
     return _dispatch_admission.get()
+
+
+def current_release_drain():
+    """Internal capability for one validated queue child; never request supplied."""
+    return _release_drain.get()
+
+
+def _bounded_progress(progress):
+    """Keep queue and reserved-child origins pinned while bounding history."""
+    pinned = []
+    origin = next((item for item in progress if type(item) is dict and
+                   type(item.get("stageQueue")) is dict), None)
+    child = next((item for item in progress if type(item) is dict and
+                  type(item.get("releaseDrainChild")) is dict), None)
+    for item in (origin, child):
+        if item is not None and item not in pinned:
+            pinned.append(item)
+    recent = progress[-32:]
+    combined = {id(item): item for item in (*pinned, *recent)}
+    if len(combined) <= 32:
+        return list(combined.values())
+    selected = list(pinned)
+    for item in reversed(recent):
+        if item not in selected:
+            selected.append(item)
+        if len(selected) == 32:
+            break
+    # Preserve source order while retaining both immutable origin records.
+    selected_ids = {id(item) for item in selected}
+    return [item for item in progress if id(item) in selected_ids]
+
+
+def _queue_origin(progress):
+    return next((item.get("stageQueue") for item in progress
+                 if type(item) is dict and type(item.get("stageQueue")) is dict), None)
 
 
 class InvalidOperation(ValueError):
@@ -106,61 +142,67 @@ class OperationManager:
         key = detached.idempotency_key
         if type(key) is not str or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
             raise InvalidOperation("idempotency key must be a nonempty string of at most 256 characters")
+        with self.store.transaction() as connection:
+            return self.accept_in(connection, detached, validate_new=validate_new,
+                                  authority_evaluation=authority_evaluation,
+                                  acceptance_hook=acceptance_hook)
+
+    def accept_in(self, connection, request, *, validate_new=None, authority_evaluation=None,
+                  acceptance_hook=None, acceptance=None, return_context=False):
+        """Reserve a durable operation using a caller-owned SQL transaction.
+
+        Used by owners composing a parent claim with its uniquely linked child;
+        it does not open a nested transaction or cross the owner boundary.
+        """
+        detached, digest, request_json = snapshot_request(request)
+        key = detached.idempotency_key
+        if type(key) is not str or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+            raise InvalidOperation("idempotency key must be a nonempty string of at most 256 characters")
         now = self.store.clock()
         operation_id = "op_" + secrets.token_hex(16)
         context = self.authority_context
-        with self.store.transaction() as connection:
-            existing = connection.execute(
-                "SELECT o.* FROM operations o WHERE o.idempotency_key = ?", (key,)
-            ).fetchone()
-            if existing is not None:
-                if (
-                    existing["principal_id"] != context.principal_id
-                    or existing["method"] != detached.method
+        existing = connection.execute(
+            "SELECT o.* FROM operations o WHERE o.idempotency_key = ?", (key,)
+        ).fetchone()
+        if existing is not None:
+            if (existing["principal_id"] != context.principal_id or existing["method"] != detached.method
                     or existing["request_digest"] != digest
                     or existing["service_mode"] != context.mode.deployment_mode
-                    or existing["mode_generation"] != context.mode.generation
-                ):
-                    raise IdempotencyConflict("idempotency key is already bound")
-                return existing["id"], None
-            if validate_new is not None:
-                validation_error = validate_new()
-                if validation_error is not None:
-                    return None, validation_error
-            acceptance = acceptance_hook(connection, detached, operation_id, now) if acceptance_hook is not None else None
-            if acceptance is not None and type(acceptance) is not dict:
-                raise InvalidOperation("operation acceptance metadata must be an object")
-            initial_phase = acceptance.get("phase", "accepted") if acceptance else "accepted"
-            initial_progress = [{"phase": "accepted", "at": now}]
-            if acceptance is not None:
-                initial_progress.extend(acceptance.get("progress", []))
-            audit_expected = detached.expected
-            if acceptance is not None and acceptance.get("auditExpected") is not None:
-                audit_expected = {
-                    **detached.expected,
-                    "stagingQueue": acceptance["auditExpected"],
-                }
-            connection.execute(
-                "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, idempotency_key, "
-                "request_digest, request_json, state, phase, progress_json, terminal_json, "
-                "evidence_json, created, updated, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, NULL, ?, ?, ?, 1)",
-                (
-                    operation_id, detached.method, context.principal_id,
-                    context.mode.deployment_mode, context.mode.generation, key, digest, request_json,
-                    initial_phase, json.dumps(initial_progress[-32:], separators=(",", ":")),
-                    "[]", now, now,
-                ),
-            )
-            context_value = audit.AuditContext(
-                "corr_" + operation_id[3:], operation_id, detached.method,
-                context.principal_id, context.mode.deployment_mode,
-                context.mode.generation, context.mode.digest,
-                (authority_evaluation,) if authority_evaluation else (),
-            )
-            audit.append(self.store, context_value, "intent", connection=connection,
-                         expected=audit_expected, requestDigest=digest,
-                         authority_evaluations=[authority_evaluation] if authority_evaluation else [])
-        return operation_id, None
+                    or existing["mode_generation"] != context.mode.generation):
+                raise IdempotencyConflict("idempotency key is already bound")
+            return (existing["id"], None, None) if return_context else (existing["id"], None)
+        if validate_new is not None:
+            validation_error = validate_new()
+            if validation_error is not None:
+                return None, validation_error
+        accepted = acceptance_hook(connection, detached, operation_id, now) if acceptance_hook is not None else acceptance
+        if accepted is not None and type(accepted) is not dict:
+            raise InvalidOperation("operation acceptance metadata must be an object")
+        initial_phase = accepted.get("phase", "accepted") if accepted else "accepted"
+        initial_progress = [{"phase": "accepted", "at": now}]
+        if accepted is not None:
+            initial_progress.extend(accepted.get("progress", []))
+        audit_expected = detached.expected
+        if accepted is not None and accepted.get("auditExpected") is not None:
+            audit_expected = {**detached.expected, "stagingQueue": accepted["auditExpected"]}
+        connection.execute(
+            "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, idempotency_key, "
+            "request_digest, request_json, state, phase, progress_json, terminal_json, "
+            "evidence_json, created, updated, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, NULL, ?, ?, ?, 1)",
+            (operation_id, detached.method, context.principal_id, context.mode.deployment_mode,
+             context.mode.generation, key, digest, request_json, initial_phase,
+             json.dumps(_bounded_progress(initial_progress), separators=(",", ":")),
+             "[]", now, now),
+        )
+        context_value = audit.AuditContext(
+            "corr_" + operation_id[3:], operation_id, detached.method, context.principal_id,
+            context.mode.deployment_mode, context.mode.generation, context.mode.digest,
+            (authority_evaluation,) if authority_evaluation else (),
+        )
+        audit.append(self.store, context_value, "intent", connection=connection,
+                     expected=audit_expected, requestDigest=digest,
+                     authority_evaluations=[authority_evaluation] if authority_evaluation else [])
+        return (operation_id, None, context_value) if return_context else (operation_id, None)
 
     def execute(self, operation_id):
         if type(operation_id) is not str or not operation_id:
@@ -174,10 +216,22 @@ class OperationManager:
                     return None
                 if row["state"] != "accepted":
                     return self._resource(row)
-                # A queued stage is intentionally not client-dispatchable. MS1-11
-                # may add an owner-only readiness drain; reconnect/retry and the
-                # generic operation endpoint must never cross that boundary.
-                if row["phase"] == "release-window-queued":
+                progress = json.loads(row["progress_json"])
+                queue_origin = _queue_origin(progress)
+                drain_link = next((item.get("releaseDrainChild") for item in progress
+                                   if type(item) is dict and type(item.get("releaseDrainChild")) is dict), None)
+                # A queued parent is never generic-client-dispatchable, even
+                # after its private lifecycle phase advances. A reserved drain
+                # child is also private; only the owner capability may execute it.
+                drain_capability = _release_drain.get()
+                private_child = drain_link is not None
+                if queue_origin is not None or (private_child and (
+                    drain_capability is None
+                    or getattr(drain_capability, "child_id", None) != operation_id
+                    or getattr(drain_capability, "parent_id", None) != drain_link.get("parentId")
+                    or getattr(drain_capability, "snapshot_digest", None) != drain_link.get("snapshotDigest")
+                    or getattr(drain_capability, "readiness_digest", None) != drain_link.get("readinessDigest")
+                )):
                     return self._resource(row)
                 accepted_record = connection.execute(
                     "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
@@ -187,11 +241,10 @@ class OperationManager:
                 accepted_event = json.loads(accepted_record["record"]) if accepted_record else None
                 if accepted_event and accepted_event.get("modeConfigurationDigest") != self.authority_context.mode.digest:
                     now = self.store.clock()
-                    progress = json.loads(row["progress_json"])
                     progress.append({"phase": "reconciliation-required", "reason": "mode_configuration_changed", "at": now})
                     connection.execute(
                         "UPDATE operations SET state = 'parked', phase = 'reconciliation-required', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
-                        (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                        (json.dumps(_bounded_progress(progress), separators=(",", ":")), now, operation_id),
                     )
                     context_value = audit.AuditContext(
                         "corr_" + operation_id[3:], operation_id, row["method"],
@@ -212,12 +265,16 @@ class OperationManager:
                     row["principal_id"], row["service_mode"], row["mode_generation"],
                     self.authority_context.mode.digest, evaluations,
                 )
+                if private_child and drain_capability is not None:
+                    context_value = drain_capability.audit_context
                 request_value = json.loads(row["request_json"])
                 now = self.store.clock()
                 progress = json.loads(row["progress_json"])
                 dispatch_admission = None
                 if self.dispatch_admission is not None:
                     decision = self.dispatch_admission(connection, row, request_value, context_value)
+                    if decision and decision.get("deferred"):
+                        return self._resource(row)
                     if decision and decision.get("queued") is not None:
                         queued = decision["queued"]
                         progress.extend(queued.get("progress", []))
@@ -228,7 +285,7 @@ class OperationManager:
                         now = self.store.clock()
                         connection.execute(
                             "UPDATE operations SET phase = 'release-window-queued', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
-                            (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                            (json.dumps(_bounded_progress(progress), separators=(",", ":")), now, operation_id),
                         )
                         return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
                     if decision and decision.get("terminal") is not None:
@@ -239,7 +296,7 @@ class OperationManager:
                         progress.append({"phase": state, "at": now})
                         connection.execute(
                             "UPDATE operations SET state = ?, phase = ?, progress_json = ?, terminal_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
-                            (state, state, json.dumps(progress[-32:], separators=(",", ":")), encoded.decode("ascii"), now, operation_id),
+                            (state, state, json.dumps(_bounded_progress(progress), separators=(",", ":")), encoded.decode("ascii"), now, operation_id),
                         )
                         return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
                     if decision is not None:
@@ -249,7 +306,7 @@ class OperationManager:
                 progress.append({"phase": "running", "at": now})
                 claimed = connection.execute(
                     "UPDATE operations SET state = 'running', phase = 'owner-dispatch', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
-                    (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                    (json.dumps(_bounded_progress(progress), separators=(",", ":")), now, operation_id),
                 ).rowcount
                 if claimed != 1:
                     current = connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
@@ -296,7 +353,7 @@ class OperationManager:
                     progress.append({"phase": state, "at": now})
                     connection.execute(
                         "UPDATE operations SET state = ?, phase = ?, progress_json = ?, terminal_json = ?, evidence_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'running'",
-                        (state, state, json.dumps(progress[-32:], separators=(",", ":")), encoded.decode("ascii"), json.dumps(evidence_refs, separators=(",", ":")), now, operation_id),
+                        (state, state, json.dumps(_bounded_progress(progress), separators=(",", ":")), encoded.decode("ascii"), json.dumps(evidence_refs, separators=(",", ":")), now, operation_id),
                     )
         except Exception:
             return self._park(operation_id, "audit_outcome_unavailable", context_value)
@@ -358,7 +415,7 @@ class OperationManager:
                 progress.append({"phase": "reconciliation-required", "reason": reason, "at": now})
                 connection.execute(
                     "UPDATE operations SET state = 'parked', phase = 'reconciliation-required', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'running'",
-                    (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                    (json.dumps(_bounded_progress(progress), separators=(",", ":")), now, operation_id),
                 )
         if audit_context is not None:
             try:
@@ -392,6 +449,11 @@ class OperationManager:
                     "requesterPrincipalId": queue.get("requesterPrincipalId"),
                     "stagedBy": queue.get("stagedBy"),
                 }
+            drain = item.pop("releaseDrainChild", None)
+            if type(drain) is dict:
+                item["drainChild"] = {"operationId": drain.get("operationId"),
+                                      "state": drain.get("state"),
+                                      "readiness": drain.get("readiness")}
             visible_progress.append(item)
         return {
             "id": row["id"],
