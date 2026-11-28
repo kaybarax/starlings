@@ -157,6 +157,8 @@ starlings release --publish [--approve <review-ref>] [--by <identity>] [--timeou
 
 `starlings release` is for a [mirror authority](#mirror-authority). It runs, in order and in one process, exactly what the individual commands do — nothing in it can land or publish something those commands would refuse:
 
+After the initial `authority sync` establishes the trusted release target, the composed release opens one durable window for that authority and target before it prepares a batch or plans checks. The sync is the existing mirror-convergence preflight; its fast-forward of upstream heads remains outside the release window and does not land a release. A window is versioned and correlated with the audit operation. It closes only with an established success or failure, or after reconciliation. A pending operation is parked, and an unknown promotion/publication effect is ambiguous and remains active; a second release for that same target is refused until the existing state is resolved. This lifecycle state does not freeze inputs, hold integration writes, or queue staging requests.
+
 1. `authority sync` (so every refusal of sync applies: `staging-ahead`, `release-ahead`, `upstream-moved`).
 2. If the upstream release branch already contains the staging head: `Nothing to release`, exit 0.
 3. `batch prepare` with the single lane `release`, using the `starlings.toml` **from the upstream staging head** (read out of the authority, never the working directory). The batch is named `release-<release head, 12 hex>-<staging head, 12 hex>`, so the same two heads always give the same batch, the same candidate and the same plan.
@@ -176,7 +178,7 @@ Output: without `--json` the release prints one progress line per step (heads, b
 | --- | --- |
 | 3 | Conflict: a different record already exists under the same name, or a needed file is missing or unwritable. Nothing landed or published. |
 | 4 | Pending: a step was accepted but has not finished. Run the same command again; `recover <batch>` first if it reports a held lease. |
-| 5 | Blocked: a precondition does not hold (`untrusted-policy`, `no-signer`, `approval-required`, `release-conflict`, `staging-ahead`, `release-ahead`, `lease-held`). Nothing landed or published by this command. |
+| 5 | Blocked: a precondition does not hold (`untrusted-policy`, `no-signer`, `approval-required`, `release-conflict`, `staging-ahead`, `release-ahead`, `lease-held`). `release-window-active` or `release-window-replay` means an existing durable window remains open; this release flow has no window-specific reconciliation command yet. Nothing landed or published by this command. |
 | 6 | Stale: a branch, the trusted policy, an approval or the receipt changed during the release. The message says what was and was not written. |
 | 7 | Failed: a check failed (a check ended by a signal is reported as `killed by signal N`), the run was interrupted, or Git, the upstream or the database reported an error. |
 

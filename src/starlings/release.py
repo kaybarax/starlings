@@ -8,18 +8,21 @@ individual command runs, with the same leases, journal and rechecks.
 """
 
 import getpass
+import hashlib
+import json
 import shlex
 import time
 
-from . import batches, gitops, promotion, runner, upstream, verifier
+from . import audit, batches, gitops, promotion, release_windows, runner, upstream, verifier
 from .batches import EXIT, Failure
 from .gitops import GitError
 from .policy import PolicyError, parse
+from .release_windows import WindowConflict
 
 MEANING = {
     3: "CONFLICT (exit 3): Starlings already holds a different record under the same name (a batch, an approval or a trust record), or a file it needs is missing or unwritable. Nothing was landed or published. Read the message above; the same name is never reused for different inputs.",
     4: "PENDING (exit 4): a step was accepted but has not finished. Nothing was landed or published. Run the same release command again; if it then reports a held lease or an interrupted run, run `starlings recover <batch>` first.",
-    5: "BLOCKED (exit 5): a precondition does not hold, and nothing was landed or published by this command. The code in brackets says which: untrusted-policy needs `starlings policy trust`; no-signer needs `starlings signer init`; approval-required needs `--approve`; release-conflict is fixed on the staging branch; staging-ahead and release-ahead are cleared with `starlings authority discard`; lease-held means another command is running.",
+    5: "BLOCKED (exit 5): a precondition does not hold, and nothing was landed or published by this command. The code in brackets says which: untrusted-policy needs `starlings policy trust`; no-signer needs `starlings signer init`; approval-required needs `--approve`; release-conflict is fixed on the staging branch; staging-ahead and release-ahead are cleared with `starlings authority discard`; lease-held means another command is running; release-window-active or release-window-replay means the durable release window needs reconciliation before another attempt.",
     6: "STALE (exit 6): a branch, the trusted policy, an approval or the receipt changed while the release was running. Read the message above for what was and was not written, then run the release again.",
     7: "FAILED (exit 7): a check failed, the run was interrupted, or Git, the upstream or the state database reported an error. The release branch was not advanced by a failed check. Read the check logs named above, fix the cause on the staging branch and release again.",
 }
@@ -55,6 +58,26 @@ def check_lines(run):
 def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None, owner=None, seconds=600, allow_unprotected=False, interrupt=None):
     if mode not in (None, "dry-run", "publish"):
         raise batches.invalid("release: expected --dry-run, --publish or neither")
+    if audit.current() is not None:
+        return _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt)
+    expected = {
+        "authorityDigest": hashlib.sha256(str(authority).encode("utf-8")).hexdigest() if authority is not None else None,
+        "mode": mode or "promote",
+    }
+    with audit.scope(ctx.store, method="release.execute", expected=expected) as context:
+        try:
+            response = _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt)
+        except BaseException:
+            window = ctx.store.connection.execute(
+                "SELECT state FROM release_windows WHERE operation_id = ?", (context.operation_id,)
+            ).fetchone()
+            audit.set_outcome(context, "reconciliation-required" if window and window["state"] != "closed" else "failed")
+            raise
+        audit.set_outcome(context, response[1].get("state", "succeeded"))
+        return response
+
+
+def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt):
     result = {"mode": mode or "promote", "steps": [], "timings": {}, "summary": []}
     state = {"step": "start"}
 
@@ -74,7 +97,7 @@ def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None,
         result["summary"].append(line)
 
     try:
-        return run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, step, say)
+        return run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say)
     except Failure as exc:
         code = EXIT[exc.status]
         if exc.code == "interrupted":
@@ -88,12 +111,80 @@ def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None,
         raise Failure("failed", "git", f"release stopped at {state['step']} [git]: {upstream.redact(str(exc))}\n{MEANING[7]}", data) from exc
 
 
-def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, step, say):
+def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say):
     _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds)
     authority = upstream.location(ctx, authority)
     release_branch, staging_branch = synced["release"], synced["staging"]
     release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
     result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
+    active_audit = audit.current()
+    if active_audit is None or active_audit[0] is not ctx.store:
+        raise audit.AuditFailure("release window requires the current store audit context")
+    _, audit_context = active_audit
+    target = f"refs/heads/{release_branch}"
+    request_digest = hashlib.sha256(json.dumps(
+        {"authority": str(authority), "target": target, "mode": mode or "promote"},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    try:
+        window = release_windows.begin(
+            ctx.store, str(authority), target,
+            operation_id=audit_context.operation_id,
+            correlation_id=audit_context.correlation_id,
+            request_digest=request_digest,
+        )
+    except WindowConflict as exc:
+        held = release_windows.active(ctx.store, str(authority), target)
+        raise Failure("blocked", "release-window-active", str(exc), {
+            "release_window_id": held["id"] if held else None,
+            "state": held["state"] if held else None,
+        }) from exc
+    if window.get("replayed"):
+        raise Failure("blocked", "release-window-replay", f"release operation already has a durable {window['state']} window; inspect or reconcile it before retrying", {
+            "release_window_id": window["id"], "state": window["state"], "version": window["version"],
+        })
+    try:
+        outcome = _run_synced_release(
+            ctx, authority, mode, approve, by, timeout, owner, seconds,
+            allow_unprotected, interrupt, result, step, say, synced,
+        )
+    except BaseException as exc:
+        current = release_windows.get(ctx.store, window["id"])
+        if current["state"] == "closed":
+            raise
+        phase = state.get("step", "release")
+        evidence = {"phase": phase, "error_type": type(exc).__name__}
+        unresolved_promotion = False
+        if phase == "promote":
+            unresolved_promotion = ctx.store.connection.execute(
+                "SELECT 1 FROM promotions WHERE repository = ? AND target = ? "
+                "AND state IN ('intent', 'ambiguous') LIMIT 1",
+                (str(authority), f"refs/heads/{release_branch}"),
+            ).fetchone() is not None
+        if phase in ("publish", "restore") or unresolved_promotion:
+            release_windows.transition(
+                ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence,
+            )
+        elif isinstance(exc, Failure) and exc.status == "pending":
+            release_windows.transition(
+                ctx.store, window["id"], current["version"], "parked", evidence=evidence,
+            )
+        else:
+            release_windows.close(
+                ctx.store, window["id"], current["version"], "failure", evidence=evidence,
+            )
+        raise
+    release_windows.close(
+        ctx.store, window["id"], window["version"], "success",
+        evidence={"phase": "completed", "result_state": outcome[1].get("state", "success")},
+    )
+    return outcome
+
+
+def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, seconds,
+                        allow_unprotected, interrupt, result, step, say, synced):
+    release_branch, staging_branch = synced["release"], synced["staging"]
+    release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
     if synced.get("note"):
         say("note: " + synced["note"])
     say(f"upstream {release_branch} {release_head}")

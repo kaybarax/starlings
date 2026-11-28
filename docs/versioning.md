@@ -1,6 +1,6 @@
 # Versioning and migration plan
 
-Starlings has several independent compatibility surfaces. Each version is explicit, validated before use, and migrated only by a deterministic, documented path. The published 0.2.0 baseline is package 0.2.0, policy schema 1, store schema 6, and receipt schema 1 (plan records are schema 2). The current source store schema is 9, which adds durable operation records and idempotency keys without changing policy, receipt or plan records.
+Starlings has several independent compatibility surfaces. Each version is explicit, validated before use, and migrated only by a deterministic, documented path. The published 0.2.0 baseline is package 0.2.0, policy schema 1, store schema 6, and receipt schema 1 (plan records are schema 2). The current source store schema is 11, which adds durable operations, idempotency keys, audit events, release-window state and immutable provenance storage without changing policy, receipt or plan records.
 
 The published baseline values are defined by the package metadata, [`policy.py`](../src/starlings/policy.py), [`store.py`](../src/starlings/store.py), and [`contracts.py`](../src/starlings/contracts.py). The current CLI JSON envelope is emitted in [`cli.py`](../src/starlings/cli.py). SQLite store migration through schema 11 is implemented; policy and wire protocol rules remain separate versioned surfaces.
 
