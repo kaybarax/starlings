@@ -565,6 +565,8 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     if plan_row is None:
         raise invalid(f"unknown plan {plan_id!r}")
     record, policy = json.loads(plan_row["record"]), json.loads(plan_row["policy"])
+    if record.get("kind") == "approval-plan":
+        raise Failure("blocked", "no-ci-plan", "this plan authorizes through recorded approvals only and has no CI checks or quality receipt")
     limit = policy["limits"]["timeout_seconds"]
     if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= limit):
         raise invalid(f"--timeout may only lower the trusted limit: expected 1..{limit}")

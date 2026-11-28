@@ -151,18 +151,41 @@ def ahead(authority, ours, theirs):
 
 
 def landed_release(ctx, authority, policy, commit, release_head, staging_head):
-    """The landed promotion that made ``commit`` from exactly these upstream heads, if its receipt still holds.
+    """The landed promotion that made ``commit`` from exactly these upstream heads if its proof still holds.
 
-    The receipt must be passing and either fully valid (the release ref is back at
-    its base) or stale for the single reason that the release ref now holds the
-    promoted commit itself. Anything else — another signer, an untrusted policy, a
-    modified log, a dead approval — is not a promotion to publish or restore.
+    CI receipts must remain passing and valid. Approval-only proofs are checked
+    against recorded intent and also require enough live independent grants at
+    publication time.
     """
     target = f"refs/heads/{policy['release']}"
     if not has_commit(authority, commit) or list(gitops.parents_of(authority, commit)) != [release_head, staging_head]:
         return None
     rows = ctx.store.connection.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND gate = 'release' AND state = 'landed' AND new = ? AND old = ? ORDER BY created DESC", (str(authority), target, commit, release_head)).fetchall()
     for row in rows:
+        if row["proof_kind"] == "approval-authorization":
+            try:
+                from . import provenance
+                provenance.verify_landed_release_edge(ctx, authority, str(authority), target, release_head, commit)
+            except (ValueError, provenance.ProvenanceError, KeyError, TypeError):
+                continue
+            plan_row = ctx.store.connection.execute("SELECT record FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+            if plan_row is None:
+                continue
+            plan_record = json.loads(plan_row["record"])
+            authors = set(plan_record.get("authors", ()))
+            required = plan_record.get("required_approvals", 0)
+            live = ctx.store.connection.execute(
+                "SELECT by_identity FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+                (row["plan_id"], row["candidate_id"], ctx.store.clock()),
+            ).fetchall()
+            principals = {approval["by_identity"] for approval in live if approval["by_identity"] not in authors}
+            head = gitops.resolve(authority, target)
+            moved = [f"{target} in the authority is {head}, not the receipt base {release_head}"]
+            if len(principals) >= required and head == commit:
+                return row
+            continue
+        if row["proof_kind"] != "ci-receipt" or row["receipt_id"] is None or row["proof_id"] != row["receipt_id"]:
+            continue
         status, checked = assess(ctx, row["receipt_id"])
         if checked.get("outcome") != "passed":
             continue
@@ -577,7 +600,7 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
             landed = landed_release(ctx, authority, policy, ours_release, release_head, staging_head)
             if landed is None:
                 raise Failure("blocked", "release-ahead", f"authority {release} {ours_release} is ahead of or apart from the upstream {release} {release_head} and is not a recorded promotion of the current upstream heads with a valid passing receipt. Nothing was written. To follow the upstream again and release afresh, set it aside with: starlings authority discard", result)
-            result.update({"state": "unpublished", "unpublished": {"commit": ours_release, "promotion_id": landed["id"], "plan_id": landed["plan_id"], "receipt_id": landed["receipt_id"]}, "updated": []})
+            result.update({"state": "unpublished", "unpublished": {"commit": ours_release, "promotion_id": landed["id"], "plan_id": landed["plan_id"], "receipt_id": landed["receipt_id"], "proof_kind": landed["proof_kind"], "proof_id": landed["proof_id"]}, "updated": []})
             return "ok", result
         still_held()
         updated = []

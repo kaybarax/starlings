@@ -73,7 +73,7 @@ def parser():
     revoke.add_argument("approval_id")
     promote = commands.add_parser("promote", help="recheck a receipt and land its candidate with one atomic ref transaction")
     promote.add_argument("plan_id")
-    promote.add_argument("--receipt", required=True, help="receipt ID issued for the plan")
+    promote.add_argument("--receipt", help="receipt ID issued for a CI plan; omit for an approval-only plan")
     release_cmd = commands.add_parser("release", help="mirror authority: sync, plan, run, check, promote and optionally publish the release of the upstream staging head in one command")
     how = release_cmd.add_mutually_exclusive_group()
     how.add_argument("--dry-run", action="store_true", help="verify only: everything except promote and publish; a later release of the same heads reuses the receipt")

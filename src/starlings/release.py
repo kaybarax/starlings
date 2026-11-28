@@ -313,10 +313,11 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
     say(f"upstream {staging_branch} {staging_head}")
     if synced["state"] == "unpublished":
         promoted = synced["unpublished"]["commit"]
-        result.update({"commit": promoted, "receipt_id": synced["unpublished"]["receipt_id"], "plan_id": synced["unpublished"]["plan_id"]})
+        result.update({"commit": promoted, "receipt_id": synced["unpublished"].get("receipt_id"), "plan_id": synced["unpublished"]["plan_id"], "proof_kind": synced["unpublished"].get("proof_kind", "ci-receipt")})
         frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, result["plan_id"])
         result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": result["plan_id"]}
-        say(f"unpublished promotion {promoted} (receipt {synced['unpublished']['receipt_id']}) is already verified against these heads")
+        proof_label = (f"receipt {synced['unpublished']['receipt_id']}" if synced["unpublished"].get("receipt_id") else f"approval authorization {synced['unpublished'].get('proof_id')}")
+        say(f"unpublished promotion {promoted} ({proof_label}) is already verified against these heads")
         return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
     if gitops.is_ancestor(authority, staging_head, release_head):
         result["state"] = "nothing-to-release"
@@ -342,6 +343,38 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
     say(f"batch {batch}")
     say(f"plan {plan['plan_id']}")
     say(f"candidate {candidate}")
+    if plan.get("approval_only"):
+        result.update({"proof_kind": "approval-authorization", "quality_checks": "not-executed", "required_approvals": plan["required_approvals"], "authors": plan["authors"]})
+        if approve is not None:
+            raise Failure("blocked", "trusted-approval-required", "scope-none approvals must be created through the authority approval service; release --by labels are not identity proof")
+        frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, plan["plan_id"])
+        result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": plan["plan_id"]}
+        validate_frozen_release_inputs(ctx, result["release_window"]["id"], "promote", authority)
+        eligible = ctx.store.connection.execute(
+            "SELECT DISTINCT by_identity FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
+            (plan["plan_id"], plan["candidate"]["id"], ctx.store.clock()),
+        ).fetchall()
+        authors = set(plan["authors"])
+        eligible_ids = sorted({row["by_identity"] for row in eligible if row["by_identity"] not in authors})
+        result["eligible_approvals"] = len(eligible_ids)
+        result["required_approvals"] = plan["required_approvals"]
+        if mode == "dry-run":
+            result["state"] = "awaiting-approvals" if len(eligible_ids) < plan["required_approvals"] else "ready"
+            say(f"Approval-only release: no CI checks were executed; {len(eligible_ids)} of {plan['required_approvals']} independent recorded approvals are live.")
+            return "ok", result
+        reread = step("reread", upstream.heads, authority, policy)
+        if reread != (release_head, staging_head):
+            if upstream.has_enrolled_provenance(ctx, authority):
+                step("verify-upstream-movement", upstream.verify_release_window_movement, ctx, authority, owner, seconds, _release_permit=permit)
+            raise Failure("stale", "upstream-moved", f"the upstream {release_branch} or {staging_branch} moved while the approval-only release was prepared. Nothing was promoted or published.")
+        _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], None, owner, seconds, allow_unprotected, _release_permit=permit)
+        promoted = gitops.resolve(authority, f"refs/heads/{release_branch}")
+        if promoted != candidate:
+            raise Failure("stale", "stale", f"authority {release_branch} is {promoted}, not the approval-authorized candidate {candidate}")
+        result["promotion_id"] = landed.get("promotion_id")
+        result["approval_authorization_id"] = landed.get("approval_authorization_id")
+        say(f"promoted approval-only candidate: authority {release_branch} is {promoted}")
+        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
     if approve is not None:
         identity = by or (policy.get("identity") or {}).get("name") or getpass.getuser()
         _, approval = step("approve", promotion.approve, ctx, plan["plan_id"], identity, 86400, approve)

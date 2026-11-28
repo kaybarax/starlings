@@ -1,7 +1,9 @@
 import unittest
+from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import batches
+from starlings import batches, promotion, verifier
+from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext,
     AuthorityService,
@@ -39,13 +41,72 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(result.data["serviceMode"], "cooperative")
         self.assertEqual(
             result.data["supportedMethods"],
-            ["candidate.stage", "capabilities.get", "history.accept_out_of_band", "policy.trust", "provenance.baseline.set", "release.enqueue", "resource.list"],
+            ["approval.create", "approval.revoke", "candidate.stage", "capabilities.get", "history.accept_out_of_band", "policy.trust", "provenance.baseline.set", "release.enqueue", "resource.list"],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
         self.assertNotIn("durable_operations", result.data["deferredFeatures"])
         self.assertNotIn("idempotency", result.data["deferredFeatures"])
         self.assertNotIn("audit_events", result.data["deferredFeatures"])
         self.assertIn("provenance.baseline.set", result.data["supportedMethods"])
+        self.assertIn("approval.create", result.data["supportedMethods"])
+        self.assertIn("approval.revoke", result.data["supportedMethods"])
+
+    def test_approval_create_uses_trusted_context_principal_and_rejects_body_identity(self):
+        policy = preset("each-lane-release")
+        policy["project"] = "fixture-project"
+        policy["gates"]["staging"]["scope"] = "none"
+        policy["gates"]["staging"]["checks"] = []
+        policy["gates"]["staging"]["approvals"] = 1
+        fixture = Fixture(policy=render(policy))
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        verifier.trust(context, str(fixture.authority), fixture.head("dev"), "review:policy")
+        batches.prepare(context, "batch1", ["ledger"], str(fixture.authority))
+        task = batches.assign(context, "batch1", "task1", "ledger", "author-1", [])[1]
+        head = fixture.work(task["worktree"], {"ledger.txt": "updated total"}, "task update")
+        batches.handoff(context, "batch1", "task1", head, "review:task1", [])
+        batches.assemble(context, "batch1", "ledger")
+        batches.freeze(context, "batch1", "ledger")
+        batches.stage(context, "batch1", ["ledger"])
+        plan = verifier.plan(context, "batch1", "staging")[1]
+        mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative", "modeGeneration": "1",
+            "modeConfigurationDigest": "sha256:" + "a" * 64,
+        })
+        service = AuthorityService(
+            context, AuthorityContext(mode, "reviewer-1", frozenset({"policy_role"})),
+            fixture.authority,
+        )
+        arguments = {
+            "resourceId": plan["plan_id"], "candidateId": plan["candidate"]["id"],
+            "gate": "staging", "reviewRef": "review:stage",
+        }
+        expected = {"expectedRef": plan["target"], "expectedHead": plan["candidate"]["commit"]}
+        forged = service.call(Request("approval.create", {**arguments, "by": "fake-reviewer"}, expected, "forged-approval-key"))
+        self.assertFalse(forged.ok)
+        created = service.call(Request("approval.create", arguments, expected, "recorded-approval-key"))
+        self.assertTrue(created.ok, created.error)
+        self.assertEqual(created.data["by"], "reviewer-1")
+        self.assertEqual(created.data["identity_kind"], "trusted-principal")
+        revoke_arguments = {
+            "resourceId": created.data["approval_id"], "candidateId": plan["candidate"]["id"],
+            "gate": "staging",
+        }
+        revoked = service.call(Request(
+            "approval.revoke", revoke_arguments,
+            {"expectedRef": plan["target"], "expectedHead": plan["candidate"]["base"]},
+            "revoke-before-land-key",
+        ))
+        self.assertTrue(revoked.ok, revoked.error)
+        with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
+            promotion.promote(context, plan["plan_id"], None)
+        before = context.store.connection.execute("SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0]
+        with patch.object(context.store, "clock", side_effect=[1000, 1000, 1000, 1600]):
+            with self.assertRaisesRegex(batches.Failure, "no longer owned"):
+                promotion.approve_principal(context, plan["plan_id"], "reviewer-expired", 86400, "review:expired")
+        after = context.store.connection.execute("SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0]
+        self.assertEqual(after, before)
 
     def test_resource_list_reads_current_owner_state(self):
         batches.prepare(self.context, "batch1", ["lane1"], self.fixture.authority)

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import test_verifier as tv
 from fixtures import EXCLUDED, Fixture, git
-from starlings import promotion, runner, signer, store, verifier
+from starlings import batches, gitops, promotion, runner, signer, store, verifier
 from starlings.cli import main
 from starlings.contracts import Approval, Candidate, Promotion
 from starlings.policy import PolicyError, parse, preset, render, validate
@@ -59,7 +59,7 @@ class Clock:
             self.value += seconds
 
 
-def gated_policy(task="none", staging="none", checks=None, approvals=0, files_check="journey"):
+def gated_policy(task="none", staging="none", checks=None, approvals=0, files_check="journey", task_approvals=0, staging_approvals=0):
     policy = preset("each-lane-release")
     policy["project"] = "fixture-project"
     policy["checks"] = dict(checks or {"journey": ["python3", "tests/journey_check.py"]})
@@ -67,6 +67,8 @@ def gated_policy(task="none", staging="none", checks=None, approvals=0, files_ch
     for gate, scope in (("task", task), ("staging", staging), ("release", "full")):
         policy["gates"][gate].update({"scope": scope, "executor": "local", "environment": "native", "checks": names if scope != "none" else []})
     policy["gates"]["release"]["approvals"] = approvals
+    policy["gates"]["task"]["approvals"] = task_approvals
+    policy["gates"]["staging"]["approvals"] = staging_approvals
     policy["assembly"] = {"excluded": list(EXCLUDED)}
     policy["limits"]["timeout_seconds"] = 60
     return render(policy)
@@ -107,6 +109,73 @@ class PromotionCase(tv.VerifierCase):
         run = tv.ok(self, tv.call(f, runner.run, plan["plan_id"]))
         landed = self.promote(f, plan["plan_id"], run["receipt_id"])
         return pending, plan, run, landed
+
+    def test_scope_none_staging_approval_gate_skips_ci_and_counts_independent_principals(self):
+        f = self.make(gated_policy(staging="none", staging_approvals=1))
+        self.ready(f)
+        tv.ok(self, f.call("prepare", "b1", ["ledger"], str(f.authority)))
+        self.lane(f, "b1", "ledger", "task-one", {"ledger.txt": "updated total"})
+        tv.ok(self, f.call("assemble", "b1", "ledger"))
+        tv.ok(self, f.call("freeze", "b1", "ledger"))
+        staged = tv.ok(self, f.call("stage", "b1", ["ledger"]), "pending")
+        self.assertEqual(staged["candidates"][0]["state"], "pending")
+        plan = tv.ok(self, tv.call(f, verifier.plan, "b1", "staging"))
+        self.assertEqual(plan["plan"]["kind"], "approval-plan")
+        self.assertEqual(plan["checks"], [])
+        clock = Clock(1000)
+        with f.context(clock=clock) as ctx:
+            with self.assertRaisesRegex(batches.Failure, "recorded approvals only"):
+                runner.run(ctx, plan["plan_id"])
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 0)
+            target_before = gitops.resolve(f.authority, plan["target"])
+            promotion.approve_principal(ctx, plan["plan_id"], "reviewer-expired", 60, "expired-review")
+            clock.advance(61)
+            with self.assertRaisesRegex(batches.Failure, "legacy labels are not identity proof"):
+                promotion.approve(ctx, plan["plan_id"], "reviewer-label", 86400, "legacy-label")
+            with self.assertRaisesRegex(batches.Failure, "candidate author cannot create"):
+                promotion.approve_principal(ctx, plan["plan_id"], "worker-task-one", 86400, "self-review")
+            with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
+                promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
+            revoked = promotion.approve_principal(ctx, plan["plan_id"], "reviewer-revoked", 86400, "revoked-review")[1]
+            promotion.revoke(ctx, revoked["approval_id"])
+            with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
+                promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
+            _, eligible = promotion.approve_principal(ctx, plan["plan_id"], "reviewer-independent", 86400, "review:stage")
+            revoke_attempt = {}
+
+            def revoke_during_promotion(point, _info):
+                if point == "target-lease":
+                    try:
+                        revoke_attempt["result"] = ("ok", promotion.revoke(ctx, eligible["approval_id"]))
+                    except batches.Failure as exc:
+                        revoke_attempt["result"] = ("blocked", exc)
+
+            ctx.hook = revoke_during_promotion
+            _, landed = promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual((revoke_attempt["result"][0], revoke_attempt["result"][1].code), ("blocked", "lease-held"))
+            self.assertEqual(landed["state"], "landed")
+            row = ctx.store.connection.execute("SELECT receipt_id,proof_kind,proof_id FROM promotions").fetchone()
+            self.assertIsNone(row["receipt_id"])
+            self.assertEqual(row["proof_kind"], "approval-authorization")
+            self.assertTrue(row["proof_id"].startswith("approval-authorization:"))
+
+    def test_scope_none_task_approval_gate_promotes_only_after_recorded_independent_grant(self):
+        f = self.make(gated_policy(task="none", task_approvals=1))
+        self.ready(f)
+        tv.ok(self, f.call("prepare", "b1", ["ledger"], str(f.authority)))
+        self.lane(f, "b1", "ledger", "task-one", {"ledger.txt": "updated total"})
+        assembled = tv.ok(self, f.call("assemble", "b1", "ledger"), "pending")
+        candidate_id = assembled["pending"]["candidate_id"]
+        plan = tv.ok(self, tv.call(f, verifier.plan, "b1", "task", candidate_id))
+        self.assertEqual(plan["plan"]["kind"], "approval-plan")
+        with f.context() as ctx:
+            promotion.approve_principal(ctx, plan["plan_id"], "reviewer-task", 86400, "review:task")
+            _, landed = promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual(landed["state"], "landed")
+            self.assertEqual(landed["promotion"]["kind"], "approval-only-promotion")
+            self.assertIsNone(ctx.store.connection.execute("SELECT receipt_id FROM promotions").fetchone()["receipt_id"])
 
 
 class PolicyAndContractTests(unittest.TestCase):

@@ -502,7 +502,7 @@ class SyncTests(MirrorCase):
         plan, run, landed = self.promoted(m)
         state = self.sync(m)
         self.assertEqual(state["state"], "unpublished")
-        self.assertEqual(state["unpublished"], {"commit": plan["candidate"]["commit"], "promotion_id": landed["promotion_id"], "plan_id": plan["plan_id"], "receipt_id": run["receipt_id"]})
+        self.assertEqual(state["unpublished"], {"commit": plan["candidate"]["commit"], "promotion_id": landed["promotion_id"], "plan_id": plan["plan_id"], "receipt_id": run["receipt_id"], "proof_kind": "ci-receipt", "proof_id": run["receipt_id"]})
         self.assertEqual(m.head("main", m.authority), plan["candidate"]["commit"])
         (m.state / "logs" / run["run_id"] / "unit.out").write_text("edited")
         self.assertEqual(self.sync(m, "blocked").code, "release-ahead")

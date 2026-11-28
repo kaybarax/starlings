@@ -92,6 +92,118 @@ class Plan(Record):
 
 
 @dataclass(frozen=True)
+class ApprovalPlan(Record):
+    """A no-CI plan that records an explicit approval-only gate decision.
+
+    Kept separate from PlanV2 so the latter's nonempty check and receipt
+    invariants remain true, and existing CI plan IDs remain stable.
+    """
+
+    candidate_id: str
+    policy_digest: str
+    gate: str
+    target: str
+    base: str
+    commit: str
+    tree: str
+    required_approvals: int
+    authors: tuple[str, ...]
+    kind: ClassVar[str] = "approval-plan"
+
+    def __post_init__(self):
+        reference(self.candidate_id, "candidate")
+        digest(self.policy_digest, "policy_digest")
+        if self.gate not in ("task", "staging", "release"):
+            raise ValueError("gate: expected task, staging or release")
+        if type(self.target) is not str or not (LANE_REF.fullmatch(self.target) or self.target.startswith("refs/heads/") and len(self.target) > len("refs/heads/")):
+            raise ValueError("target: expected a fully qualified target ref")
+        for field in ("base", "commit", "tree"):
+            digest(getattr(self, field), field, (40, 64))
+        if type(self.required_approvals) is not int or not 1 <= self.required_approvals <= 16:
+            raise ValueError("required_approvals: expected an integer from 1 to 16")
+        if type(self.authors) is not tuple or not self.authors or len(set(self.authors)) != len(self.authors):
+            raise ValueError("authors: expected distinct canonical author principals")
+        for author in self.authors:
+            nonempty(author, "author")
+
+
+@dataclass(frozen=True)
+class ApprovalAuthorization(Record):
+    """Historical proof that eligible live recorded approvals authorized intent."""
+
+    plan_id: str
+    candidate_id: str
+    target: str
+    base: str
+    commit: str
+    policy_digest: str
+    required: int
+    approvals: tuple[tuple[str, str, str | None], ...]
+    intent_at: float
+    kind: ClassVar[str] = "approval-authorization"
+
+    def __post_init__(self):
+        reference(self.plan_id, "approval-plan")
+        reference(self.candidate_id, "candidate")
+        if type(self.target) is not str or not (LANE_REF.fullmatch(self.target) or self.target.startswith("refs/heads/") and len(self.target) > len("refs/heads/")):
+            raise ValueError("target: expected a fully qualified target ref")
+        for field in ("base", "commit"):
+            digest(getattr(self, field), field, (40, 64))
+        digest(self.policy_digest, "policy_digest")
+        if type(self.required) is not int or not 1 <= self.required <= 16:
+            raise ValueError("required: expected an integer from 1 to 16")
+        if type(self.approvals) is not tuple or len(self.approvals) < self.required:
+            raise ValueError("approvals: expected enough ordered approval tuples")
+        ids, principals = set(), set()
+        for item in self.approvals:
+            if type(item) is not tuple or len(item) != 3:
+                raise ValueError("approval: expected (approval_id, principal_id, review)")
+            approval_id, principal, review = item
+            reference(approval_id, "approval")
+            nonempty(principal, "principal_id")
+            if review is not None:
+                nonempty(review, "review")
+            if approval_id in ids or principal in principals:
+                raise ValueError("approvals: IDs and principals must be distinct")
+            ids.add(approval_id)
+            principals.add(principal)
+        moment(self.intent_at, "intent_at")
+
+
+@dataclass(frozen=True)
+class ApprovalOnlyPromotion(Record):
+    """Promotion record whose authorization proof is not a CI receipt."""
+
+    plan_id: str
+    approval_authorization_id: str
+    approvals: tuple[str, ...]
+    target: str
+    old: str
+    new: str
+    tree: str
+    parents: tuple[str, ...]
+    landed_at: float
+    kind: ClassVar[str] = "approval-only-promotion"
+
+    def __post_init__(self):
+        reference(self.plan_id, "approval-plan")
+        reference(self.approval_authorization_id, "approval-authorization")
+        if type(self.approvals) is not tuple or len(set(self.approvals)) != len(self.approvals):
+            raise ValueError("approvals: expected distinct approval IDs")
+        for item in self.approvals:
+            reference(item, "approval")
+        if type(self.target) is not str or not (LANE_REF.fullmatch(self.target) or self.target.startswith("refs/heads/")):
+            raise ValueError("target: expected a fully qualified ref")
+        for field in ("old", "new", "tree"):
+            digest(getattr(self, field), field, (40, 64))
+        if type(self.parents) is not tuple or not self.parents:
+            raise ValueError("parents: expected a nonempty tuple")
+        for parent in self.parents:
+            digest(parent, "parent", (len(self.new),))
+        moment(self.landed_at, "landed_at")
+
+
+@dataclass(frozen=True)
 class Evidence(Record):
     plan_id: str
     check: str
@@ -274,7 +386,9 @@ class Approval(Record):
     kind: ClassVar[str] = "approval"
 
     def __post_init__(self):
-        reference(self.plan_id, "plan")
+        if not (self.plan_id.startswith("plan:") or self.plan_id.startswith("approval-plan:")):
+            raise ValueError("expected a plan or approval-plan content ID")
+        digest(self.plan_id.split(":", 1)[1], "plan")
         reference(self.candidate_id, "candidate")
         nonempty(self.by, "by")
         if self.review is not None:

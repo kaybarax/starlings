@@ -6,11 +6,14 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 from fixtures import Mirror, git
 import test_verifier as tv
 from test_upstream import MirrorCase
-from starlings import promotion, release, upstream, verifier
+from starlings import batches, promotion, provenance, release, upstream, verifier
+from starlings.policy import parse, render
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 FAIL = ["python3", "-c", "import sys; sys.exit(3)"]
@@ -79,6 +82,306 @@ class EndToEndTests(unittest.TestCase):
 
 
 class ReleaseFlowTests(ReleaseCase):
+    def test_scope_none_release_uses_recorded_authorization_through_publish_and_sync(self):
+        m = self.make()
+        policy = parse(m.policy)
+        policy["fully_verified_release"] = False
+        policy["gates"]["release"].update({"scope": "none", "checks": [], "approvals": 1})
+        source = render(policy)
+        m.commit({"starlings.toml": source}, "dev", "approval-only release policy")
+        m.policy = source
+        (m.project / "starlings.toml").write_text(source)
+        self.sync(m)
+        self.call(m, verifier.trust, str(m.authority), m.head("dev", m.authority), "review:approval-only-policy")
+        with m.context() as ctx:
+            for ref in ("refs/heads/dev", "refs/heads/main"):
+                provenance.set_active_baseline(
+                    ctx.store, m.authority, str(m.authority), ref, git(m.authority, "rev-parse", ref),
+                    expected_version=0, expected_record_id=None,
+                )
+            batches.prepare(ctx, "stage-source", ["ledger"], str(m.authority), source=source.encode())
+            assignment = batches.assign(ctx, "stage-source", "feature", "ledger", "author-feature", [])[1]
+            worktree = Path(assignment["worktree"])
+            (worktree / "feature.txt").write_text("new feature\n")
+            git(worktree, "add", "feature.txt")
+            git(worktree, "commit", "--quiet", "-m", "feature task")
+            head = git(worktree, "rev-parse", "HEAD")
+            batches.handoff(ctx, "stage-source", "feature", head, "review:feature", [])
+            batches.assemble(ctx, "stage-source", "ledger")
+            batches.freeze(ctx, "stage-source", "ledger")
+            staged = batches.stage(ctx, "stage-source", ["ledger"])
+            self.assertEqual(staged[0], "ok")
+            git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        self.sync(m)
+        blocked = self.release(m, "publish", "blocked")
+        self.assertEqual(blocked.code, "approval-required")
+        plan_id = blocked.data["plan_id"]
+        with m.context() as ctx:
+            plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            candidate = json.loads(plan["candidate"])
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "independent-reviewer", frozenset({"policy_role"})), m.authority,
+            )
+            grant = service.call(Request(
+                "approval.create",
+                {"resourceId": plan_id, "candidateId": candidate["id"], "gate": "release", "reviewRef": "review:release"},
+                {"expectedRef": plan["target"], "expectedHead": candidate["commit"]},
+                "approval-release-001",
+            ))
+            self.assertTrue(grant.ok, grant.error)
+        published = self.release(m, "publish")
+        self.assertEqual(published["state"], "published")
+        self.assertIsNone(published.get("receipt_id"))
+        self.assertEqual(published["proof_kind"], "approval-authorization")
+        self.assertTrue(published["approval_authorization_id"].startswith("approval-authorization:"))
+        with m.context() as ctx:
+            promotion_row = ctx.store.connection.execute("SELECT receipt_id,proof_kind,proof_id FROM promotions WHERE plan_id=?", (plan_id,)).fetchone()
+            self.assertIsNone(promotion_row["receipt_id"])
+            self.assertEqual(promotion_row["proof_kind"], "approval-authorization")
+            self.assertEqual(promotion_row["proof_id"], published["approval_authorization_id"])
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts WHERE plan_id=?", (plan_id,)).fetchone()[0], 0)
+        self.assertEqual((m.head("main"), m.head("dev")), (published["commit"], published["commit"]))
+        self.assertEqual(self.sync(m)["state"], "synced")
+
+    def test_landed_approval_release_survives_later_staging_baseline(self):
+        m = self.make()
+        policy = parse(m.policy)
+        policy["fully_verified_release"] = False
+        policy["gates"]["release"].update({"scope": "none", "checks": [], "approvals": 1})
+        m.policy = render(policy)
+        m.commit({"starlings.toml": m.policy}, "dev", "approval-only release policy")
+        (m.project / "starlings.toml").write_text(m.policy)
+        self.sync(m)
+        authority = str(m.authority)
+        dev, main = "refs/heads/dev", "refs/heads/main"
+        self.call(m, verifier.trust, authority, m.head("dev", m.authority), "review:policy")
+        with m.context() as ctx:
+            baselines = {
+                ref: provenance.set_active_baseline(
+                    ctx.store, m.authority, authority, ref, git(m.authority, "rev-parse", ref),
+                    expected_version=0, expected_record_id=None,
+                )
+                for ref in (dev, main)
+            }
+
+        def stage(batch):
+            with m.context() as ctx:
+                batches.prepare(ctx, batch, ["ledger"], authority)
+                _, assignment = batches.assign(ctx, batch, "change", "ledger", f"author-{batch}", [])
+                worktree = Path(assignment["worktree"])
+                (worktree / f"{batch}.txt").write_text(f"{batch} feature\n")
+                git(worktree, "add", f"{batch}.txt")
+                git(worktree, "commit", "--quiet", "-m", f"{batch} task")
+                head = git(worktree, "rev-parse", "HEAD")
+                batches.handoff(ctx, batch, "change", head, f"review:{batch}", [])
+                batches.assemble(ctx, batch, "ledger")
+                batches.freeze(ctx, batch, "ledger")
+                status, result = batches.stage(ctx, batch, ["ledger"])
+                self.assertEqual(status, "ok")
+                git(m.authority, "push", str(m.upstream), f"{dev}:{dev}")
+            self.sync(m)
+            return result["staging_head"]
+
+        def land(batch):
+            stage(batch)
+            blocked = self.release(m, "publish", "blocked")
+            self.assertEqual(blocked.code, "approval-required")
+            plan_id = blocked.data["plan_id"]
+            grant = self.call(m, promotion.approve_principal, plan_id, "independent", 86400, f"review:{batch}")
+            return self.release(m, "publish")["commit"], grant["approval_id"]
+
+        first, grant_id = land("source-one")
+        second, _ = land("source-two")
+        with (
+            m.context() as ctx,
+            patch.object(provenance, "verify_staged_history", side_effect=AssertionError("nested staging proof")),
+            patch.object(provenance, "verify_landed_release_edge", wraps=provenance.verify_landed_release_edge) as edge,
+        ):
+            result = provenance.verify_release_history(ctx, m.authority, authority, main, second, required=True)
+            self.assertEqual(result["transitions"], 2)
+            self.assertEqual([call.args[-1] for call in edge.call_args_list], [second, first])
+
+        next_stage = stage("source-three")
+        with m.context() as ctx:
+            selected = provenance.set_active_baseline(
+                ctx.store, m.authority, authority, dev, next_stage,
+                expected_version=baselines[dev]["version"],
+                expected_record_id=baselines[dev]["record"]["id"],
+            )
+            self.assertEqual(selected["version"], 2)
+            c = ctx.store.connection
+            row = c.execute("SELECT * FROM promotions WHERE new=? AND state='landed'", (first,)).fetchone()
+            edge_args = (ctx, m.authority, authority, main, row["old"], row["new"])
+            self.assertEqual(provenance.verify_landed_release_edge(*edge_args), (dev, row["finished"]))
+
+            # A later revocation does not rewrite the grant's intent-time state.
+            promotion.revoke(ctx, grant_id)
+            self.assertEqual(provenance.verify_landed_release_edge(*edge_args), (dev, row["finished"]))
+            grant = c.execute("SELECT * FROM approvals WHERE id=?", (grant_id,)).fetchone()
+            c.execute("UPDATE approvals SET revoked_at=? WHERE id=?", (row["created"], grant_id))
+            with self.assertRaisesRegex(ValueError, "was not valid.*promotion intent"):
+                provenance.verify_landed_release_edge(*edge_args)
+            c.execute("UPDATE approvals SET revoked_at=? WHERE id=?", (grant["revoked_at"], grant_id))
+
+            plan = c.execute("SELECT record FROM plans WHERE id=?", (row["plan_id"],)).fetchone()["record"]
+            changed = json.loads(plan)
+            changed["authors"] = ["different-principal"]
+            c.execute("UPDATE plans SET record=? WHERE id=?", (json.dumps(changed), row["plan_id"]))
+            with self.assertRaisesRegex(ValueError, "approval plan content ID"):
+                provenance.verify_landed_release_edge(*edge_args)
+            c.execute("UPDATE plans SET record=? WHERE id=?", (plan, row["plan_id"]))
+
+            # A changed assignment row cannot redefine authors of a landed plan.
+            c.execute("UPDATE tasks SET owner=? WHERE batch=?", ("independent", "source-one"))
+            self.assertEqual(provenance.verify_landed_release_edge(*edge_args), (dev, row["finished"]))
+
+            _, fresh = verifier.plan(ctx, "source-three", "release")
+            fresh_id = fresh["plan_id"]
+            self.assertEqual(fresh["authors"], ["author-source-three"])
+            fresh_record = c.execute("SELECT record FROM plans WHERE id=?", (fresh_id,)).fetchone()["record"]
+            changed = json.loads(fresh_record)
+            changed["authors"] = ["different-principal"]
+            c.execute("UPDATE plans SET record=? WHERE id=?", (json.dumps(changed), fresh_id))
+            with self.assertRaisesRegex(batches.Failure, "approval plan content ID"):
+                promotion.promote(ctx, fresh_id, None)
+            c.execute("UPDATE plans SET record=? WHERE id=?", (fresh_record, fresh_id))
+
+            # Reselecting at the source itself skips that edge in the graph.
+            # The fresh planner must still validate its content-addressed assembly.
+            trigger = c.execute(
+                "SELECT sql FROM sqlite_master WHERE name='staged_candidate_provenance_no_update'",
+            ).fetchone()["sql"]
+            assembly = c.execute(
+                "SELECT assembly_record_json FROM staged_candidate_provenance WHERE candidate_commit=?",
+                (next_stage,),
+            ).fetchone()["assembly_record_json"]
+            c.execute("DROP TRIGGER staged_candidate_provenance_no_update")
+            c.execute(
+                "UPDATE staged_candidate_provenance SET assembly_record_json='{}' WHERE candidate_commit=?",
+                (next_stage,),
+            )
+            with self.assertRaisesRegex(batches.Failure, "release staged source evidence is invalid"):
+                verifier.plan(ctx, "source-three", "release")
+            c.execute(
+                "UPDATE staged_candidate_provenance SET assembly_record_json=? WHERE candidate_commit=?",
+                (assembly, next_stage),
+            )
+            c.execute(trigger)
+
+            # Enroll main at its current head so the sync below can test an
+            # out-of-band dev change under the newly selected dev baseline.
+            provenance.set_active_baseline(
+                ctx.store, m.authority, authority, main, second,
+                expected_version=baselines[main]["version"],
+                expected_record_id=baselines[main]["record"]["id"],
+            )
+            accepted = m.commit({"out-of-band.txt": "unknown contributor\n"})
+            blocked = self.sync(m, "blocked")
+            self.assertEqual(blocked.code, "provenance-unexplained")
+            park = provenance.active_park(ctx.store, authority, dev)
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(ctx, AuthorityContext(mode), m.authority)
+            outcome = service.call(Request(
+                "history.accept_out_of_band",
+                {
+                    "parkId": park["park_id"], "acceptedHead": accepted, "sourceDirection": "upstream",
+                    "reviewReason": "Reviewed external content", "evidenceRefs": [],
+                },
+                {
+                    "resourceVersion": selected["version"], "expectedRef": dev,
+                    "expectedLocalObjectId": next_stage, "expectedOtherObjectId": accepted,
+                    "expectedBaselineRecordId": selected["record"]["id"],
+                    "expectedParkExpectedHead": next_stage, "expectedParkObservedHead": accepted,
+                },
+                "approval-history-external-001",
+            ))
+            self.assertTrue(outcome.ok, outcome.error)
+            self.sync(m)
+            with self.assertRaisesRegex(batches.Failure, "reviewed external content without canonical author"):
+                verifier.plan(ctx, "source-three", "release")
+            self.assertEqual(provenance.verify_landed_release_edge(*edge_args), (dev, row["finished"]))
+
+    def test_approval_only_release_cannot_replace_frozen_grant_after_target_lease(self):
+        from test_promotion import Clock
+
+        m = self.make()
+        m.clock = Clock(1_000_000_000)
+        policy = parse(m.policy)
+        policy["fully_verified_release"] = False
+        policy["gates"]["release"].update({"scope": "none", "checks": [], "approvals": 1})
+        source = render(policy)
+        m.commit({"starlings.toml": source}, "dev", "approval-only race policy")
+        m.policy = source
+        (m.project / "starlings.toml").write_text(source)
+        self.sync(m)
+        self.call(m, verifier.trust, str(m.authority), m.head("dev", m.authority), "review:approval-only-policy")
+        with m.context() as ctx:
+            for ref in ("refs/heads/dev", "refs/heads/main"):
+                provenance.set_active_baseline(
+                    ctx.store, m.authority, str(m.authority), ref, git(m.authority, "rev-parse", ref),
+                    expected_version=0, expected_record_id=None,
+                )
+            batches.prepare(ctx, "stage-source", ["ledger"], str(m.authority), source=source.encode())
+            assignment = batches.assign(ctx, "stage-source", "feature", "ledger", "author-feature", [])[1]
+            worktree = Path(assignment["worktree"])
+            (worktree / "feature.txt").write_text("replacement race\n")
+            git(worktree, "add", "feature.txt")
+            git(worktree, "commit", "--quiet", "-m", "feature task")
+            head = git(worktree, "rev-parse", "HEAD")
+            batches.handoff(ctx, "stage-source", "feature", head, "review:feature", [])
+            batches.assemble(ctx, "stage-source", "ledger")
+            batches.freeze(ctx, "stage-source", "ledger")
+            self.assertEqual(batches.stage(ctx, "stage-source", ["ledger"])[0], "ok")
+            git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        self.sync(m)
+        blocked = self.release(m, "publish", "blocked")
+        self.assertEqual(blocked.code, "approval-required")
+        plan_id = blocked.data["plan_id"]
+        with m.context() as ctx:
+            plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            candidate = json.loads(plan["candidate"])
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "independent-reviewer", frozenset({"policy_role"})), m.authority,
+            )
+            self.assertTrue(service.call(Request(
+                "approval.create",
+                {"resourceId": plan_id, "candidateId": candidate["id"], "gate": "release", "reviewRef": "review:release", "expiresIn": 60},
+                {"expectedRef": plan["target"], "expectedHead": candidate["commit"]},
+                "approval-release-race-001",
+            )).ok)
+        replacement_attempt = {}
+
+        def replace_after_freeze(point, _info):
+            if point != "target-lease":
+                return
+            m.clock.advance(61)
+            with m.context() as ctx:
+                try:
+                    promotion.approve_principal(ctx, plan_id, "late-reviewer", 86400, "review:late")
+                except batches.Failure as exc:
+                    replacement_attempt["failure"] = exc
+                else:
+                    replacement_attempt["inserted"] = True
+
+        authority_main_before = m.head("main", m.authority)
+        result = self.release(m, "publish", "blocked", hook=replace_after_freeze)
+        self.assertEqual(result.code, "approval-required")
+        self.assertEqual(replacement_attempt["failure"].code, "lease-held")
+        self.assertFalse(replacement_attempt.get("inserted"))
+        self.assertEqual(m.head("main", m.authority), authority_main_before)
+        self.assertEqual(self.landed(m), [])
+
     def test_dry_run_receipt_is_reused_then_promote_then_publish(self):
         m = self.make()
         m.commit({"feature.txt": "one\n"})
