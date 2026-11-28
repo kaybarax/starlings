@@ -154,6 +154,72 @@ class PortRunBindingTests(unittest.TestCase):
         self.assertIsInstance(failure, Failure)
         self.assertIn("predates bound check-port", failure.message)
 
+    def test_legacy_configured_port_historical_assessment_keeps_evidence_integrity(self):
+        from starlings.policy import parse
+
+        self.fixture = Fixture(policy=standard_policy(scope="full"), files=FILES)
+        self.addCleanup(self.fixture.close)
+        self.ready()
+        self.stage()
+        planned = ok(self, call(self.fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(planned["plan"]["schema"], 2)
+        ran = ok(self, call(self.fixture, runner.run, planned["plan_id"]))
+
+        # Model a retained pre-MS1-27 configured-port policy snapshot while
+        # keeping the production-issued, valid schema-2 plan and signed receipt.
+        with self.fixture.context() as ctx:
+            policy = parse(standard_policy(scope="full"))
+            policy["schema"] = 2
+            policy["port"] = {"schema": 1, "argv": ["python3", "checks/port.py"]}
+            ctx.store.connection.execute(
+                "UPDATE plans SET policy=? WHERE id=?",
+                (json.dumps(policy, sort_keys=True), planned["plan_id"]),
+            )
+            status, historical = verifier.assess(ctx, ran["receipt_id"], historical=True)
+            self.assertEqual(status, "evidence-valid")
+            self.assertFalse(historical["authorizes"])
+            self.assertTrue(any("no run-evidence linkage" in reason for reason in historical["reasons"]))
+
+            evidence_file = next(iter(ran["receipt"]["artifacts"]))[0]
+            retained = Path(ctx.root) / evidence_file
+            original = retained.read_bytes()
+            retained.write_bytes(original + b"tampered")
+            status, corrupt = verifier.assess(ctx, ran["receipt_id"], historical=True)
+            self.assertEqual(status, "invalid")
+            self.assertTrue(any("modified" in reason for reason in corrupt["reasons"]))
+            retained.write_bytes(original)
+
+            receipt_row = ctx.store.connection.execute(
+                "SELECT record FROM receipts WHERE id=?", (ran["receipt_id"],)
+            ).fetchone()
+            damaged = json.loads(receipt_row["record"])
+            damaged["outcome"] = "failed"
+            ctx.store.connection.execute(
+                "UPDATE receipts SET record=? WHERE id=?",
+                (json.dumps(damaged, sort_keys=True), ran["receipt_id"]),
+            )
+            status, corrupt_receipt = verifier.assess(ctx, ran["receipt_id"], historical=True)
+            self.assertEqual(status, "invalid")
+            self.assertTrue(any("content ID does not match" in reason for reason in corrupt_receipt["reasons"]))
+
+    def test_retained_check_port_files_over_their_bounds_are_rejected(self):
+        self.ready()
+        self.stage()
+        planned = self.plan()
+        ran = ok(self, call(self.fixture, runner.run, planned["plan_id"]))
+        logs = Path(ran["logs"])
+        for name, limit in (
+            ("check-port.stdout", check_adapter.MAX_BYTES),
+            ("check-port.accepted.json", 4096),
+        ):
+            with self.subTest(name=name):
+                path = logs / name
+                with path.open("wb") as stream:
+                    stream.truncate(limit + 1)
+                status, invalid = call(self.fixture, verifier.check, ran["receipt_id"])
+                self.assertEqual(status, "invalid")
+                self.assertTrue(any("size bound" in reason for reason in invalid["reasons"]))
+
     def test_configured_hosted_run_fails_closed_without_local_substitution(self):
         self.create_fixture(executor="github")
         self.ready()

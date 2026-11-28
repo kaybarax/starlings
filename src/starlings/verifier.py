@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import tomllib
 
@@ -989,6 +990,31 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def bounded_file_bytes(path, limit):
+    """Read at most limit + 1 bytes from a regular, non-symlink file."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("retained evidence is not a regular file")
+        if metadata.st_size > limit:
+            raise ValueError("retained evidence exceeds its size bound")
+        chunks, remaining = [], limit + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        if len(content) > limit:
+            raise ValueError("retained evidence exceeds its size bound")
+        return content
+    finally:
+        os.close(descriptor)
+
+
 def safe_file(root, relative):
     path = Path(root) / relative
     if not relative.startswith(("logs/", "artifacts/")):
@@ -1001,7 +1027,7 @@ def safe_file(root, relative):
     return path if path.is_file() else None
 
 
-def check_port_receipt_reasons(ctx, plan_row, receipt_model, receipt_row, plan_model, rows):
+def check_port_receipt_reasons(ctx, plan_row, receipt_model, receipt_row, plan_model, rows, retained_port_bytes):
     """Revalidate the exact inert adapter bytes bound through Evidence IDs."""
     if plan_model.schema != 3:
         return []
@@ -1029,17 +1055,25 @@ def check_port_receipt_reasons(ctx, plan_row, receipt_model, receipt_row, plan_m
     accepted_path = safe_file(ctx.root, accepted_name)
     if stdout_path is None or accepted_path is None:
         return reasons + ["bound check-port evidence file is missing or is a symlink"]
+    stdout_bytes = retained_port_bytes.get(stdout_name)
+    metadata_bytes = retained_port_bytes.get(accepted_name)
+    if type(stdout_bytes) is not bytes or type(metadata_bytes) is not bytes:
+        return reasons + ["bound check-port evidence exceeds its retained size bound or could not be read"]
+    if hashlib.sha256(stdout_bytes).hexdigest() != digests.get(stdout_name):
+        return reasons + ["bound check-port stdout differs from the receipt digest"]
+    if hashlib.sha256(metadata_bytes).hexdigest() != digests.get(accepted_name):
+        return reasons + ["bound check-port metadata differs from the receipt digest"]
     try:
-        metadata = json.loads(accepted_path.read_text(encoding="ascii"))
+        metadata = json.loads(metadata_bytes.decode("ascii"))
         if type(metadata) is not dict or set(metadata) != {"schema", "kind", "exit_code", "stdout_sha256"}:
             raise ValueError("accepted-run record has unknown or missing fields")
         if metadata["schema"] != 1 or metadata["kind"] != "starlings-check-port-accepted-run":
             raise ValueError("accepted-run record has an unsupported schema")
         if type(metadata["exit_code"]) is not int or metadata["exit_code"] not in check_adapter.EXIT_STATUS:
             raise ValueError("accepted-run record has an invalid child exit code")
-        if hashlib.sha256(stdout_path.read_bytes()).hexdigest() != metadata["stdout_sha256"]:
+        if hashlib.sha256(stdout_bytes).hexdigest() != metadata["stdout_sha256"]:
             raise ValueError("accepted-run stdout digest does not match retained bytes")
-        response = check_adapter.parse_response(stdout_path.read_bytes())
+        response = check_adapter.parse_response(stdout_bytes)
         check_adapter.validate_run_exit(metadata["exit_code"], response, context["head_plan"], context["count_ids"])
         if response["status"] != "passed" and receipt_model.outcome == "passed":
             raise ValueError("non-passing check-port evidence cannot authorize a passed receipt")
@@ -1147,14 +1181,14 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
         invalid_reasons.append(f"stored plan record is malformed: {exc}")
         plan_model, stored_policy = None, {}
     legacy_configured_port = bool(stored_policy.get("port") is not None and plan_model is not None and plan_model.schema != 3)
-    if legacy_configured_port and historical:
-        return "evidence-valid", {
-            "status": "evidence-valid", "outcome": record.outcome,
-            "reasons": ["legacy configured-port receipt has no run-evidence linkage; check-port qualification is not asserted"],
-            "authorizes": False,
-        }
     if legacy_configured_port:
-        stale_reasons.append("legacy configured-port plan predates bound run evidence; replan before using this receipt")
+        if historical:
+            historical_note = "legacy configured-port receipt has no run-evidence linkage; check-port qualification is not asserted"
+        else:
+            stale_reasons.append("legacy configured-port plan predates bound run evidence; replan before using this receipt")
+            historical_note = None
+    else:
+        historical_note = None
     current_fingerprint = None
     if not historical:
         try:
@@ -1173,10 +1207,24 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
     if record.target != expected:
         invalid_reasons.append(f"receipt target {record.target} is not the expected target {expected}")
     digests = dict(record.artifacts)
+    port_payloads = {}
+    if plan_model is not None and plan_model.schema == 3:
+        port_payloads = {
+            f"logs/{row['run_id']}/check-port.stdout": check_adapter.MAX_BYTES,
+            f"logs/{row['run_id']}/check-port.accepted.json": 4096,
+        }
     for path, value in record.artifacts:
         found = safe_file(ctx.root, path)
         if found is None:
             invalid_reasons.append(f"retained file is missing: {path}")
+        elif path in port_payloads:
+            try:
+                content = bounded_file_bytes(found, port_payloads[path])
+                port_payloads[path] = content
+                if hashlib.sha256(content).hexdigest() != value:
+                    invalid_reasons.append(f"retained file was modified: {path}")
+            except (OSError, ValueError) as exc:
+                invalid_reasons.append(f"retained file is invalid: {path}: {exc}")
         elif file_digest(found) != value:
             invalid_reasons.append(f"retained file was modified: {path}")
     rows = c.execute("SELECT * FROM evidence WHERE run_id = ? ORDER BY position", (row["run_id"],)).fetchall()
@@ -1192,13 +1240,14 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
         if sorted(path for item in rows for path in json.loads(item["files"])) != sorted(digests):
             invalid_reasons.append("receipt binds files that no evidence lists")
     if plan_model is not None and plan_model.schema == 3:
-        invalid_reasons += check_port_receipt_reasons(ctx, plan_row, record, row, plan_model, rows)
+        invalid_reasons += check_port_receipt_reasons(ctx, plan_row, record, row, plan_model, rows, port_payloads)
     if plan_record["executor"] == "github":
         invalid_reasons += hosted_reasons(ctx, plan_row, plan_record, candidate, rows)
     if historical:
         status = "invalid" if invalid_reasons else "failed" if record.outcome != "passed" else "evidence-valid"
         return status, {
-            "status": status, "outcome": record.outcome, "reasons": invalid_reasons, "authorizes": False,
+            "status": status, "outcome": record.outcome,
+            "reasons": invalid_reasons + ([historical_note] if historical_note else []), "authorizes": False,
         }
     consumed = consumed_approvals(ctx, record)
     dead = dead_approvals(c, record.plan_id, consumed, ctx.store.clock())
