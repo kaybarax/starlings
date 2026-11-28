@@ -94,26 +94,110 @@ def _load_trusted(ctx, b):
     return trusted, policy
 
 
-def _closure_snapshot(connection, batch, lane_tips):
-    lane_names = [name for name, _ in lane_tips]
-    marks = ",".join("?" for _ in lane_names)
-    rows = connection.execute(
-        "SELECT t.name,t.lane,t.head,t.state,d.prerequisite,d.head AS declared "
-        "FROM tasks t LEFT JOIN dependencies d ON d.batch=t.batch AND d.task=t.name "
-        f"WHERE t.batch=? AND t.lane IN ({marks}) AND t.state IN ('included','staged') "
-        "ORDER BY t.included_position,d.position",
-        (batch, *lane_names),
-    ).fetchall()
-    if not rows:
-        return {"schema": 1, "available": False}
-    tasks = {}
-    for row in rows:
-        item = tasks.setdefault(row["name"], {
-            "lane": row["lane"], "head": row["head"], "state": row["state"], "dependencies": [],
-        })
-        if row["prerequisite"] is not None:
-            item["dependencies"].append({"task": row["prerequisite"], "head": row["declared"]})
-    return {"schema": 1, "available": True, "tasks": tasks}
+def _closure_snapshot(connection, batch, lane_tips, base, mirror):
+    """Freeze current task ownership and derive only newly contributed principals."""
+    tasks = []
+    contributors = []
+    lane_contributors = {lane: 0 for lane, tip in lane_tips if tip != base}
+    for lane, tip in lane_tips:
+        rows = connection.execute(
+            "SELECT t.name,t.lane,t.owner,t.head,t.review,t.state,t.included_commit,t.included_position, "
+            "d.prerequisite,d.head AS declared "
+            "FROM tasks t LEFT JOIN dependencies d ON d.batch=t.batch AND d.task=t.name "
+            "WHERE t.batch=? AND t.lane=? ORDER BY t.seq,d.position",
+            (batch, lane),
+        ).fetchall()
+        grouped = {}
+        for row in rows:
+            resolution = connection.execute(
+                "SELECT 1 FROM resolutions WHERE batch=? AND lane=? AND task=?",
+                (batch, lane, row["name"]),
+            ).fetchone()
+            item = grouped.setdefault(row["name"], {
+                "task": row["name"], "lane": row["lane"], "owner": row["owner"],
+                "head": row["head"], "review": row["review"], "state": row["state"],
+                "included_commit": row["included_commit"], "included_position": row["included_position"],
+                "has_resolution": resolution is not None, "dependencies": [],
+            })
+            if row["prerequisite"] is not None:
+                item["dependencies"].append({"task": row["prerequisite"], "head": row["declared"]})
+        for item in grouped.values():
+            tasks.append(item)
+            if item["state"] not in ("included", "staged"):
+                continue
+            commit = item["included_commit"]
+            if not commit or item["head"] != commit or not gitops.is_ancestor(mirror, commit, tip):
+                raise Failure("blocked", "attribution-required", f"included task {batch}/{item['task']} is not canonically bound to lane {lane}")
+            if gitops.is_ancestor(mirror, commit, base):
+                continue
+            if not item["owner"]:
+                raise Failure("blocked", "attribution-required", f"included task {batch}/{item['task']} has no canonical owner principal")
+            if item["has_resolution"]:
+                raise Failure("blocked", "attribution-required", f"included task {batch}/{item['task']} has a resolution without canonical resolver attribution")
+            contributors.append({
+                "batch": batch, "task": item["task"], "lane": lane, "head": item["head"],
+                "included_commit": commit, "owner": item["owner"],
+            })
+            lane_contributors[lane] += 1
+    if any(count == 0 for count in lane_contributors.values()):
+        raise Failure("blocked", "attribution-required", "a non-trunk lane tip has no canonical included-task owner attribution")
+    authors = sorted({item["owner"] for item in contributors})
+    all_no_op = all(tip == base for _, tip in lane_tips)
+    if not all_no_op and not authors:
+        raise Failure("blocked", "attribution-required", "trunk candidate contributions have no canonical task owner principals")
+    return {
+        "schema": 1, "available": True, "tasks": tasks,
+        "contributors": contributors, "authors": authors,
+        "zero_contributor_noop": all_no_op and not contributors,
+    }
+
+
+def input_authors(inputs):
+    """Load the exact contributor principals frozen with the lane/task closure."""
+    closure = json.loads(inputs.closure_json)
+    if (type(closure) is not dict or closure.get("schema") != 1 or closure.get("available") is not True
+            or type(closure.get("tasks")) is not list or type(closure.get("contributors")) is not list
+            or type(closure.get("authors")) is not list):
+        raise ValueError("trunk candidate input has no canonical contributor closure")
+    contributors = closure["contributors"]
+    authors = closure["authors"]
+    if any(type(item) is not dict or not item.get("owner") or not item.get("head")
+           or item.get("included_commit") != item.get("head") for item in contributors):
+        raise ValueError("trunk candidate contributor closure contains incomplete attribution")
+    task_records = {
+        (task.get("batch", inputs.batch), task.get("lane"), task.get("task"), task.get("owner"),
+         task.get("head"), task.get("included_commit"), task.get("state"), task.get("has_resolution"))
+        for task in closure["tasks"] if type(task) is dict
+    }
+    for item in contributors:
+        identity = (item.get("batch"), item.get("lane"), item.get("task"), item.get("owner"),
+                    item.get("head"), item.get("included_commit"), "included", False)
+        staged_identity = (*identity[:-2], "staged", False)
+        if identity not in task_records and staged_identity not in task_records:
+            raise ValueError("trunk candidate contributor is not present in its frozen assignment closure")
+    expected = sorted({item["owner"] for item in contributors})
+    all_no_op = all(tip == inputs.base for _, tip in inputs.lane_tips)
+    if authors != expected or len(authors) != len(set(authors)):
+        raise ValueError("trunk candidate contributor principals differ from the frozen task closure")
+    if closure.get("zero_contributor_noop") is not (all_no_op and not contributors):
+        raise ValueError("trunk candidate zero-contributor rule is not proven by all frozen lane tips equaling the trunk base")
+    if not all_no_op and not authors:
+        raise ValueError("trunk candidate has contributed work but no canonical author principals")
+    contributed_lanes = {item["lane"] for item in contributors}
+    if any(tip != inputs.base and lane not in contributed_lanes for lane, tip in inputs.lane_tips):
+        raise ValueError("trunk candidate non-base lane lacks a frozen contributor assignment")
+    return tuple(authors)
+
+
+def verify_construction_environment(mirror, inputs):
+    """Require the exact frozen Git executable version and object format."""
+    try:
+        actual_version = gitops.version()
+        actual_format = gitops.git(mirror, "rev-parse", "--show-object-format").stdout.strip()
+    except Exception as exc:
+        raise Failure("blocked", "git-environment-unavailable", "the frozen Git construction environment could not be verified") from exc
+    if actual_version != inputs.git_version or actual_format != inputs.object_format:
+        raise Failure("blocked", "git-environment-mismatch", "the available Git version or object format differs from frozen trunk candidate inputs")
 
 
 def freeze_inputs(ctx, batch, window_id, *, release_permit=None):
@@ -140,7 +224,7 @@ def freeze_inputs(ctx, batch, window_id, *, release_permit=None):
     if any(gitops.resolve(mirror, tip) != tip for _, tip in lane_tips):
         raise Failure("stale", "lane-tip-missing", "a frozen lane tip is unavailable in the coordinator object store")
     identity = policy["identity"]
-    closure_value = _closure_snapshot(c, batch, lane_tips)
+    closure_value = _closure_snapshot(c, batch, lane_tips, authority_head, mirror)
     record = TrunkCandidateInputs(
         authority=b["authority"], batch=batch, repository=b["project"], topology="trunk-only", target=target, window_id=window_id,
         window_opened=window["opened"], base=authority_head, policy_digest=trusted["digest"],
@@ -220,6 +304,8 @@ def build(ctx, inputs_id, *, release_permit=None):
         if candidate.id != prior["id"]:
             raise Failure("invalid", "invalid-candidate", "the stored trunk candidate does not match its content ID")
         return candidate, True
+
+    verify_construction_environment(mirror, inputs)
 
     distinct_tips = tuple(dict.fromkeys(tip for _, tip in inputs.lane_tips if tip != inputs.base))
     ref = None
@@ -335,6 +421,7 @@ def output_for_window(ctx, batch, *, release_permit=None):
         "candidate_digest": _record_digest(output),
         "window_id": inputs.window_id,
         "no_op": output.no_op,
+        "authors": list(input_authors(inputs)),
     }
     return core, output.candidate_ref, {"trunk_binding": binding, "inputs": inputs, "output": output, "binding": binding}
 
@@ -390,6 +477,9 @@ def validate_plan_binding(connection, plan_row, plan_model, candidate):
         raise ValueError("trunk plan input/output records belong to a different batch, authority or target")
     if inputs.policy_digest != json.loads(plan_row["record"])["policy_digest"]:
         raise ValueError("trunk candidate policy digest differs from its immutable plan")
+    authors = input_authors(inputs)
+    if getattr(plan_model, "authors", authors) != authors:
+        raise ValueError("trunk plan authors differ from the immutable contributor binding")
     if (input_row["digest"], output_row["window_id"], output_row["authority"], output_row["target"], output_row["base"]) != (
         _record_digest(inputs), inputs.window_id, inputs.authority, inputs.target, inputs.base
     ):
@@ -409,6 +499,7 @@ def validate_plan_binding(connection, plan_row, plan_model, candidate):
             "schema": 1, "input_id": inputs.id, "input_digest": _record_digest(inputs),
             "candidate_id": output.id, "candidate_digest": _record_digest(output),
             "window_id": inputs.window_id, "no_op": output.no_op,
+            "authors": list(authors),
         }:
             raise ValueError("plan hashed inputs do not bind the persisted trunk candidate records")
     else:
@@ -416,6 +507,7 @@ def validate_plan_binding(connection, plan_row, plan_model, candidate):
             "schema": 1, "input_id": inputs.id, "input_digest": _record_digest(inputs),
             "candidate_id": output.id, "candidate_digest": _record_digest(output),
             "window_id": inputs.window_id, "no_op": output.no_op,
+            "authors": list(authors),
         }
         if hashed_inputs != expected or getattr(plan_model, "inputs_id", None) != inputs.id or getattr(plan_model, "inputs_digest", None) != _record_digest(inputs) or getattr(plan_model, "trunk_candidate_id", None) != output.id or getattr(plan_model, "trunk_candidate_digest", None) != _record_digest(output):
             raise ValueError("approval-only plan does not bind the persisted trunk candidate records")

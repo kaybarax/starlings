@@ -704,7 +704,11 @@ def plan(ctx, batch, gate, candidate_id=None, *, release_permit=None):
             candidate, ref, frozen = task_candidate(c, b, candidate_id)
         else:
             candidate, ref, frozen = staging_candidate(c, b, candidate_id)
-        authors = () if frozen.get("_trunk_frozen") else approval_authors(ctx, b, gate, candidate, frozen)
+        if frozen.get("_trunk_frozen"):
+            from . import trunk_candidates
+            authors = trunk_candidates.input_authors(frozen["_trunk_frozen"]["inputs"])
+        else:
+            authors = approval_authors(ctx, b, gate, candidate, frozen)
         if frozen.get("_trunk_frozen"):
             binding = frozen["_trunk_frozen"]["binding"]
             record = BoundApprovalPlan(
@@ -778,7 +782,11 @@ def plan(ctx, batch, gate, candidate_id=None, *, release_permit=None):
             item.get("direction") == "decrease" for item in port_comparison.get("changes", [])
         )
         if visible_decrease:
-            authors = () if frozen.get("_trunk_frozen") else approval_authors(ctx, b, gate, candidate, frozen)
+            if frozen.get("_trunk_frozen"):
+                from . import trunk_candidates
+                authors = trunk_candidates.input_authors(frozen["_trunk_frozen"]["inputs"])
+            else:
+                authors = approval_authors(ctx, b, gate, candidate, frozen)
         weakening_record = TestWeakeningComparison.from_port(
             candidate.to_dict(), trusted["digest"], protected_binding_fingerprint,
             port_comparison, authors,

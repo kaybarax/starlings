@@ -3,10 +3,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fixtures import Mirror, git
-from starlings import audit, gitops, release_windows, trunk_candidates, verifier
+from starlings import audit, gitops, promotion, release_windows, trunk_candidates, verifier
 from starlings.batches import Failure
 from starlings import store as store_module
 from starlings.contracts import ApprovalPlan, Candidate, TrunkCandidate, TrunkCandidateInputs
@@ -105,6 +108,13 @@ class TrunkCandidateFlowTests(unittest.TestCase):
             )
             for position, (lane, tip) in enumerate(lane_tips):
                 tx.execute("INSERT INTO lanes(batch,name,position,tip) VALUES (?,?,?,?)", ("trunk-batch", lane, position, tip))
+                if tip != self.base:
+                    tx.execute(
+                        "INSERT INTO tasks(batch,name,lane,owner,seq,worktree,branch,state,head,included_commit,included_position) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        ("trunk-batch", f"{lane}-task", lane, f"owner:{lane}", position + 1,
+                         str(self.mirror.project / f"{lane}-work"), f"tasks/{lane}-task", "included", tip, tip, 1),
+                    )
             tx.execute(
                 "INSERT INTO trusted_policies(authority,digest,commit_sha,review,previous_digest,trusted_at) VALUES (?,?,?,?,?,?)",
                 (str(self.mirror.upstream), digest, self.base, "review:trunk-policy", None, 1700000000),
@@ -139,7 +149,8 @@ class TrunkCandidateFlowTests(unittest.TestCase):
             self.assertEqual(core["parents"], [before, self.tip_a, self.tip_b])
             self.assertEqual(gitops.parents_of(Path(ctx.store.connection.execute("SELECT mirror FROM batches WHERE name='trunk-batch'").fetchone()[0]), core["commit"]), tuple(core["parents"]))
             self.assertEqual(gitops.resolve(self.mirror.upstream, "refs/heads/main"), before)
-            again, replay = trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            with patch("starlings.gitops.version", side_effect=RuntimeError("stored output needs no reconstruction")):
+                again, replay = trunk_candidates.build(ctx, inputs.id, release_permit=permit)
             self.assertTrue(replay)
             self.assertEqual(again.id, output.id)
 
@@ -158,6 +169,11 @@ class TrunkCandidateFlowTests(unittest.TestCase):
             _, plan = verifier.plan(ctx, "trunk-batch", "release", release_permit=permit)
             self.assertEqual(plan["plan"]["kind"], "approval-plan")
             self.assertEqual(plan["plan"]["schema"], 2)
+            self.assertEqual(plan["authors"], [])
+            closure = json.loads(inputs.closure_json)
+            self.assertTrue(closure["zero_contributor_noop"])
+            self.assertEqual(closure["authors"], [])
+            self.assertTrue(all(tip == inputs.base for _, tip in inputs.lane_tips))
             plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan["plan_id"],)).fetchone()
             model, candidate, _, _ = verifier.validate_stored_plan(plan_row, ctx.store.connection)
             self.assertEqual(candidate["commit"], before)
@@ -166,6 +182,100 @@ class TrunkCandidateFlowTests(unittest.TestCase):
                 verifier.validate_stored_plan(plan_row)
             self.assertEqual(gitops.resolve(self.mirror.upstream, "refs/heads/main"), before)
             self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidates WHERE window_id=?", (window["id"],)).fetchone()[0], 1)
+
+    def test_trunk_approval_authors_are_bound_and_self_approval_is_rejected(self):
+        ctx = self._context((("lane-a", self.tip_a),), scope="none", approvals=1)
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, target_lease = self._window(ctx)
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            _, plan = verifier.plan(ctx, "trunk-batch", "release", release_permit=permit)
+            owner = "owner:lane-a"
+            self.assertEqual(plan["authors"], [owner])
+            plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan["plan_id"],)).fetchone()
+            model, candidate, _, _ = verifier.validate_stored_plan(plan_row, ctx.store.connection)
+            with self.assertRaisesRegex(ValueError, "authors differ"):
+                trunk_candidates.validate_plan_binding(
+                    ctx.store.connection, plan_row, replace(model, authors=("owner:substituted",)), candidate,
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                ctx.store.connection.execute(
+                    "UPDATE trunk_candidate_inputs SET record_json='{}' WHERE id=?", (inputs.id,),
+                )
+            release_windows.close(ctx.store, window["id"], window["version"], "failure", evidence={"test": "approval attribution"}, permit=permit)
+            ctx.store.release(target_lease)
+            with self.assertRaises(Failure) as self_approval:
+                promotion.approve_principal(ctx, plan["plan_id"], owner, 3600, "review:self")
+            self.assertEqual((self_approval.exception.status, self_approval.exception.code), ("blocked", "self-approval"))
+            granted = promotion.approve_principal(ctx, plan["plan_id"], "independent:reviewer", 3600, "review:independent")
+            self.assertEqual(granted[1]["by"], "independent:reviewer")
+
+    def test_git_environment_mismatch_or_detection_failure_blocks_before_candidate_writes(self):
+        ctx = self._context((("lane-a", self.tip_a),))
+        trunk_ref = "refs/heads/main"
+        before = gitops.resolve(self.mirror.upstream, trunk_ref)
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, _ = self._window(ctx)
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            with patch("starlings.gitops.version", return_value="git version 2.53.9"):
+                with self.assertRaises(Failure) as mismatch:
+                    trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            self.assertEqual((mismatch.exception.status, mismatch.exception.code), ("blocked", "git-environment-mismatch"))
+            real_git = gitops.git
+            def wrong_object_format(repository, *args, **kwargs):
+                if args == ("rev-parse", "--show-object-format"):
+                    return SimpleNamespace(stdout="sha256\n")
+                return real_git(repository, *args, **kwargs)
+            with patch("starlings.gitops.git", side_effect=wrong_object_format):
+                with self.assertRaises(Failure) as format_mismatch:
+                    trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            self.assertEqual((format_mismatch.exception.status, format_mismatch.exception.code), ("blocked", "git-environment-mismatch"))
+            with patch("starlings.gitops.version", side_effect=RuntimeError("probe failure")):
+                with self.assertRaises(Failure) as unavailable:
+                    trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            self.assertEqual((unavailable.exception.status, unavailable.exception.code), ("blocked", "git-environment-unavailable"))
+            real_git = gitops.git
+            def failed_object_format(repository, *args, **kwargs):
+                if args == ("rev-parse", "--show-object-format"):
+                    raise RuntimeError("object-format probe failure")
+                return real_git(repository, *args, **kwargs)
+            with patch("starlings.gitops.git", side_effect=failed_object_format):
+                with self.assertRaises(Failure) as format_unavailable:
+                    trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            self.assertEqual((format_unavailable.exception.status, format_unavailable.exception.code), ("blocked", "git-environment-unavailable"))
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidates WHERE inputs_id=?", (inputs.id,)).fetchone()[0], 0)
+            candidate_ref = f"refs/starlings/trunk-candidates/{inputs.id.split(':', 1)[1]}"
+            mirror_path = Path(ctx.store.connection.execute("SELECT mirror FROM batches WHERE name='trunk-batch'").fetchone()[0])
+            self.assertIsNone(gitops.ref_value(mirror_path, candidate_ref))
+            self.assertEqual(gitops.resolve(self.mirror.upstream, trunk_ref), before)
+
+    def test_nonbase_lane_without_canonical_owner_fails_before_input_is_persisted(self):
+        ctx = self._context((("lane-a", self.tip_a),))
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, _ = self._window(ctx)
+            ctx.store.connection.execute("UPDATE tasks SET owner='' WHERE batch='trunk-batch' AND lane='lane-a'")
+            with self.assertRaises(Failure) as attribution:
+                trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            self.assertEqual((attribution.exception.status, attribution.exception.code), ("blocked", "attribution-required"))
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidate_inputs WHERE window_id=?", (window["id"],)).fetchone()[0], 0)
+
+    def test_frozen_git_environment_is_rechecked_when_reconstructing_after_restart(self):
+        ctx = self._context((("lane-a", self.tip_a),), register_cleanup=False)
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, _ = self._window(ctx)
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+        inputs_id = inputs.id
+        ctx.close()
+        with self.mirror.context() as reopened:
+            loaded = trunk_candidates.load_inputs(reopened, inputs_id)
+            self.assertEqual(loaded.id, inputs.id)
+            mirror_path = Path(reopened.store.connection.execute("SELECT mirror FROM batches WHERE name='trunk-batch'").fetchone()[0])
+            with patch("starlings.gitops.version", return_value="git version 2.53.9"):
+                with self.assertRaisesRegex(Failure, "differs from frozen"):
+                    trunk_candidates.verify_construction_environment(mirror_path, loaded)
+            self.assertEqual(reopened.store.connection.execute("SELECT COUNT(*) FROM trunk_candidates WHERE inputs_id=?", (inputs_id,)).fetchone()[0], 0)
+            candidate_ref = f"refs/starlings/trunk-candidates/{inputs_id.split(':', 1)[1]}"
+            self.assertIsNone(gitops.ref_value(mirror_path, candidate_ref))
 
     def test_ci_plan_hashes_candidate_input_and_output_bindings(self):
         ctx = self._context((("lane-a", self.tip_a), ("lane-b", self.tip_b)))
@@ -271,6 +381,12 @@ class TrunkCandidateFlowTests(unittest.TestCase):
                      batch_row["policy_digest"], batch_row["policy"], batch_row["base"], "", batch_row["created"] + 1),
                 )
                 tx.execute("INSERT INTO lanes(batch,name,position,tip) VALUES (?,?,?,?)", ("trunk-resolved", "resolved", 0, resolved_tip))
+                tx.execute(
+                    "INSERT INTO tasks(batch,name,lane,owner,seq,worktree,branch,state,head,included_commit,included_position) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    ("trunk-resolved", "resolved-task", "resolved", "owner:resolved", 1,
+                     str(self.mirror.project / "resolved-work"), "tasks/resolved-task", "included", resolved_tip, resolved_tip, 1),
+                )
             second_op, second_corr = "trunk-resolved-op", "trunk-resolved-corr"
             with audit.scope(reopened.store, method="release.execute", operation_id=second_op, correlation_id=second_corr):
                 window = release_windows.begin(
