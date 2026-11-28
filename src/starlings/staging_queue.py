@@ -284,6 +284,50 @@ def drain_child_for_operation(store, operation_id):
     return None
 
 
+def drain_child_intent(store, parent_id, child, link):
+    """Return the accepted intent only when both durable links and the request agree."""
+    from .operations import snapshot_request
+    from .service import Request
+
+    if child is None or child["id"] != link.get("operationId") or child["method"] != "candidate.stage":
+        return None
+    parent = snapshot_for_operation(store, parent_id)
+    if (parent is None or parent["digest"] != link.get("snapshotDigest")
+            or parent["releaseWindowId"] != link.get("releaseWindowId")
+            or type(link.get("readinessSnapshot")) is not dict
+            or _canonical(link["readinessSnapshot"])[2] != link.get("readinessDigest")):
+        return None
+    fence = {key: link[key] for key in (
+        "releaseWindowId", "snapshotDigest", "readinessDigest", "target", "expectedHead", "resourceVersion",
+    )}
+    if drain_child_for_operation(store, child["id"]) != {"parentId": parent_id, **fence}:
+        return None
+    row = store.connection.execute(
+        "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
+        (child["id"],),
+    ).fetchone()
+    if row is None:
+        return None
+    intent = json.loads(row["record"])
+    expected = {"expectedRef": link["target"], "expectedObjectId": link["expectedHead"],
+                "resourceVersion": link["resourceVersion"]}
+    request = json.loads(child["request_json"])
+    snapshot = parent["snapshot"]
+    lanes = request.get("arguments", {}).get("laneIds")
+    if (request.get("method") != child["method"] or request.get("expected") != expected
+            or request.get("arguments", {}).get("batch") != snapshot["batch"]["name"]
+            or type(lanes) is not list or sorted(lanes) != sorted(lane["id"] for lane in snapshot["selectedLanes"])):
+        return None
+    _, digest, encoded = snapshot_request(Request(child["method"], request["arguments"], expected, child["idempotency_key"]))
+    if (encoded != child["request_json"] or digest != child["request_digest"] or intent.get("requestDigest") != digest
+            or intent.get("operationId") != child["id"] or intent.get("method") != child["method"]
+            or intent.get("principalId") != child["principal_id"] or intent.get("mode") != child["service_mode"]
+            or intent.get("modeGeneration") != child["mode_generation"]
+            or intent.get("expected") != {**expected, "stagingQueue": {"parentOperationId": parent_id, **fence}}):
+        return None
+    return intent
+
+
 def validate_drain_capability(store, capability, child_id, expected):
     if not _valid_drain_capability(
         capability, store=store, child_id=child_id,
@@ -292,7 +336,10 @@ def validate_drain_capability(store, capability, child_id, expected):
     ):
         return False
     link = drain_child_for_operation(store, capability.parent_id)
-    return bool(link and link.get("operationId") == child_id
+    child = store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
+    intent = drain_child_intent(store, capability.parent_id, child, link) if link else None
+    return bool(intent and intent.get("modeConfigurationDigest") == capability.audit_context.configuration_digest
+                and link.get("operationId") == child_id
                 and link.get("snapshotDigest") == capability.snapshot_digest
                 and link.get("readinessDigest") == capability.readiness_digest
                 and link.get("target") == capability.target
@@ -331,6 +378,22 @@ def queued_for_drain(store, authority):
             **snapshot,
         })
     return sorted(entries, key=lambda item: (item["queueOrder"]["created"], item["queueOrder"]["operationId"]))
+
+
+def first_ready_for_drain(store, authority):
+    """Find the first READY parent whose child has not crossed owner dispatch."""
+    for entry in queued_for_drain(store, authority):
+        link = drain_child_for_operation(store, entry["operationId"])
+        if link is not None:
+            child = store.connection.execute(
+                "SELECT state FROM operations WHERE id = ?", (link.get("operationId"),),
+            ).fetchone()
+            if child is None or child["state"] != "accepted":
+                continue
+        check = readiness(store, authority, entry)
+        if check.get("ready"):
+            return check
+    return None
 
 
 def readiness(store, authority, entry):

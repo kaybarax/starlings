@@ -493,7 +493,7 @@ class AuthorityService:
                 ).fetchone() if link else None
                 if child is not None and child["state"] in {"succeeded", "failed"}:
                     self._settle_drain_parent(pending["operationId"], child, link)
-                elif link is not None:
+                elif link is not None and (child is None or child["state"] != "accepted"):
                     uncertain_parents.add(pending["operationId"])
                     self._mark_drain_uncertain(pending["operationId"], link,
                                                "reserved_child_missing" if child is None else "child_outcome_uncertain")
@@ -551,12 +551,6 @@ class AuthorityService:
             child_link = staging_queue.drain_child_for_operation(self.context.store, item["operationId"])
             child_context = None
             if child_link is not None:
-                if (child_link.get("snapshotDigest") != selected["snapshotDigest"]
-                        or child_link.get("readinessDigest") != selected["readinessDigest"]
-                        or child_link.get("expectedHead") != selected["expectedHead"]
-                        or child_link.get("resourceVersion") != selected["resourceVersion"]):
-                    self._hold_stale_parent(item["operationId"], "reserved_child_readiness_fence_changed")
-                    return _failure("stale_candidate", details={"reason": "reserved_child_readiness_fence_changed"})
                 child_id = child_link.get("operationId")
                 child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
                 if child_row is None:
@@ -568,7 +562,20 @@ class AuthorityService:
                 if child_row["state"] in {"succeeded", "failed"}:
                     self._settle_drain_parent(item["operationId"], child_row, child_link)
                     return self._drain_parent_response(item["operationId"], holds)
-                child_context = self._child_audit_context(child_row, selected)
+                if (child_link.get("snapshotDigest") != selected["snapshotDigest"]
+                        or child_link.get("readinessDigest") != selected["readinessDigest"]
+                        or child_link.get("expectedHead") != selected["expectedHead"]
+                        or child_link.get("resourceVersion") != selected["resourceVersion"]):
+                    self._hold_stale_parent(item["operationId"], "reserved_child_readiness_fence_changed")
+                    return _failure("stale_candidate", details={"reason": "reserved_child_readiness_fence_changed"})
+                intent = staging_queue.drain_child_intent(
+                    self.context.store, item["operationId"], child_row, child_link,
+                )
+                if (not intent or child_row["phase"] != "accepted"
+                        or not self.operations._in_scope(child_row)
+                        or intent.get("modeConfigurationDigest") != self.authority_context.mode.digest):
+                    return _failure("parked_conflict", details={"reason": "reserved_child_identity_or_scope_changed"})
+                child_context = self._audit_context_from_intent(child_row, intent)
             else:
                 reserved = self._reserve_drain_child(item, selected, holds)
                 if isinstance(reserved, Response):
@@ -589,9 +596,13 @@ class AuthorityService:
                 handle_response = self.get_operation(child_id)
                 handle = handle_response.data if handle_response.ok else None
             if handle is None or handle["state"] in {"running", "parked"}:
-                self._mark_drain_uncertain(item["operationId"], child_link, "child_outcome_uncertain")
+                if handle is not None:
+                    self._mark_drain_uncertain(item["operationId"], child_link, "child_outcome_uncertain")
                 return _failure("parked_conflict", resource_ref=child_id,
                                 details={"reason": "child_outcome_uncertain", "childOperationId": child_id})
+            if handle["state"] == "accepted":
+                return _failure("parked_conflict", resource_ref=child_id,
+                                details={"reason": "reserved_child_not_dispatched"})
             child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
             self.context.hook("release-drain-child-terminal", {
                 "parent": item["operationId"], "child": child_id,
@@ -644,15 +655,10 @@ class AuthorityService:
                     or fresh.get("resourceVersion") != selected["resourceVersion"]
                     or fresh.get("readinessDigest") != selected["readinessDigest"]):
                 return _failure("stale_candidate", details={"reason": fresh.get("reason", "readiness_changed")})
-            first_ready = None
-            for candidate_entry in staging_queue.queued_for_drain(self.context.store, str(self.authority)):
-                candidate_check = staging_queue.readiness(self.context.store, str(self.authority), candidate_entry)
-                if candidate_check.get("ready"):
-                    first_ready = candidate_entry["operationId"]
-                    break
-            if first_ready != parent_id:
+            first_ready = staging_queue.first_ready_for_drain(self.context.store, str(self.authority))
+            if first_ready is None or first_ready["operationId"] != parent_id:
                 return _failure("stale_candidate", details={"reason": "first_ready_parent_changed",
-                                                              "selectedOperationId": first_ready})
+                                                              "selectedOperationId": first_ready["operationId"] if first_ready else None})
             parent_request_current = json.loads(current["request_json"])
             if parent_request_current != parent_request:
                 return _failure("stale_candidate", details={"reason": "parent_request_changed"})
@@ -679,13 +685,15 @@ class AuthorityService:
                 raise RuntimeError("queued parent claim lost its compare-and-set")
         return child_id, child_context, link
 
-    def _child_audit_context(self, child_row, selected):
-        from . import audit
+    def _child_audit_context(self, child_row):
         intent = self.context.store.connection.execute(
             "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
             (child_row["id"],),
         ).fetchone()
-        record = json.loads(intent["record"]) if intent else {}
+        return self._audit_context_from_intent(child_row, json.loads(intent["record"]) if intent else {})
+
+    @staticmethod
+    def _audit_context_from_intent(child_row, record):
         evaluations = tuple(record.get("authorityEvaluations", []))
         return audit.AuditContext("corr_" + child_row["id"][3:], child_row["id"], child_row["method"],
                                   child_row["principal_id"], child_row["service_mode"],
@@ -713,7 +721,14 @@ class AuthorityService:
             parent = connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
             if parent is None or parent["state"] != "accepted" or parent["phase"] != "release-window-queued":
                 return
-            context = self._child_audit_context(parent, {})
+            link = staging_queue.drain_child_for_operation(self.context.store, parent_id)
+            if link is not None:
+                child = connection.execute(
+                    "SELECT state FROM operations WHERE id = ?", (link.get("operationId"),),
+                ).fetchone()
+                if child is None or child["state"] != "accepted":
+                    return
+            context = self._child_audit_context(parent)
             now = self.context.store.clock()
             progress = json.loads(parent["progress_json"])
             progress.append({"phase": "readiness-held", "at": now, "reason": reason})
@@ -735,6 +750,10 @@ class AuthorityService:
         with self.context.store.transaction() as connection:
             parent = connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
             if parent is None or parent["state"] in {"succeeded", "failed", "parked"}:
+                return
+            current_link = staging_queue.drain_child_for_operation(self.context.store, parent_id)
+            if (current_link is None or current_link.get("operationId") != link.get("operationId")
+                    or not staging_queue.drain_child_intent(self.context.store, parent_id, child_row, current_link)):
                 return
             child_outcome = json.loads(child_row["terminal_json"]) if child_row["terminal_json"] else None
             if child_outcome is None or child_row["state"] not in {"succeeded", "failed"}:
@@ -768,7 +787,7 @@ class AuthorityService:
                  self.context.store.clock(), parent_id),
             ).rowcount
             if changed == 1:
-                parent_context = self._child_audit_context(parent, {"snapshotDigest": link.get("snapshotDigest")})
+                parent_context = self._child_audit_context(parent)
                 audit.append(self.context.store, parent_context, "intent", connection=connection,
                              expected={"childOperationId": child_row["id"],
                                        "snapshotDigest": link.get("snapshotDigest"),
@@ -803,17 +822,21 @@ class AuthorityService:
         if row["method"] != "candidate.stage":
             return None
         request = Request(row["method"], request_value["arguments"], request_value["expected"], row["idempotency_key"])
-        validation = self._validate_candidate_stage_request(request)
-        if validation is not None:
-            return {"terminal": OperationManager._response_value(validation)}
         authority = str(self.authority)
         drain_capability = current_release_drain()
         if drain_capability is not None:
             if not staging_queue.validate_drain_capability(
                 self.context.store, drain_capability, row["id"], request.expected,
             ):
-                return {"terminal": {"ok": False, "error": ServiceError.create("stale_candidate").to_dict()}}
-        else:
+                return {"deferred": True}
+            first_ready = staging_queue.first_ready_for_drain(self.context.store, authority)
+            if (first_ready is None or first_ready["operationId"] != drain_capability.parent_id
+                    or first_ready["readinessDigest"] != drain_capability.readiness_digest):
+                return {"deferred": True}
+        validation = self._validate_candidate_stage_request(request)
+        if validation is not None:
+            return {"terminal": OperationManager._response_value(validation)}
+        if drain_capability is None:
             metadata = staging_queue.acceptance_metadata(
                 self.context.store, connection, request, row["id"], row["created"], authority,
                 mode_generation=row["mode_generation"],

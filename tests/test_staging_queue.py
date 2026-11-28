@@ -397,15 +397,24 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(coordinator.get_operation(parent_id).data["phase"], "release-window-queued")
 
     def test_two_drainers_reserve_one_child_and_effect(self):
+        self._race_drainers(restart=False)
+
+    def test_two_restarted_drainers_dispatch_the_same_accepted_child_once(self):
+        self._race_drainers(restart=True)
+
+    def _race_drainers(self, *, restart):
         window = self.open_window("window-drain-two-connections")
         coordinator = self.service()
         queued = coordinator.accept_operation(self.stage_request(key="queue-stage-two-drainers"))
         parent_id = queued.data["operation"]["id"]
         self.close_window(window, "window-drain-two-connections")
         barrier = threading.Barrier(2)
+        owner_calls = []
         def hook(point, info):
             if point == "release-drain-selected":
                 barrier.wait(timeout=5)
+            if point == "release-drain-owner-entry":
+                owner_calls.append(info["child"])
         request_values = [Request(
             "release.advance",
             {"windowId": window["id"], "operationId": parent_id,
@@ -413,6 +422,15 @@ class StagingQueueTests(unittest.TestCase):
             {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
             f"queue-advance-two-drainers-{i}",
         ) for i in range(2)]
+        reserved = None
+        if restart:
+            interrupted = Request(
+                request_values[0].method, request_values[0].arguments, request_values[0].expected,
+                "queue-advance-before-restart",
+            )
+            with patch.object(staging_queue, "_issue_drain_capability", side_effect=RuntimeError("before dispatch")):
+                self.assertFalse(coordinator.submit(interrupted).ok)
+            reserved = staging_queue.drain_child_for_operation(self.context.store, parent_id)["operationId"]
         results = [None, None]
 
         def drain_in_independent_connection(index):
@@ -435,8 +453,103 @@ class StagingQueueTests(unittest.TestCase):
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         children = [row for row in self.context.store.connection.execute(
             "SELECT id FROM operations WHERE method = 'candidate.stage' AND idempotency_key LIKE 'release-drain-%'")]
+        self.assertTrue(any(result is not None and result.ok for result in results), results)
         self.assertEqual(len(children), 1)
+        self.assertEqual(owner_calls, [children[0]["id"]])
+        if restart:
+            self.assertEqual(children[0]["id"], reserved)
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+    def test_accepted_child_requires_original_actor_mode_and_request_digest(self):
+        window = self.open_window("window-drain-scope")
+        coordinator = self.service()
+        parent = coordinator.accept_operation(self.stage_request(key="queue-stage-scope")).data["operation"]["id"]
+        self.close_window(window, "window-drain-scope")
+
+        def advance(client, key):
+            return client.submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent, "expectedRef": self.target,
+                 "expectedHead": self.head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head}, key,
+            ))
+
+        with patch.object(staging_queue, "_issue_drain_capability", side_effect=RuntimeError("before dispatch")):
+            self.assertFalse(advance(coordinator, "queue-scope-interrupted").ok)
+        store = self.context.store
+        reserved = staging_queue.drain_child_for_operation(store, parent)
+        child_id = reserved["operationId"]
+
+        def assert_fenced(response):
+            self.assertFalse(response.ok)
+            self.assertEqual(response.error.code, "parked_conflict")
+            self.assertEqual(coordinator.get_operation(child_id).data["state"], "accepted")
+            self.assertEqual(staging_queue.drain_child_for_operation(store, parent), reserved)
+            self.assertEqual(self.fixture.head("dev"), self.head)
+
+        assert_fenced(advance(self.service(principal="different-stager"), "queue-scope-other-stager"))
+        for label, generation, digest in (
+            ("generation", "different-generation", "c"),
+            ("configuration", "queue-test", "d"),
+        ):
+            with self.subTest(label=label):
+                other_mode = ModeConfiguration.bootstrap({
+                    "deploymentMode": "cooperative", "modeGeneration": generation,
+                    "modeConfigurationDigest": "sha256:" + digest * 64,
+                })
+                other = InProcessClient(AuthorityService(
+                    self.context, AuthorityContext(other_mode, principal_id="stage-coordinator",
+                                                   roles=frozenset({"staging"})),
+                    self.fixture.authority,
+                ))
+                assert_fenced(advance(other, "queue-scope-other-" + label))
+
+        original = store.connection.execute("SELECT request_digest FROM operations WHERE id = ?", (child_id,)).fetchone()[0]
+        with store.transaction() as connection:
+            connection.execute("UPDATE operations SET request_digest = ? WHERE id = ?", ("0" * 64, child_id))
+        assert_fenced(advance(coordinator, "queue-scope-invalid-digest"))
+        with store.transaction() as connection:
+            connection.execute("UPDATE operations SET request_digest = ? WHERE id = ?", (original, child_id))
+        recovered = advance(coordinator, "queue-scope-original")
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertEqual(recovered.data["candidateOperationId"], child_id)
+
+    def test_linked_child_with_unknown_owner_outcome_is_never_replayed(self):
+        window = self.open_window("window-drain-owner-unknown")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-owner-unknown"))
+        parent_id = queued.data["operation"]["id"]
+        self.close_window(window, "window-drain-owner-unknown")
+
+        owner_calls = []
+
+        def hook(point, info):
+            if point == "release-drain-owner-entry":
+                owner_calls.append(info["child"])
+                raise RuntimeError("injected lost owner outcome")
+
+        def advance(key):
+            return self.service().submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent_id, "expectedRef": self.target,
+                 "expectedHead": self.head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head}, key,
+            ))
+
+        self.context.hook = hook
+        first = advance("queue-owner-unknown")
+        self.assertFalse(first.ok)
+        child_id = staging_queue.drain_child_for_operation(self.context.store, parent_id)["operationId"]
+        self.assertEqual(coordinator.get_operation(child_id).data["state"], "parked")
+        retry = advance("queue-owner-unknown-retry")
+        self.assertFalse(retry.ok)
+        self.assertEqual(retry.error.code, "parked_conflict")
+        self.assertEqual(owner_calls, [child_id])
+        self.assertEqual(self.fixture.head("dev"), self.head)
+        children = self.context.store.connection.execute(
+            "SELECT id FROM operations WHERE idempotency_key LIKE 'release-drain-%'",
+        ).fetchall()
+        self.assertEqual([child["id"] for child in children], [child_id])
 
     def test_terminal_child_is_mirrored_before_post_effect_readiness_can_park_parent(self):
         fixture = Fixture(policy=policy_text("full"))
@@ -770,7 +883,7 @@ class StagingQueueTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(tuple(final_request), tuple(original_request))
 
-    def test_task_backed_landing_recovers_child_terminal_before_parent_settlement(self):
+    def test_task_backed_landing_recovers_accepted_and_terminal_child(self):
         fixture = Fixture(policy=policy_text("none"))
         self.addCleanup(fixture.close)
         context = fixture.context()
@@ -832,8 +945,25 @@ class StagingQueueTests(unittest.TestCase):
                 interrupted = True
                 raise RuntimeError("injected crash after landed child terminal write")
 
-        context.hook = stop_after_terminal
-        uncertain = advance("queue-landed-interrupted", initial_head)
+        with patch.object(staging_queue, "_issue_drain_capability", side_effect=RuntimeError("before dispatch")):
+            self.assertFalse(advance("queue-landed-reservation-interrupted", initial_head).ok)
+        reserved = staging_queue.drain_child_for_operation(context.store, parent_id)
+        reserved_id = reserved["operationId"]
+        self.assertEqual(coordinator.execute_operation(reserved_id).operation_handle["state"], "accepted")
+        self.assertEqual(fixture.head("dev"), initial_head)
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+        # Reopen the authority and resume the durable child with the same staging identity.
+        restarted = fixture.context()
+        try:
+            coordinator = InProcessClient(AuthorityService(
+                restarted, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+                fixture.authority,
+            ))
+            restarted.hook = stop_after_terminal
+            uncertain = advance("queue-landed-interrupted", initial_head)
+        finally:
+            restarted.close()
         self.assertFalse(uncertain.ok)
         after = fixture.head("dev")
         self.assertNotEqual(after, initial_head)
@@ -842,7 +972,11 @@ class StagingQueueTests(unittest.TestCase):
             "SELECT state FROM operations WHERE id = ?", (link["operationId"],),
         ).fetchone()
         self.assertEqual(child["state"], "succeeded")
-        context.hook = None
+        self.assertEqual(link["operationId"], reserved_id)
+        coordinator = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+            fixture.authority,
+        ))
         recovered = advance("queue-landed-recovery", after)
         self.assertTrue(recovered.ok, recovered.error)
         self.assertTrue(recovered.data["targetAdvanced"])

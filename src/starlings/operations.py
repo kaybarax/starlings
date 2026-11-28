@@ -273,6 +273,8 @@ class OperationManager:
                 dispatch_admission = None
                 if self.dispatch_admission is not None:
                     decision = self.dispatch_admission(connection, row, request_value, context_value)
+                    if decision and decision.get("deferred"):
+                        return self._resource(row)
                     if decision and decision.get("queued") is not None:
                         queued = decision["queued"]
                         progress.extend(queued.get("progress", []))
