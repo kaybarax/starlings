@@ -461,6 +461,18 @@ class RunTests(VerifierCase):
             wait_for(lambda: gone(pid), 5)
             self.assertTrue(gone(pid), name)
 
+    def test_unreaped_group_leaves_leases_and_does_not_sign(self):
+        fixture = self.make(standard_policy())
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        plan = self.plan(fixture)
+        with patch.object(runner, "reap_group", return_value=False):
+            failure = ok(self, call(fixture, runner.run, plan["plan_id"]), "failed")
+        self.assertEqual(failure.code, "unreaped")
+        self.assertTrue(any(resource.startswith("slot:") for resource in self.slot_leases(fixture)))
+        with fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 0)
+
     def test_timeout_reaps_process_tree(self):
         fixture, pids, plan = self.slow_fixture(timeout=60)
         result = self.run_plan(fixture, plan["plan_id"], expected="failed", timeout=3, grace=0.5)

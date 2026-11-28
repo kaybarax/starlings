@@ -49,9 +49,13 @@ def reap_group(process, grace):
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline and (process.poll() is None or group_alive(pgid)):
             time.sleep(0.01)
-        signal_group(pgid, signal.SIGKILL)
-    process.wait()
+        if process.poll() is None or group_alive(pgid):
+            signal_group(pgid, signal.SIGKILL)
     deadline = time.monotonic() + REAP
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return False
     while group_alive(pgid) and time.monotonic() < deadline:
         signal_group(pgid, signal.SIGKILL)
         time.sleep(0.01)
@@ -70,38 +74,10 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
     truncated = {"stdout": False, "stderr": False}
     eof = {"stdout": False, "stderr": False}
     started = time.monotonic()
-    try:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            close_fds=True,
-        )
-    except OSError as exc:
-        return {
-            "exit_code": None,
-            "stdout": b"",
-            "stderr": b"",
-            "stdout_truncated": False,
-            "stderr_truncated": False,
-            "timed_out": False,
-            "process_group_reaped": True,
-            "start_error": str(exc),
-            "duration_seconds": round(time.monotonic() - started, 3),
-        }
-
-    selector = None
-    streams = ((process.stdout, "stdout"), (process.stderr, "stderr"))
-    timed_out = False
-    cancelled = False
-    output_limit_reached = False
-    exception = None
-    reaped = False
     deadline = started + max(0, timeout)
+    process = selector = None
+    timed_out = cancelled = output_limit_reached = reaped = False
+    start_error = supervisor_error = None
 
     def drain_ready(events):
         nonlocal output_limit_reached
@@ -124,8 +100,19 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
                 output_limit_reached = True
 
     try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+            close_fds=True,
+        )
         selector = selectors.DefaultSelector()
-        for stream, name in streams:
+        for stream, name in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
         while process.poll() is None:
@@ -139,41 +126,44 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
             drain_ready(selector.select(min(POLL, remaining)))
             if output_limit_reached:
                 break
-    except BaseException as exc:
-        exception = exc
-    finally:
-        reaped = reap_group(process, grace)
-        # Drain bytes already available after group cleanup, then close the
-        # nonblocking descriptors without waiting for an escaped descendant.
-        if selector is not None:
-            drain_deadline = time.monotonic() + 0.25
-            while selector.get_map() and time.monotonic() < drain_deadline:
-                events = selector.select(0.02)
-                if not events:
-                    break
-                drain_ready(events)
-            pipes_closed = all(eof.values())
-            for key in list(selector.get_map().values()):
-                try:
-                    selector.unregister(key.fileobj)
-                except (KeyError, ValueError):
-                    pass
-                try:
-                    key.fileobj.close()
-                except OSError:
-                    pass
-            selector.close()
+    except KeyboardInterrupt:
+        cancelled = True
+    except OSError as exc:
+        if process is None:
+            start_error = str(exc)
         else:
-            pipes_closed = False
-        for stream, _ in streams:
+            supervisor_error = str(exc)
+    except Exception as exc:
+        supervisor_error = str(exc)
+    finally:
+        if process is not None:
             try:
-                stream.close()
-            except OSError:
-                pass
-    if exception is not None:
-        raise exception
+                reaped = reap_group(process, grace)
+                # Drain available bytes without waiting for an escaped descendant.
+                if selector is not None:
+                    drain_deadline = time.monotonic() + 0.25
+                    while selector.get_map() and time.monotonic() < drain_deadline:
+                        events = selector.select(0.02)
+                        if not events:
+                            break
+                        drain_ready(events)
+            except KeyboardInterrupt:
+                cancelled = True
+            except Exception as exc:
+                supervisor_error = str(exc)
+            finally:
+                try:
+                    if selector is not None:
+                        selector.close()
+                except (Exception, KeyboardInterrupt) as exc:
+                    supervisor_error = str(exc)
+                for stream in (process.stdout, process.stderr):
+                    try:
+                        stream.close()
+                    except (Exception, KeyboardInterrupt) as exc:
+                        supervisor_error = str(exc)
     return {
-        "exit_code": process.returncode,
+        "exit_code": None if process is None else process.returncode,
         "stdout": bytes(captured["stdout"]),
         "stderr": bytes(captured["stderr"]),
         "stdout_truncated": truncated["stdout"],
@@ -181,8 +171,9 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
         "timed_out": timed_out,
         "cancelled": cancelled,
         "output_limit_reached": output_limit_reached,
-        "process_group_reaped": reaped and pipes_closed,
-        "start_error": None,
+        "process_group_reaped": start_error is not None or (reaped and all(eof.values())),
+        "start_error": start_error,
+        "supervisor_error": supervisor_error,
         "duration_seconds": round(time.monotonic() - started, 3),
     }
 

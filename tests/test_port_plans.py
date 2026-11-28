@@ -1,11 +1,12 @@
 import os
 import signal
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from starlings import check_adapter, runner, verifier
 
@@ -213,6 +214,23 @@ class PortPlanIntegrationTests(VerifierCase):
         self.assertEqual(comparison["status"], "infrastructure_failure")
         self.assertEqual(comparison["invocation"]["exit_code"], 4)
 
+    def test_selector_failure_retains_disposable_checkout_and_home(self):
+        fixture = self.make(self.port_policy(), files={"checks/port.py": "pass\n"})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        with (
+            patch.object(runner.selectors, "DefaultSelector", side_effect=OSError("selector failed")),
+            patch.object(tempfile, "tempdir", str(fixture.root)),
+        ):
+            result = self.plan(fixture)
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "infrastructure_failure")
+        self.assertTrue(comparison["cleanup_incomplete"])
+        self.assertFalse(comparison["invocation"]["process_group_reaped"])
+        root, = fixture.root.glob("starlings-port-plans-*")
+        self.assertTrue((root / "base" / "checks" / "port.py").is_file())
+        self.assertTrue(any(path.is_dir() for path in root.glob("port-home-*")))
+
     def test_timeout_reaps_port_process_group_and_cleans_clone(self):
         groups = [{"id": "unit", "status": "selected", "steps": []}]
         fixture = self.make(self.port_policy(timeout=1), files={"checks/port.py": port_source(groups, behavior="timeout")})
@@ -237,6 +255,73 @@ class PortPlanIntegrationTests(VerifierCase):
 
 
 class PortSupervisorTests(unittest.TestCase):
+    def test_reap_wait_timeout_reports_unknown_exit(self):
+        child = Mock(pid=123, returncode=None)
+        child.poll.return_value = None
+        child.wait.side_effect = subprocess.TimeoutExpired("port", runner.REAP)
+        selector = Mock()
+        selector.get_map.return_value = {}
+        with (
+            patch.object(runner.subprocess, "Popen", return_value=child),
+            patch.object(runner, "group_alive", return_value=True),
+            patch.object(runner.selectors, "DefaultSelector", return_value=selector),
+            patch.object(runner.os, "set_blocking"),
+            patch.object(runner, "signal_group") as signal_group,
+        ):
+            result = runner.supervise_port(["port"], ".", {}, 0, grace=0)
+        timeout = child.wait.call_args.kwargs["timeout"]
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, runner.REAP)
+        signal_group.assert_called_with(child.pid, signal.SIGKILL)
+        self.assertIsNone(result["exit_code"])
+        self.assertTrue(result["timed_out"])
+        self.assertFalse(result["process_group_reaped"])
+        child.stdout.close.assert_called_once()
+        child.stderr.close.assert_called_once()
+
+    def test_selector_faults_report_unproven_cleanup_and_close_both_pipes(self):
+        for stage, error in (
+            ("creation", OSError("selector failed")),
+            ("registration", OSError("register failed")),
+            ("registration", KeyboardInterrupt()),
+        ):
+            with self.subTest(stage=stage, error=type(error)):
+                child = Mock(pid=123, returncode=-signal.SIGTERM)
+                selector = Mock()
+                selector.get_map.return_value = {}
+                with (
+                    patch.object(runner.subprocess, "Popen", return_value=child),
+                    patch.object(runner, "reap_group", return_value=True) as reap,
+                    patch.object(runner.os, "set_blocking"),
+                    patch.object(runner.selectors, "DefaultSelector", return_value=selector) as factory,
+                ):
+                    if stage == "creation":
+                        factory.side_effect = error
+                    else:
+                        selector.register.side_effect = error
+                    result = runner.supervise_port(["port"], ".", {}, 1, grace=0)
+                reap.assert_called_once_with(child, 0)
+                self.assertFalse(result["process_group_reaped"])
+                self.assertEqual(result["exit_code"], -signal.SIGTERM)
+                self.assertEqual(result["cancelled"], isinstance(error, KeyboardInterrupt))
+                if isinstance(error, OSError):
+                    self.assertEqual(result["supervisor_error"], str(error))
+                if stage == "registration":
+                    selector.close.assert_called_once()
+                child.stdout.close.assert_called_once()
+                child.stderr.close.assert_called_once()
+
+    def test_terminal_exit_preserves_status_and_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            result = runner.supervise_port(
+                ["python3", "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"],
+                root, {"PATH": os.defpath}, 5,
+            )
+        self.assertEqual(result["exit_code"], 7)
+        self.assertEqual(result["stdout"], b"out\n")
+        self.assertEqual(result["stderr"], b"err\n")
+        self.assertTrue(result["process_group_reaped"])
+
     def test_stdout_overflow_terminates_child_early_and_reaps_group(self):
         with tempfile.TemporaryDirectory() as root:
             started = time.monotonic()

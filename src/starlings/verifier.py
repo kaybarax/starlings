@@ -349,10 +349,12 @@ def _run_port_invocation(argv, args, cwd, temp_root, timeout):
             [*argv, *args], cwd, runner.candidate_environment(home), timeout,
             output_limit=check_adapter.MAX_BYTES,
         )
-        if process["start_error"]:
+        if process["start_error"] is not None:
             return _port_failure("infrastructure_failure", f"could not start project check-port executable: {process['start_error']}", process=process)
         if not process["process_group_reaped"]:
             return _port_failure("infrastructure_failure", "project check-port cleanup is incomplete; its disposable checkout and HOME were retained", process=process, cleanup_incomplete=True)
+        if process["supervisor_error"] is not None:
+            return _port_failure("infrastructure_failure", f"project check-port supervision failed: {process['supervisor_error']}", process=process)
         if process["cancelled"]:
             return _port_failure("infrastructure_failure", "project check-port invocation was cancelled", process=process)
         if process["timed_out"]:
@@ -363,7 +365,7 @@ def _run_port_invocation(argv, args, cwd, temp_root, timeout):
             return _port_failure("protocol_error", f"project check-port stdout exceeded {check_adapter.MAX_BYTES} bytes", process=process)
         return {"status": "exited", "process": process}
     finally:
-        if "process" not in locals() or process["process_group_reaped"]:
+        if "process" in locals() and process["process_group_reaped"]:
             shutil.rmtree(home, ignore_errors=True)
 
 
@@ -469,13 +471,16 @@ def compare_candidate_port(mirror, candidate, policy, binding_fingerprint):
         except (OSError, gitops.GitError) as exc:
             return _port_failure("infrastructure_failure", f"could not prepare the independent base/head project check-port clone: {exc}", base=base, head=head)
         timeout = policy["limits"]["timeout_seconds"]
+        # Keep the clone if an invocation exits without reporting cleanup.
+        preserve_root = True
         base_result = _port_version_inventory(binding["argv"], base_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "base")
+        preserve_root = bool(base_result.get("cleanup_incomplete"))
         if base_result["status"] != "ok":
-            preserve_root = bool(base_result.get("cleanup_incomplete"))
             return {**base_result, "base": base, "head": head}
+        preserve_root = True
         head_result = _port_version_inventory(binding["argv"], head_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "head")
+        preserve_root = bool(head_result.get("cleanup_incomplete"))
         if head_result["status"] != "ok":
-            preserve_root = bool(head_result.get("cleanup_incomplete"))
             return {**head_result, "base": base, "head": head}
         comparison = compare_port_plans(base_result["plan"], head_result["plan"], base_result["description"], head_result["description"])
         comparison.update({"base": base, "head": head, "base_invocations": base_result["invocations"], "head_invocations": head_result["invocations"]})
