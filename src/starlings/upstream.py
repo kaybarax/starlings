@@ -441,6 +441,114 @@ def _trunk_provider_find_operation(ctx, operation_id):
     return matches[0] if matches else None
 
 
+def _trunk_provider_validate_journal_detail(details, authority, ref):
+    """Validate one relevant append-only row before interpreting its state."""
+    oid = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+    if (details.get("authority") != str(authority)
+            or details.get("targetRef") != ref
+            or type(details.get("operationId")) is not str
+            or not details["operationId"]
+            or type(details.get("expectedProviderOld")) is not str
+            or not oid.fullmatch(details["expectedProviderOld"])
+            or type(details.get("candidate")) is not str
+            or not oid.fullmatch(details["candidate"])
+            or details.get("refspec") != f"{details['candidate']}:{ref}"):
+        return False
+    proof_hex = details.get("proofBytes")
+    proof_digest = details.get("proofSha256")
+    if (type(proof_hex) is not str or not proof_hex
+            or len(proof_hex) > _TRUNK_PROVIDER_PROOF_LIMIT * 2
+            or not re.fullmatch(r"(?:[0-9a-f]{2})+", proof_hex)
+            or type(proof_digest) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", proof_digest)):
+        return False
+    if hashlib.sha256(bytes.fromhex(proof_hex)).hexdigest() != proof_digest:
+        return False
+    local_phase, provider_phase = details.get("localPhase"), details.get("providerPhase")
+    if (type(local_phase) is not dict or type(provider_phase) is not dict
+            or local_phase != {
+                "store": str(authority), "targetRef": ref,
+                "old": details["expectedProviderOld"],
+                "new": details["candidate"], "confirmed": True,
+            }
+            or type(provider_phase.get("store")) is not str
+            or not provider_phase["store"]
+            or provider_phase != {
+                "store": provider_phase["store"], "targetRef": ref,
+                "old": details["expectedProviderOld"],
+                "candidate": details["candidate"],
+            }
+            or details.get("providerUrl") != provider_phase["store"]):
+        return False
+    return True
+
+
+def _trunk_provider_check_journal_scope(ctx, authority, ref, operation_id):
+    """Block a fresh write past any unresolved or unclassifiable target intent."""
+    rows = ctx.store.connection.execute(
+        "SELECT * FROM authority_journal WHERE operation = ? ORDER BY created, id",
+        (_TRUNK_PROVIDER_OPERATION,),
+    ).fetchall()
+    for row in rows:
+        def unique_keys(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("duplicate journal detail key")
+                value[key] = item
+            return value
+        try:
+            if type(row["details"]) is not str or len(row["details"]) > 64 * 1024:
+                raise ValueError("journal details exceed the supported bound")
+            details = json.loads(row["details"], object_pairs_hook=unique_keys)
+        except (ValueError, TypeError) as exc:
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row is malformed; provider writes are parked for reconciliation") from exc
+        if type(details) is not dict:
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has an unknown shape; provider writes are parked for reconciliation")
+        recorded_authority = details.get("authority")
+        if (type(recorded_authority) is not str or not Path(recorded_authority).is_absolute()
+                or str(Path(recorded_authority)) != recorded_authority):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has no classifiable authority; provider writes are parked for reconciliation")
+        if recorded_authority != str(authority):
+            continue
+        recorded_ref = details.get("targetRef")
+        if (type(recorded_ref) is not str or not recorded_ref.startswith("refs/heads/")):
+            raise Failure("blocked", "provider-journal-corrupt", "a journal for this authority has no classifiable trunk target; provider writes are parked for reconciliation")
+        recorded_branch = recorded_ref.removeprefix("refs/heads/")
+        if not valid_branch_name(recorded_branch) or recorded_ref != "refs/heads/" + recorded_branch:
+            raise Failure("blocked", "provider-journal-corrupt", "a journal for this authority has a malformed trunk target; provider writes are parked for reconciliation")
+        if recorded_ref != ref:
+            continue
+        if not _trunk_provider_validate_journal_detail(details, authority, ref):
+            raise Failure("blocked", "provider-journal-corrupt", "a journal for this authority and target has malformed frozen evidence; provider writes are parked for reconciliation", {"journal_id": row["id"]})
+        if row["state"] in ("intent", "ambiguous"):
+            if details.get("operationId") == operation_id:
+                # Same-operation retries are handled below by exact frozen
+                # input comparison and current provider read-back.
+                continue
+            raise Failure("blocked", "provider-intent-pending", "an earlier provider intent for this authority and target is unresolved; reconcile it before a new operation", {"journal_id": row["id"], "state": row["state"]})
+        if row["state"] == "complete":
+            provider_state = details.get("providerState")
+            observed = details.get("providerObserved")
+            if provider_state == "landed":
+                terminal = (observed == details["candidate"]
+                            and details.get("providerReadback") == "exact-candidate")
+            elif provider_state == "not-applied":
+                terminal = (
+                    details.get("providerReadback") in {
+                        "pre-dispatch-target-moved", "owner-fence-refused-before-dispatch",
+                    }
+                    and (observed is None or type(observed) is str
+                         and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", observed) is not None)
+                )
+            else:
+                terminal = False
+            if not terminal:
+                raise Failure("blocked", "provider-journal-unknown", "a provider journal terminal state is not supported by exact evidence; provider writes are parked", {"journal_id": row["id"]})
+            continue
+        raise Failure("blocked", "provider-journal-unknown", "a provider journal state is unknown; provider writes are parked for reconciliation", {"journal_id": row["id"], "state": row["state"]})
+
+
 def land_trunk_provider(ctx, *, target_ref, old, candidate, proof,
                         release_permit, target_lease, owner_fence):
     """Journal and CAS one managed trunk ref at the mirror provider.
@@ -489,6 +597,7 @@ def land_trunk_provider(ctx, *, target_ref, old, candidate, proof,
     if type(target_lease) is not dict or target_lease.get("resource") != resource:
         raise Failure("blocked", "target-lease", "trunk provider landing requires the promotion owner's exact target lease")
     _trunk_provider_lease_check(ctx, target_lease, release_permit, authority, ref)
+    _trunk_provider_check_journal_scope(ctx, authority, ref, operation_id)
     current_remote = _trunk_provider_readback(authority, url, ref)
     if owner_fence("admission", authority=str(authority), target_ref=ref, old=old,
                    candidate=candidate, operation_id=operation_id, proof=proof,

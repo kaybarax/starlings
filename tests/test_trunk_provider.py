@@ -89,7 +89,7 @@ class TrunkProviderTests(unittest.TestCase):
     def _operation(self, *, before_dispatch=None):
         owner = {}
         with audit.scope(self.context.store, method="release.execute", operation_id=self.operation_id,
-                         correlation_id="corr_trunk_provider_test") as audit_context:
+                         correlation_id=("corr_" + self.operation_id[3:] if self.operation_id.startswith("op_") else "corr_trunk_provider_test")) as audit_context:
             row = release_windows.begin(
                 self.context.store, str(self.authority), "refs/heads/main",
                 operation_id=audit_context.operation_id, correlation_id=audit_context.correlation_id,
@@ -127,6 +127,20 @@ class TrunkProviderTests(unittest.TestCase):
     def _begin_operation(self, **kwargs):
         self.operation_scope = self._operation(**kwargs)
         return next(self.operation_scope)
+
+    def _finish_operation(self, outcome="failure"):
+        row = self.context.store.connection.execute(
+            "SELECT version FROM release_windows WHERE id=?", (self.window_id,),
+        ).fetchone()
+        permit = self.lease["_release_permit"]
+        release_windows.close(
+            self.context.store, self.window_id, row["version"], outcome,
+            evidence={"phase": "test-operation-finished"}, permit=permit,
+        )
+        self.operation_scope.close()
+        self.operation_scope = None
+        self.context.store.release(self.lease)
+        self.lease = None
 
     def _candidate(self, message="candidate", parent=None, extra_parent=None):
         commit = self._commit(message, parent, extra_parent)
@@ -365,6 +379,141 @@ class TrunkProviderTests(unittest.TestCase):
                 self._call(owner, self.old, second_candidate)
         self.assertEqual(raised.exception.code, "provider-intent-conflict")
         self.assertEqual(len(pushes), 1)
+
+    def test_unresolved_prior_operation_blocks_new_write_same_target(self):
+        candidate1 = self._candidate("first candidate")
+        owner1 = self._begin_operation()
+        original = upstream.journal
+        pushes, wrapped = self._push_counter(upstream.run)
+        def fail_completion(ctx, operation, state, details, journal_id=None):
+            if operation == "trunk-provider" and state == "complete":
+                raise RuntimeError("injected completion journal failure")
+            return original(ctx, operation, state, details, journal_id)
+        with patch.object(upstream, "run", side_effect=wrapped), patch.object(upstream, "journal", side_effect=fail_completion):
+            with self.assertRaisesRegex(RuntimeError, "injected completion journal failure"):
+                self._call(owner1, self.old, candidate1)
+        pending = self.context.store.connection.execute(
+            "SELECT id,state FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()
+        self.assertEqual(pending["state"], "intent")
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), candidate1)
+        self._finish_operation()
+
+        candidate2 = self._commit("second candidate", parent=candidate1)
+        git(self.authority, "update-ref", "refs/heads/main", candidate2, candidate1)
+        self.operation_id = "op_trunk_provider_second"
+        owner2 = self._begin_operation()
+        with patch.object(upstream, "run", side_effect=wrapped):
+            with self.assertRaises(batches.Failure) as raised:
+                self._call(owner2, candidate1, candidate2)
+        self.assertEqual(raised.exception.code, "provider-intent-pending")
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), candidate1)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT state FROM authority_journal WHERE id=?", (pending["id"],),
+        ).fetchone()[0], "intent")
+
+    def test_ambiguous_prior_operation_blocks_new_write_same_target(self):
+        candidate1 = self._candidate("ambiguous first candidate")
+        owner1 = self._begin_operation()
+        original = upstream.run
+        pushes, wrapped = self._push_counter(original)
+        def apply_then_revert(authority, *args):
+            result = wrapped(authority, *args)
+            if args and args[0] == "push":
+                git(self.provider, "update-ref", "refs/heads/main", self.old, candidate1)
+            return result
+        with patch.object(upstream, "run", side_effect=apply_then_revert):
+            state, _ = self._call(owner1, self.old, candidate1)
+        self.assertEqual(state, "ambiguous")
+        prior = self.context.store.connection.execute(
+            "SELECT id,state FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()
+        self.assertEqual(prior["state"], "ambiguous")
+        self._finish_operation()
+
+        candidate2 = self._commit("candidate after ambiguous history", parent=candidate1)
+        git(self.authority, "update-ref", "refs/heads/main", candidate2, candidate1)
+        self.operation_id = "op_trunk_provider_after_ambiguous"
+        owner2 = self._begin_operation()
+        with patch.object(upstream, "run", side_effect=wrapped):
+            with self.assertRaises(batches.Failure) as raised:
+                self._call(owner2, self.old, candidate2)
+        self.assertEqual(raised.exception.code, "provider-intent-pending")
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), self.old)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT state FROM authority_journal WHERE id=?", (prior["id"],),
+        ).fetchone()[0], "ambiguous")
+
+    def test_malformed_relevant_journal_row_blocks_provider_write(self):
+        candidate = self._candidate()
+        self.context.store.connection.execute(
+            "INSERT INTO authority_journal(id,operation,state,details,created,updated) VALUES (?,?,?,?,?,?)",
+            ("malformed-provider-intent", "trunk-provider", "intent",
+             json.dumps({"authority": str(self.authority), "targetRef": "refs/heads/main", "operationId": "prior-op"}),
+             self.context.store.clock(), self.context.store.clock()),
+        )
+        owner = self._begin_operation()
+        original = upstream.run
+        pushes, wrapped = self._push_counter(original)
+        with patch.object(upstream, "run", side_effect=wrapped):
+            with self.assertRaises(batches.Failure) as raised:
+                self._call(owner, self.old, candidate)
+        self.assertEqual(raised.exception.code, "provider-journal-corrupt")
+        self.assertEqual(pushes, [])
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), self.old)
+
+    def test_unknown_relevant_journal_state_blocks_provider_write(self):
+        first = self._candidate("first complete candidate")
+        owner1 = self._begin_operation()
+        self._call(owner1, self.old, first)
+        self._finish_operation("success")
+        self.context.store.connection.execute(
+            "UPDATE authority_journal SET state='future-state' WHERE operation='trunk-provider'",
+        )
+        second = self._commit("second candidate", parent=first)
+        git(self.authority, "update-ref", "refs/heads/main", second, first)
+        self.operation_id = "op_trunk_provider_after_unknown"
+        owner2 = self._begin_operation()
+        original = upstream.run
+        pushes, wrapped = self._push_counter(original)
+        with patch.object(upstream, "run", side_effect=wrapped):
+            with self.assertRaises(batches.Failure) as raised:
+                self._call(owner2, first, second)
+        self.assertEqual(raised.exception.code, "provider-journal-unknown")
+        self.assertEqual(pushes, [])
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), first)
+
+    def test_completed_prior_operation_does_not_block_next_trunk_write(self):
+        first = self._candidate("first complete candidate")
+        owner1 = self._begin_operation()
+        pushes, wrapped = self._push_counter(upstream.run)
+        with patch.object(upstream, "run", side_effect=wrapped):
+            state1, _ = self._call(owner1, self.old, first)
+        self.assertEqual(state1, "landed")
+        self._finish_operation("success")
+        second = self._commit("second candidate", parent=first)
+        git(self.authority, "update-ref", "refs/heads/main", second, first)
+        self.operation_id = "op_trunk_provider_after_complete"
+        owner2 = self._begin_operation()
+        with patch.object(upstream, "run", side_effect=wrapped):
+            state2, _ = self._call(owner2, first, second)
+        self.assertEqual(state2, "landed")
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), second)
+        self.assertEqual(len(pushes), 2)
+
+    def test_known_not_applied_prior_operation_does_not_block_next_write(self):
+        candidate = self._candidate("retry in new operation")
+        owner1 = self._begin_operation(before_dispatch=lambda _permit, _facts: False)
+        state1, _ = self._call(owner1, self.old, candidate)
+        self.assertEqual(state1, "not-applied")
+        self._finish_operation("failure")
+        self.operation_id = "op_trunk_provider_after_not_applied"
+        owner2 = self._begin_operation()
+        state2, _ = self._call(owner2, self.old, candidate)
+        self.assertEqual(state2, "landed")
+        self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), candidate)
 
     def test_target_alias_and_wrong_managed_target_are_refused(self):
         candidate = self._candidate()
