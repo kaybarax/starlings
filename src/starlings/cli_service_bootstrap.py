@@ -140,6 +140,7 @@ def _authority_endpoint(path, *, allow_missing=False):
             _fail("the configured authority parent is unavailable")
         if (not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode)
                 or parent_info.st_uid != os.geteuid() or not os.access(parent, os.W_OK)
+                or stat.S_IMODE(parent_info.st_mode) & 0o022
                 or path.name in ("", ".", "..")):
             _fail("the configured authority parent is not a safe writable directory")
         return parent / path.name

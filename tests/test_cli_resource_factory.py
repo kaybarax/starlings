@@ -163,6 +163,15 @@ class CliResourceFactoryTests(unittest.TestCase):
             with local_resource_client(self.args(), "release", None):
                 pass
 
+        unsafe_parent = self.fixture.root / "unsafe-parent"
+        unsafe_parent.mkdir(mode=0o700)
+        unsafe_parent.chmod(0o777)
+        self.write_config(authority=unsafe_parent / "authority.git")
+        with self.assertRaises(BootstrapError):
+            with local_resource_client(self.args(), "authority.sync", None):
+                pass
+        unsafe_parent.chmod(0o700)
+
     def test_read_access_rejects_legacy_schema_without_migrating(self):
         from test_cli_client import CliClientTests
         CliClientTests._write_schema6_state(self.fixture)
