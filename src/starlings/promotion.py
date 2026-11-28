@@ -285,6 +285,59 @@ def mark(ctx, lease, promotion_id, state, observed, resolution=None):
         return tx.execute("UPDATE promotions SET state = ?, observed = ?, resolution = COALESCE(?, resolution), finished = ? WHERE id = ? AND state IN ('intent', 'ambiguous')", (state, observed, resolution, ctx.store.clock(), promotion_id)).rowcount
 
 
+def _check_service_fence(ctx, fence, plan_row, candidate, target, *, lease=None,
+                         promotion_id=None, result=None):
+    if fence is None:
+        return
+    try:
+        fence(ctx, plan_row, candidate, target)
+    except Failure as exc:
+        if promotion_id is not None:
+            repository = repository_for(load_batch(ctx.store.connection, plan_row["batch"]), plan_row["gate"])
+            try:
+                observed = gitops.resolve(Path(repository), target)
+            except Exception:
+                observed = None
+            mark(ctx, lease, promotion_id, "not-applied", observed)
+            data = dict(exc.data) if type(exc.data) is dict else {}
+            data.update({"promotion_id": promotion_id, "state": "not-applied", "observed": observed})
+            exc.data = data
+            if result is not None:
+                result.update(data)
+        raise
+
+
+def _reattach_landed(ctx, plan_row, candidate, landed, owner, seconds, service_fence,
+                     receipt_id, release_permit=None):
+    """Return only this plan's already-landed proof after a fresh exact fence."""
+    batch = load_batch(ctx.store.connection, plan_row["batch"])
+    gate, target = plan_row["gate"], plan_row["target"]
+    repository = repository_for(batch, gate)
+    lease = acquire(
+        ctx, target_resource(gate, batch, target), owner, seconds,
+        write_authority=batch["authority"] if gate != "task" else None,
+        release_permit=release_permit,
+    )
+    result = {"plan_id": plan_row["id"], "receipt_id": receipt_id,
+              "promotion_id": landed["id"], "state": "landed", "target": target}
+    info = {"plan": plan_row["id"], "receipt": receipt_id, "target": target,
+            "repository": repository, "repeat": True}
+    try:
+        ctx.hook("target-lease", info)
+        _check_service_fence(ctx, service_fence, plan_row, candidate, target)
+        observed = gitops.resolve(Path(repository), target)
+        if (landed["authority"] != batch["authority"]
+                or landed["repository"] != repository or landed["target"] != target
+                or landed["candidate_id"] != candidate.get("id")
+                or landed["new"] != candidate.get("commit")
+                or landed["observed"] != observed or observed != candidate.get("commit")):
+            raise Failure("stale", "service-fence-stale",
+                          "the accepted target no longer matches this promotion's exact landed journal")
+        return "ok", landed_view(landed, True)
+    finally:
+        release(ctx, lease, result)
+
+
 def reconcile_target(ctx, lease, repository, target):
     actions = []
     for row in ctx.store.connection.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND state = 'intent' ORDER BY created", (repository, target)).fetchall():
@@ -369,7 +422,8 @@ def sources(c, b, plan_row, candidate):
     return reasons, verify, found
 
 
-def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, release_permit):
+def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, release_permit,
+                           service_fence=None):
     """Run the standard journalled CAS using a no-CI authorization proof."""
     c = ctx.store.connection
     try:
@@ -389,6 +443,11 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
         (plan_row["id"],),
     ).fetchone()
     if landed is not None:
+        if service_fence is not None:
+            return _reattach_landed(
+                ctx, plan_row, candidate, landed, owner, seconds, service_fence, None,
+                release_permit,
+            )
         return "ok", landed_view(landed, True)
     hooks = enforcement.hook_guard(c, repository, allow_unprotected)
     lease = acquire(
@@ -406,6 +465,7 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
             "authorization": "recorded-approvals"}
     try:
         ctx.hook("target-lease", info)
+        _check_service_fence(ctx, service_fence, plan_row, candidate, target)
         try:
             provenance.assert_unparked(ctx.store, str(b["authority"]), target)
         except provenance.ProvenanceError as exc:
@@ -499,6 +559,10 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
             gitops.fetch(Path(repository), Path(b["mirror"]), refs(b["name"])["candidate"](candidate["id"]))
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
+        _check_service_fence(
+            ctx, service_fence, plan_row, candidate, target, lease=lease,
+            promotion_id=promotion_id, result=result,
+        )
         applied, detail = gitops.ref_transaction(
             Path(repository), verify, [(target, new, old)],
             f"starlings: promote {plan_row['id']} approval-authorization {authorization.id}", hooks=hooks,
@@ -538,7 +602,7 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
 
 
 def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
-            *, _release_permit=None):
+            *, _release_permit=None, _service_fence=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     plan_row = load_plan(c, plan_id)
@@ -546,7 +610,10 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     if plan_record.get("kind") == "approval-plan":
         if receipt_id is not None:
             raise invalid("approval-only plans do not accept a receipt ID")
-        return _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, _release_permit)
+        return _promote_approval_only(
+            ctx, plan_row, owner, seconds, allow_unprotected, _release_permit,
+            service_fence=_service_fence,
+        )
     if receipt_id is None:
         raise invalid("CI promotion requires a receipt ID")
     receipt = c.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -560,6 +627,11 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     repository = repository_for(b, gate)
     landed = landed_for(c, plan_id, receipt_id)
     if landed is not None:
+        if _service_fence is not None:
+            return _reattach_landed(
+                ctx, plan_row, candidate, landed, owner, seconds, _service_fence,
+                receipt_id, _release_permit,
+            )
         return "ok", landed_view(landed, True)
     hooks = enforcement.hook_guard(c, repository, allow_unprotected)
     lease = acquire(
@@ -571,6 +643,7 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     info = {"plan": plan_id, "receipt": receipt_id, "target": target, "repository": repository, "old": candidate["base"], "new": candidate["commit"]}
     try:
         ctx.hook("target-lease", info)
+        _check_service_fence(ctx, _service_fence, plan_row, candidate, target)
         try:
             provenance.assert_unparked(ctx.store, str(b["authority"]), target)
         except provenance.ProvenanceError as exc:
@@ -646,6 +719,10 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
             gitops.fetch(Path(repository), Path(b["mirror"]), refs(b["name"])["candidate"](candidate["id"]))
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
+        _check_service_fence(
+            ctx, _service_fence, plan_row, candidate, target, lease=lease,
+            promotion_id=promotion_id, result=result,
+        )
         applied, detail = gitops.ref_transaction(Path(repository), verify, [(target, new, old)], f"starlings: promote {plan_id} {receipt_id}", hooks=hooks)
         if not applied:
             observed = gitops.resolve(Path(repository), target)

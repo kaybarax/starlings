@@ -565,6 +565,8 @@ def _service_owns_resource(service, kind, resource_id):
     try:
         if kind == "plan.result":
             row = connection.execute("SELECT authority FROM plans WHERE id=?", (resource_id,)).fetchone()
+        elif kind == "promotion.result":
+            row = connection.execute("SELECT authority FROM plans WHERE id=?", (resource_id,)).fetchone()
         elif kind == "run.result":
             row = connection.execute(
                 "SELECT p.authority FROM runs r JOIN plans p ON p.id=r.plan_id WHERE r.id=? "

@@ -109,10 +109,19 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(cancel["properties"]["arguments"]["$ref"], "#/$defs/runCancel")
         self.assertEqual(cancel["properties"]["expected"]["$ref"], "#/$defs/ExpectedRunCancelFence")
         self.assertEqual(methods["run.start"]["properties"]["params"]["properties"]["expected"]["$ref"], "#/$defs/ExpectedRunFence")
+        promotion = methods["promotion.promote"]["properties"]["params"]
+        self.assertEqual(promotion["properties"]["arguments"]["$ref"], "#/$defs/promotion")
+        self.assertEqual(promotion["properties"]["expected"]["$ref"], "#/$defs/PromotionExpectedFence")
+        self.assertEqual(set(self.api["$defs"]["promotion"]["required"]), {"planId"})
+        self.assertNotIn("receiptId", self.api["$defs"]["promotion"]["required"])
+        self.assertEqual(self.api["$defs"]["promotion"]["properties"]["leaseSeconds"]["maximum"], 86400)
+        self.assertIn("promotion.fence.get", {item["method"] for item in self.api["readOnlyMethods"]})
         self.assertEqual(methods["plan.create"]["properties"]["params"]["properties"]["arguments"]["$ref"], "#/$defs/planCreate")
         self.assertEqual(set(self.api["$defs"]["ExpectedRunCancelFence"]["required"]), {"expectedRunFingerprint"})
         self.assertIn("evidenceRefs", self.api["$defs"]["Operation"]["properties"])
-        self.assertEqual(len(self.api["$defs"]["EvidenceRef"]["oneOf"]), 4)
+        evidence_types = {item["properties"]["type"]["const"] for item in self.api["$defs"]["EvidenceRef"]["oneOf"]}
+        self.assertIn("promotion", evidence_types)
+        self.assertEqual(len(evidence_types), 5)
         for operation in ("test_weakening.approve", "contract_break.approve"):
             self.assertTrue(self.matrix["distinctApproverRoles"][operation]["audited"])
             self.assertEqual(self.matrix["distinctApproverRoles"][operation]["distinctFrom"], "every_author_principal")
