@@ -29,14 +29,15 @@ class StaleWindowVersion(WindowError):
 
 _OUTCOMES = ("success", "failure", "reconciled")
 _MAX_EVIDENCE = 64 * 1024
+_MAX_FROZEN_INPUTS = 256 * 1024
 
 
-def _json(value):
+def _json(value, max_bytes=_MAX_EVIDENCE):
     try:
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError("release-window evidence must be finite JSON") from exc
-    if len(encoded.encode("utf-8")) > _MAX_EVIDENCE:
+    if len(encoded.encode("utf-8")) > max_bytes:
         raise ValueError("release-window evidence exceeds the size limit")
     return encoded
 
@@ -64,6 +65,58 @@ def active(store, authority, target):
         (authority, target),
     ).fetchone()
     return _row(row)
+
+
+def frozen_inputs(store, window_id):
+    """Return the canonical release inputs pinned to a window, if finalized."""
+    row = store.connection.execute(
+        "SELECT inputs_json, digest, frozen FROM release_window_inputs WHERE window_id = ?",
+        (window_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"inputs": json.loads(row["inputs_json"]), "digest": row["digest"], "frozen": row["frozen"]}
+
+
+def freeze_inputs(store, window_id, inputs):
+    """Freeze exact release inputs once; identical retries return the stored pin."""
+    if type(inputs) is not dict:
+        raise ValueError("frozen release inputs must be a JSON object")
+    encoded = _json(inputs, _MAX_FROZEN_INPUTS)
+    snapshot = json.loads(encoded)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    event = audit.current()
+    if event is None or event[0] is not store:
+        raise audit.AuditFailure("release-window changes require an active audit scope")
+    _, context = event
+    with store.transaction() as connection:
+        current = connection.execute("SELECT * FROM release_windows WHERE id = ?", (window_id,)).fetchone()
+        if current is None:
+            raise WindowConflict(f"release window {window_id} does not exist")
+        if context.operation_id != current["operation_id"] or context.correlation_id != current["correlation_id"]:
+            raise audit.AuditFailure("release-window input audit context does not match the window operation")
+        if (snapshot.get("authority"), snapshot.get("target")) != (current["authority"], current["target"]):
+            raise WindowConflict("frozen release inputs do not match the window authority and target")
+        prior = connection.execute(
+            "SELECT inputs_json, digest, frozen FROM release_window_inputs WHERE window_id = ?",
+            (window_id,),
+        ).fetchone()
+        if prior is not None:
+            if prior["inputs_json"] != encoded or prior["digest"] != digest:
+                raise WindowConflict("release window already has different frozen inputs")
+            return {"inputs": json.loads(prior["inputs_json"]), "digest": prior["digest"], "frozen": prior["frozen"], "replayed": True}
+        if current["state"] != "open":
+            raise WindowConflict(f"release window {window_id} cannot freeze inputs while {current['state']}")
+        now = store.clock()
+        audit.append(store, context, "intent", expected={
+            "resource": "release-window-inputs", "releaseWindowId": window_id,
+            "digest": digest, "resourceVersion": current["version"],
+        }, connection=connection)
+        connection.execute(
+            "INSERT INTO release_window_inputs(window_id, inputs_json, digest, frozen) VALUES (?, ?, ?, ?)",
+            (window_id, encoded, digest, now),
+        )
+        return {"inputs": snapshot, "digest": digest, "frozen": now, "replayed": False}
 
 
 def begin(store, authority, target, *, operation_id, correlation_id, request_digest):

@@ -270,6 +270,20 @@ class ConsumedApprovalTests(ReleaseCase):
         self.assertEqual((again["state"], again["reused"]), ("published", True))
         self.assertEqual(m.head("main"), again["commit"])
 
+    def test_approval_added_after_freeze_cannot_replace_the_recorded_set(self):
+        m = self.make()
+        m.commit({"feature.txt": "approval-set\n"})
+        self.ready(m)
+
+        def add_approval(point, info):
+            if point == "release-before-promote":
+                self.call(m, promotion.approve, info["plan"], "late-reviewer", 600, "review:late")
+
+        refused = self.release(m, "publish", "stale", hook=add_approval)
+        self.assertEqual((refused.code, refused.data["stopped_at"]), ("release-inputs-changed", "check"))
+        self.assertEqual(m.head("main", m.authority), m.head("main"))
+        self.assertEqual(self.landed(m), [])
+
     def test_expired_approval_stops_until_it_is_granted_again(self):
         import time
         from test_promotion import Clock

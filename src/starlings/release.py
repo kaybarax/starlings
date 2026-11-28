@@ -55,6 +55,117 @@ def check_lines(run):
     return lines
 
 
+def freeze_release_inputs(ctx, window, authority, mode, synced, plan_id):
+    """Pin exact validated policy, candidate, plan, approvals and relevant refs."""
+    c = ctx.store.connection
+    plan_row = c.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+    if plan_row is None or plan_row["gate"] != "release" or plan_row["authority"] != str(authority):
+        raise Failure("stale", "stale-plan", f"release plan {plan_id} is missing or does not belong to this authority")
+    plan_record = json.loads(plan_row["record"])
+    candidate = json.loads(plan_row["candidate"])
+    trusted = verifier.current_trust(c, str(authority))
+    if trusted is None or trusted["digest"] != plan_record["policy_digest"]:
+        raise Failure("stale", "policy-changed", "the trusted policy changed before the release inputs could be frozen")
+    policy_path = ctx.root / "policy" / f"{trusted['digest']}.toml"
+    try:
+        policy_source = policy_path.read_bytes()
+        policy = verifier.trusted_policy(ctx, trusted["digest"])
+    except (OSError, Failure) as exc:
+        raise Failure("stale", "policy-changed", "the trusted policy content is unavailable while freezing release inputs") from exc
+    if hashlib.sha256(policy_source).hexdigest() != trusted["digest"]:
+        raise Failure("stale", "policy-changed", "the trusted policy content changed while freezing release inputs")
+    batch = c.execute("SELECT staging, release FROM batches WHERE name = ?", (plan_row["batch"],)).fetchone()
+    if batch is None:
+        raise Failure("stale", "stale-plan", f"release plan {plan_id} has no batch")
+    candidate_ref_row = c.execute("SELECT ref FROM release_candidates WHERE id = ?", (plan_row["candidate_id"],)).fetchone()
+    refs = {
+        "upstream": dict(synced.get("upstream_heads", {})),
+        "authority": {
+            f"refs/heads/{batch['release']}": gitops.resolve(authority, f"refs/heads/{batch['release']}"),
+            f"refs/heads/{batch['staging']}": gitops.resolve(authority, f"refs/heads/{batch['staging']}"),
+        },
+        "candidate_ref": candidate_ref_row["ref"] if candidate_ref_row is not None else None,
+        "target": plan_row["target"],
+    }
+    if synced.get("state") != "unpublished" and any(
+        refs["authority"].get(f"refs/heads/{branch}") != head
+        for branch, head in refs["upstream"].items()
+    ):
+        raise Failure("stale", "release-inputs-changed", "an authority ref moved after sync and before the release inputs could be frozen")
+    approvals = []
+    for row in c.execute("SELECT * FROM approvals WHERE plan_id = ? ORDER BY id", (plan_id,)).fetchall():
+        approvals.append({
+            "approval_id": row["id"], "candidate_id": row["candidate_id"],
+            "by": row["by_identity"], "review": row["review"],
+            "granted_at": row["granted_at"], "expires_at": row["expires_at"],
+            "revoked_at": row["revoked_at"], "record": json.loads(row["record"]),
+        })
+    inputs = {
+        "schema": 1, "authority": str(authority), "target": plan_row["target"],
+        "mode": mode or "promote", "refs": refs,
+        "policy": {"digest": trusted["digest"], "source": policy_source.decode("utf-8"), "canonical": policy},
+        "candidate": candidate, "plan": {"id": plan_id, "record": plan_record, "policy": json.loads(plan_row["policy"])},
+        "approvals": approvals,
+    }
+    return release_windows.freeze_inputs(ctx.store, window["id"], inputs)
+
+
+def validate_frozen_release_inputs(ctx, window_id, phase, authority):
+    """Fail closed on plan/policy/approval substitution while retaining live gates."""
+    frozen = release_windows.frozen_inputs(ctx.store, window_id)
+    if frozen is None:
+        raise Failure("stale", "release-inputs-missing", "the active release window has no frozen input record")
+    inputs = frozen["inputs"]
+    encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != frozen["digest"]:
+        raise Failure("invalid", "release-inputs-corrupt", "the frozen release input digest does not match its stored content")
+    plan_id = inputs["plan"]["id"]
+    row = ctx.store.connection.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+    if row is None or json.loads(row["record"]) != inputs["plan"]["record"] or json.loads(row["candidate"]) != inputs["candidate"] or json.loads(row["policy"]) != inputs["plan"]["policy"]:
+        raise Failure("stale", "release-inputs-changed", "the planned candidate, plan or policy changed after release inputs were frozen")
+    batch = ctx.store.connection.execute("SELECT mirror FROM batches WHERE name = ?", (row["batch"],)).fetchone()
+    candidate_ref = inputs["refs"].get("candidate_ref")
+    if batch is None or candidate_ref is None or gitops.resolve(batch["mirror"], candidate_ref) != inputs["candidate"]["commit"]:
+        raise Failure("stale", "release-inputs-changed", "the candidate ref changed after release inputs were frozen")
+    trust = verifier.current_trust(ctx.store.connection, str(authority))
+    if trust is None or trust["digest"] != inputs["policy"]["digest"] or row["record"] is None:
+        raise Failure("stale", "release-inputs-changed", "the trusted policy changed after release inputs were frozen")
+    try:
+        policy_path = ctx.root / "policy" / f"{trust['digest']}.toml"
+        policy_source = policy_path.read_bytes()
+        current_policy = verifier.trusted_policy(ctx, trust["digest"])
+    except (OSError, Failure) as exc:
+        raise Failure("stale", "release-inputs-changed", "the trusted policy content is unavailable after release inputs were frozen") from exc
+    if policy_source.decode("utf-8") != inputs["policy"]["source"] or current_policy != inputs["policy"]["canonical"]:
+        raise Failure("stale", "release-inputs-changed", "the trusted policy content changed after release inputs were frozen")
+    current_approvals = ctx.store.connection.execute(
+        "SELECT id, candidate_id, by_identity, review, granted_at, expires_at, record FROM approvals WHERE plan_id = ? ORDER BY id",
+        (plan_id,),
+    ).fetchall()
+    pinned_by_id = {item["approval_id"]: item for item in inputs["approvals"]}
+    if {approval["id"] for approval in current_approvals} != set(pinned_by_id):
+        raise Failure("stale", "release-inputs-changed", "the approval set changed after release inputs were frozen")
+    for approval in current_approvals:
+        pinned = pinned_by_id.get(approval["id"])
+        current_record = {
+            "approval_id": approval["id"], "candidate_id": approval["candidate_id"],
+            "by": approval["by_identity"], "review": approval["review"],
+            "granted_at": approval["granted_at"], "expires_at": approval["expires_at"],
+            "record": json.loads(approval["record"]),
+        }
+        if pinned is None or any(pinned[key] != current_record[key] for key in current_record):
+            raise Failure("stale", "release-inputs-changed", "the approval set changed after release inputs were frozen")
+    refs = inputs["refs"]["authority"]
+    if phase in ("run", "promote"):
+        changed = {ref: gitops.resolve(authority, ref) for ref in refs}
+        if changed != refs:
+            raise Failure("stale", "release-inputs-changed", "an authority ref changed after release inputs were frozen", {"expected_refs": refs, "observed_refs": changed})
+    elif phase == "publish":
+        staging_ref = next((ref for ref in refs if ref != inputs["target"]), None)
+        if staging_ref is not None and gitops.resolve(authority, staging_ref) != refs[staging_ref]:
+            raise Failure("stale", "release-inputs-changed", "the staging ref changed after release inputs were frozen")
+
+
 def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None, owner=None, seconds=600, allow_unprotected=False, interrupt=None):
     if mode not in (None, "dry-run", "publish"):
         raise batches.invalid("release: expected --dry-run, --publish or neither")
@@ -143,6 +254,7 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
         raise Failure("blocked", "release-window-replay", f"release operation already has a durable {window['state']} window; inspect or reconcile it before retrying", {
             "release_window_id": window["id"], "state": window["state"], "version": window["version"],
         })
+    result["release_window"] = {"id": window["id"]}
     try:
         outcome = _run_synced_release(
             ctx, authority, mode, approve, by, timeout, owner, seconds,
@@ -192,6 +304,8 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
     if synced["state"] == "unpublished":
         promoted = synced["unpublished"]["commit"]
         result.update({"commit": promoted, "receipt_id": synced["unpublished"]["receipt_id"], "plan_id": synced["unpublished"]["plan_id"]})
+        frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, result["plan_id"])
+        result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": result["plan_id"]}
         say(f"unpublished promotion {promoted} (receipt {synced['unpublished']['receipt_id']}) is already verified against these heads")
         return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted)
     if gitops.is_ancestor(authority, staging_head, release_head):
@@ -223,6 +337,9 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         _, approval = step("approve", promotion.approve, ctx, plan["plan_id"], identity, 86400, approve)
         result["approval"] = {"approval_id": approval["approval_id"], "by": identity, "review": approve}
         say(f"approved for this plan by {identity}: {approve}")
+    frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, plan["plan_id"])
+    result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": plan["plan_id"]}
+    validate_frozen_release_inputs(ctx, result["release_window"]["id"], "run", authority)
     status, run = step("run", runner.run, ctx, plan["plan_id"], False, timeout, owner, interrupt)
     result.update({"run_id": run.get("run_id") or (run.get("check") or {}).get("run_id"), "receipt_id": run.get("receipt_id"), "outcome": run.get("outcome"), "reused": run.get("reused", False), "logs": run.get("logs")})
     if run.get("reused"):
@@ -244,6 +361,7 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         say("Dry run: not promoted and not published. The same release reuses this receipt.")
         return "ok", result
     ctx.hook("release-before-promote", {"batch": batch, "plan": plan["plan_id"], "receipt": run["receipt_id"]})
+    validate_frozen_release_inputs(ctx, result["release_window"]["id"], "promote", authority)
     if step("reread", upstream.heads, authority, policy) != (release_head, staging_head):
         raise Failure("stale", "upstream-moved", f"the upstream {release_branch} or {staging_branch} moved during the checks. Nothing was promoted or published. Run the release again for the new heads.")
     target = f"refs/heads/{release_branch}"
@@ -264,6 +382,8 @@ def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted):
         result["state"] = "unpublished" if mode == "dry-run" or "promote" not in result["steps"] else "promoted"
         say(f"Not published: authority {result['release']} {promoted} waits for starlings release --publish.")
         return "ok", result
+    if result.get("release_window"):
+        validate_frozen_release_inputs(ctx, result["release_window"]["id"], "publish", authority)
     _, published = step("publish", upstream.publish, ctx, authority, owner, seconds)
     result.update({"state": "published", "published": published["refspecs"] if published.get("published") else [], "upstream_heads": published["upstream_heads"]})
     say(f"published: upstream {' and '.join(sorted(name for name, sha in published['upstream_heads'].items() if sha == promoted))} at {promoted}")

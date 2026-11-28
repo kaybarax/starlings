@@ -1,4 +1,6 @@
 from pathlib import Path
+import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -110,6 +112,73 @@ class ReleaseWindowStateTests(unittest.TestCase):
         self.store = store.Store(self.path)
         self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["id"], opened["id"])
 
+    def test_frozen_inputs_are_immutable_across_retry_and_store_reopen(self):
+        opened = self.start()
+        supplied = {
+            "authority": "authority-A", "target": "refs/heads/main",
+            "candidate": {"commit": "a" * 40},
+            "policy": {"digest": "b" * 64, "source": "[gates]\n"},
+            "plan": {"id": "plan:exact"},
+            "refs": {"release": "c" * 40, "staging": "d" * 40},
+            "approvals": [{"id": "approval-1", "record": {"review": "review:1"}}],
+        }
+        frozen = self.mutate("op-1", lambda: release_windows.freeze_inputs(self.store, opened["id"], supplied))
+        supplied["candidate"]["commit"] = "e" * 40
+        supplied["approvals"].clear()
+        replay = self.mutate("op-1", lambda: release_windows.freeze_inputs(self.store, opened["id"], {
+            "authority": "authority-A", "target": "refs/heads/main",
+            "candidate": {"commit": "a" * 40}, "policy": {"digest": "b" * 64, "source": "[gates]\n"},
+            "plan": {"id": "plan:exact"}, "refs": {"release": "c" * 40, "staging": "d" * 40},
+            "approvals": [{"id": "approval-1", "record": {"review": "review:1"}}],
+        }))
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["inputs"]["candidate"]["commit"], "a" * 40)
+        self.assertEqual(replay["inputs"]["approvals"][0]["id"], "approval-1")
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-1", lambda: release_windows.freeze_inputs(
+                self.store, opened["id"], {**replay["inputs"], "refs": {"release": "f" * 40}},
+            ))
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-1", lambda: release_windows.freeze_inputs(
+                self.store, opened["id"], {**replay["inputs"], "target": "refs/heads/other"},
+            ))
+        with self.assertRaises(audit.AuditFailure):
+            self.mutate("unrelated-operation", lambda: release_windows.freeze_inputs(
+                self.store, opened["id"], replay["inputs"],
+            ))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.connection.execute(
+                "UPDATE release_window_inputs SET inputs_json = '{}' WHERE window_id = ?", (opened["id"],),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.connection.execute("DELETE FROM release_window_inputs WHERE window_id = ?", (opened["id"],))
+        self.store.close()
+        self.store = store.Store(self.path)
+        pinned = release_windows.frozen_inputs(self.store, opened["id"])
+        self.assertEqual((pinned["inputs"], pinned["digest"]), (frozen["inputs"], frozen["digest"]))
+        self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["state"], "open")
+        drifted = json.loads(json.dumps(pinned["inputs"]))
+        drifted["refs"]["release"] = "f" * 40
+        drifted["approvals"][0]["record"]["review"] = "review:changed"
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-1", lambda: release_windows.freeze_inputs(self.store, opened["id"], drifted))
+
+    def test_freeze_validates_the_serialized_snapshot_not_a_mutated_alias(self):
+        opened = self.start(target="refs/heads/toctou")
+        supplied = {"authority": "authority-A", "target": "refs/heads/toctou", "refs": {"main": "a" * 40}}
+        encode = release_windows._json
+
+        def mutate_after_encode(value, max_bytes=64 * 1024):
+            encoded = encode(value, max_bytes)
+            value["target"] = "refs/heads/replaced"
+            value["refs"]["main"] = "b" * 40
+            return encoded
+
+        with patch("starlings.release_windows._json", side_effect=mutate_after_encode):
+            frozen = self.mutate("op-1", lambda: release_windows.freeze_inputs(self.store, opened["id"], supplied))
+        self.assertEqual(frozen["inputs"]["target"], "refs/heads/toctou")
+        self.assertEqual(frozen["inputs"]["refs"]["main"], "a" * 40)
+
     def test_concurrent_openers_cannot_create_two_active_windows(self):
         gate = threading.Barrier(2)
         outcomes = []
@@ -163,6 +232,13 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
             )]
         self.assertTrue(any(rows[0]["id"] in event["record"] for event in events))
         self.assertTrue(all(event["operation_id"] == rows[0]["operation_id"] for event in events))
+        with mirror.context() as ctx:
+            pinned = release_windows.frozen_inputs(ctx.store, rows[0]["id"])
+        self.assertEqual(done["release_inputs"]["digest"], pinned["digest"])
+        self.assertEqual(pinned["inputs"]["candidate"]["commit"], done["commit"])
+        self.assertEqual(pinned["inputs"]["plan"]["id"], done["plan_id"])
+        self.assertEqual(pinned["inputs"]["policy"]["digest"], pinned["inputs"]["plan"]["record"]["policy_digest"])
+        self.assertEqual(pinned["inputs"]["refs"]["upstream"]["main"], done["release_head"])
 
         failed = self.make(checks={"unit": FAIL})
         failed.commit({"feature.txt": "fail\n"})
