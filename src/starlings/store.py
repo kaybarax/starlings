@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -115,8 +115,17 @@ SCHEMA = SCHEMA_V8.replace(
     "created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0));",
     "created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0), idempotency_key TEXT);",
 )
+SCHEMA_V9 = SCHEMA
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS audit_events(
+    id TEXT PRIMARY KEY, correlation_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    event TEXT NOT NULL, record TEXT NOT NULL, created REAL NOT NULL);
+CREATE TRIGGER audit_events_no_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+CREATE TRIGGER audit_events_no_delete BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
+SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -126,8 +135,9 @@ MIGRATION_NAMES = {
     6: "create-migration-ledger",
     7: "create-durable-operations",
     8: "add-operation-idempotency-keys",
+    9: "add-audit-events",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-9"
+INITIAL_SCHEMA_NAME = "initialize-schema-10"
 
 
 class LeaseHeld(RuntimeError):
@@ -144,6 +154,18 @@ class RequestConflict(RuntimeError):
 
 def _tables(connection):
     return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _schema_statements(script):
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            if statement.strip():
+                yield statement
+            statement = ""
+    if statement.strip():
+        raise ValueError("incomplete schema statement")
 
 
 def _read_schema_version(connection, allow_new=False):
@@ -165,9 +187,8 @@ def _read_schema_version(connection, allow_new=False):
 
 
 def _create_schema(connection):
-    for statement in SCHEMA.split(";"):
-        if statement.strip():
-            connection.execute(statement)
+    for statement in _schema_statements(SCHEMA):
+        connection.execute(statement)
     connection.execute(
         "CREATE UNIQUE INDEX operations_idempotency_key_unique "
         "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL"
@@ -176,9 +197,8 @@ def _create_schema(connection):
 
 def _create_schema_v7(connection):
     """Apply the immutable schema-7-era additive definitions in old steps."""
-    for statement in SCHEMA_V7.split(";"):
-        if statement.strip():
-            connection.execute(statement)
+    for statement in _schema_statements(SCHEMA_V7):
+        connection.execute(statement)
 
 
 def _normalize_table_sql(statement):
@@ -199,10 +219,9 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA
-        for statement in source.split(";"):
-            if statement.strip():
-                connection.execute(statement)
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA
+        for statement in _schema_statements(source):
+            connection.execute(statement)
         if version >= 7:
             connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
         return {
@@ -231,8 +250,14 @@ def _validate_current_table_shape(connection, version):
     for name, expected_sql in expected.items():
         if actual[name] != expected_sql:
             raise ValueError(f"state database table definition is malformed: {name}")
-    extras = connection.execute("SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger')").fetchall()
-    if extras:
+    extras = connection.execute("SELECT type, name, sql FROM sqlite_master WHERE type IN ('view', 'trigger')").fetchall()
+    if version < 10 and extras:
+        raise ValueError("state database contains unsupported views or triggers")
+    allowed_triggers = {
+        "audit_events_no_update": "create trigger audit_events_no_update before update on audit_events begin select raise(abort, 'audit events are append-only'); end",
+        "audit_events_no_delete": "create trigger audit_events_no_delete before delete on audit_events begin select raise(abort, 'audit events are append-only'); end",
+    }
+    if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
 
 
@@ -278,6 +303,11 @@ def _migration_step(connection, version, migration_start=None):
             "INSERT INTO schema_migrations(version, name) VALUES (9, ?)",
             (MIGRATION_NAMES[8],),
         )
+    elif version == 9:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith(("CREATE TABLE IF NOT EXISTS audit_events", "CREATE TRIGGER audit_events_")):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (10, ?)", (MIGRATION_NAMES[9],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -295,11 +325,13 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
             required.add("operations")
+        if version >= 10:
+            required.add("audit_events")
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
@@ -338,13 +370,19 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 8
                 and entries[0]["name"] == "initialize-schema-8"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema9_init = (
+                versions == list(range(9, version + 1))
+                and entries[0]["version"] == 9
+                and entries[0]["name"] == "initialize-schema-9"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
                     f"initialize-schema-{version}" if initialized_directly
                     else "initialize-schema-7" if legacy_schema7_init and entry["version"] == 7
                     else "initialize-schema-8" if legacy_schema8_init and entry["version"] == 8
+                    else "initialize-schema-9" if legacy_schema9_init and entry["version"] == 9
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries
