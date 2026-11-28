@@ -36,14 +36,28 @@ def current_release_drain():
 
 
 def _bounded_progress(progress):
-    """Keep the immutable queue origin pinned while bounding diagnostic history."""
+    """Keep queue and reserved-child origins pinned while bounding history."""
+    pinned = []
     origin = next((item for item in progress if type(item) is dict and
-                   item.get("phase") == "release-window-queued" and
                    type(item.get("stageQueue")) is dict), None)
+    child = next((item for item in progress if type(item) is dict and
+                  type(item.get("releaseDrainChild")) is dict), None)
+    for item in (origin, child):
+        if item is not None and item not in pinned:
+            pinned.append(item)
     recent = progress[-32:]
-    if origin is None or origin in recent:
-        return recent
-    return [origin, *recent[-31:]]
+    combined = {id(item): item for item in (*pinned, *recent)}
+    if len(combined) <= 32:
+        return list(combined.values())
+    selected = list(pinned)
+    for item in reversed(recent):
+        if item not in selected:
+            selected.append(item)
+        if len(selected) == 32:
+            break
+    # Preserve source order while retaining both immutable origin records.
+    selected_ids = {id(item) for item in selected}
+    return [item for item in progress if id(item) in selected_ids]
 
 
 def _queue_origin(progress):
@@ -216,6 +230,7 @@ class OperationManager:
                     or getattr(drain_capability, "child_id", None) != operation_id
                     or getattr(drain_capability, "parent_id", None) != drain_link.get("parentId")
                     or getattr(drain_capability, "snapshot_digest", None) != drain_link.get("snapshotDigest")
+                    or getattr(drain_capability, "readiness_digest", None) != drain_link.get("readinessDigest")
                 )):
                     return self._resource(row)
                 accepted_record = connection.execute(

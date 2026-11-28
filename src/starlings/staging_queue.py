@@ -23,23 +23,24 @@ class _ReleaseDrainCapability:
     """Private authority to dispatch one reserved child for one queue parent."""
 
     __slots__ = ("_mint", "store", "parent_id", "child_id", "snapshot_digest",
-                 "target", "expected_head", "resource_version", "actor", "audit_context")
+                 "readiness_digest", "target", "expected_head", "resource_version", "actor", "audit_context")
 
-    def __init__(self, mint, store, parent_id, child_id, snapshot_digest, target,
+    def __init__(self, mint, store, parent_id, child_id, snapshot_digest, readiness_digest, target,
                  expected_head, resource_version, actor, audit_context):
         if mint is not _RELEASE_DRAIN_MINT:
             raise TypeError("release drain capabilities are owner-created")
         self._mint, self.store = mint, store
         self.parent_id, self.child_id = parent_id, child_id
-        self.snapshot_digest, self.target = snapshot_digest, target
+        self.snapshot_digest, self.readiness_digest = snapshot_digest, readiness_digest
+        self.target = target
         self.expected_head, self.resource_version = expected_head, resource_version
         self.actor, self.audit_context = actor, audit_context
 
 
-def _issue_drain_capability(store, parent_id, child_id, snapshot_digest, target,
+def _issue_drain_capability(store, parent_id, child_id, snapshot_digest, readiness_digest, target,
                             expected_head, resource_version, actor, audit_context):
     return _ReleaseDrainCapability(_RELEASE_DRAIN_MINT, store, parent_id, child_id,
-                                   snapshot_digest, target, expected_head,
+                                   snapshot_digest, readiness_digest, target, expected_head,
                                    resource_version, actor, audit_context)
 
 
@@ -293,6 +294,7 @@ def validate_drain_capability(store, capability, child_id, expected):
     link = drain_child_for_operation(store, capability.parent_id)
     return bool(link and link.get("operationId") == child_id
                 and link.get("snapshotDigest") == capability.snapshot_digest
+                and link.get("readinessDigest") == capability.readiness_digest
                 and link.get("target") == capability.target
                 and link.get("expectedHead") == capability.expected_head
                 and link.get("resourceVersion") == capability.resource_version)
@@ -307,6 +309,7 @@ def validate_drain_owner(store, authority, capability):
         return False
     current = readiness(store, authority, entry)
     return bool(current.get("ready") and current["target"] == capability.target
+                and current.get("readinessDigest") == capability.readiness_digest
                 and current["expectedHead"] == capability.expected_head
                 and current["resourceVersion"] == capability.resource_version)
 
@@ -343,6 +346,9 @@ def readiness(store, authority, entry):
     window = release_windows.get(store, window_id) if window_id else None
     if window is None or window["state"] != "closed" or window["outcome"] not in {"success", "failure", "reconciled"}:
         return {"ready": False, "reason": "linked_release_window_not_closed"}
+    active_window = release_windows.active_for_authority(store, authority)
+    if active_window is not None:
+        return {"ready": False, "reason": "another_release_window_is_active"}
     if window["authority"] != authority or window["target"] != snapshot["batch"]["releaseRef"]:
         return {"ready": False, "reason": "release_window_lineage_mismatch", "stale": True}
     linked = snapshot.get("releaseWindow")
@@ -372,14 +378,16 @@ def readiness(store, authority, entry):
         )
     except (OSError, ValueError, KeyError, TypeError):
         return {"ready": False, "reason": "live_readiness_facts_unavailable"}
-    member_match = current.get("members") == snapshot.get("members") or _review_became_valid(
-        snapshot.get("members", []), current.get("members", []),
-    )
-    for key in ("batch", "selectedLanes", "resolutions", "stageResolutionRefs", "gate", "trustedPolicy"):
+    for key in ("batch", "resolutions", "stageResolutionRefs", "gate", "trustedPolicy"):
         if current.get(key) != snapshot.get(key):
             return {"ready": False, "reason": "queued_" + key + "_changed", "stale": True}
-    if not member_match:
-        return {"ready": False, "reason": "queued_members_changed", "stale": True}
+    facts_status, facts_reason = _queued_facts_status(snapshot, current, parent["method"],
+                                                      json.loads(parent["request_json"])["arguments"],
+                                                      parent["principal_id"], authority)
+    if facts_status == "stale":
+        return {"ready": False, "reason": facts_reason, "stale": True}
+    if facts_status == "unready":
+        return {"ready": False, "reason": facts_reason}
     if (version, record_id) != (snapshot["target"]["resourceVersion"], snapshot["target"]["baselineRecordId"]):
         return {"ready": False, "reason": "provenance_baseline_changed", "stale": True}
     if expected_object != snapshot["target"]["head"]:
@@ -393,31 +401,118 @@ def readiness(store, authority, entry):
             return {"ready": False, "reason": "target_movement_not_explained_by_release", "stale": True}
     return {"ready": True, "operationId": parent["id"], "windowId": window_id,
             "snapshot": snapshot, "snapshotDigest": private["digest"],
+            "readinessSnapshot": current,
+            "readinessDigest": _canonical(current)[2],
             "target": snapshot["target"]["ref"], "expectedHead": expected_object,
             "resourceVersion": version, "baselineRecordId": record_id,
             "windowVersion": window["version"]}
 
 
-def _review_became_valid(before, after):
-    """A previously missing owner review may become valid while queued."""
+def _dependencies_progressed(before, after):
     if type(before) is not list or type(after) is not list or len(before) != len(after):
         return False
-    improved = False
     for old, new in zip(before, after):
-        if type(old) is not dict or type(new) is not dict or old.get("assignmentId") != new.get("assignmentId"):
+        if (old.get("prerequisite"), old.get("position")) != (new.get("prerequisite"), new.get("position")):
             return False
-        old_review, new_review = old.get("reviewRef"), new.get("reviewRef")
-        if (old_review in (None, "") and type(new_review) is str and new_review.strip()
-                and new.get("state") in {"handed-off", "included", "staged"}):
-            ignored = {"reviewRef", "state"}
-            if {key: value for key, value in old.items() if key not in ignored} != {
-                key: value for key, value in new.items() if key not in ignored
-            }:
+        if old.get("head") not in (None, "") and old.get("head") != new.get("head"):
+            return False
+    return True
+
+
+def _dependency_closure_progressed(before, after):
+    if type(before) is not list or type(after) is not list or len(before) != len(after):
+        return False
+    for old, new in zip(before, after):
+        for key in ("name", "lane", "owner", "seq"):
+            if old.get(key) != new.get(key):
                 return False
-            improved = True
-        elif old != new:
+        for key in ("head", "review"):
+            if old.get(key) not in (None, "") and old.get(key) != new.get(key):
+                return False
+        old_state, new_state = old.get("state"), new.get("state")
+        if old_state in {"included", "staged"} and new_state not in {old_state, "staged"}:
             return False
-    return improved
+        if old_state not in {"included", "staged"} and new_state not in {
+            "assigned", "pending", "handed-off", "parked", "included", "staged",
+        }:
+            return False
+    return True
+
+
+def _queued_facts_status(before, after, method, arguments, principal_id, authority):
+    """Allow only canonical pre-freeze completion of facts that were missing."""
+    old_lanes, new_lanes = before.get("selectedLanes", []), after.get("selectedLanes", [])
+    if len(old_lanes) != len(new_lanes):
+        return "stale", "queued_lane_membership_changed"
+    batch_name = before["batch"]["name"]
+    mirror = before["batch"]["mirror"]
+    for old, new in zip(old_lanes, new_lanes):
+        if (old["id"], old["position"], old.get("stagedCandidateId")) != (
+                new["id"], new["position"], new.get("stagedCandidateId")):
+            return "stale", "queued_lane_identity_changed"
+        frozen_before, frozen_after = old.get("frozenTip"), new.get("frozenTip")
+        if frozen_before is not None and frozen_after != frozen_before:
+            return "stale", "queued_frozen_lane_tip_changed"
+        if frozen_before is None:
+            try:
+                lane_ref = f"refs/starlings/{batch_name}/lanes/{old['id']}"
+                if (new.get("frozenTip") is None or new.get("tip") != new.get("frozenTip")
+                        or gitops.ref_value(mirror, lane_ref) != new.get("tip")
+                        or (old.get("tip") is not None and not gitops.is_ancestor(mirror, old["tip"], new["tip"]))):
+                    return "unready", "lane_not_frozen_after_canonical_assembly"
+            except (OSError, ValueError, gitops.GitError):
+                return "unready", "lane_not_frozen_after_canonical_assembly"
+        elif new.get("tip") != frozen_before:
+            return "stale", "queued_frozen_lane_tip_changed"
+    old_members = {item["assignmentId"]: item for item in before.get("members", [])}
+    new_members = {item["assignmentId"]: item for item in after.get("members", [])}
+    if old_members.keys() != new_members.keys():
+        return "stale", "queued_member_set_changed"
+    for identity, old in old_members.items():
+        new = new_members[identity]
+        for key in ("laneId", "sequence", "principalId"):
+            if old.get(key) != new.get(key):
+                return "stale", "queued_member_identity_changed"
+        for key in ("head", "reviewRef"):
+            if old.get(key) not in (None, "") and old.get(key) != new.get(key):
+                return "stale", "queued_known_member_" + key + "_changed"
+        old_state, new_state = old.get("state"), new.get("state")
+        if old_state in {"included", "staged"} and new_state not in {old_state, "staged"}:
+            return "stale", "queued_member_state_regressed"
+        if old_state not in {"included", "staged"} and new_state not in {"assigned", "pending", "handed-off", "parked", "included", "staged"}:
+            return "stale", "queued_member_state_changed"
+        if not _dependencies_progressed(old.get("dependencies"), new.get("dependencies")):
+            return "stale", "queued_dependency_declarations_changed"
+        if not _dependency_closure_progressed(old.get("dependencyClosure"), new.get("dependencyClosure")):
+            return "stale", "queued_dependency_closure_changed"
+    if method == "release.enqueue":
+        assignment = arguments.get("assignmentId")
+        target = new_members.get(assignment)
+        if (target is None or target.get("laneId") != arguments.get("laneId")
+                or target.get("principalId") != principal_id):
+            return "stale", "queued_assignment_identity_changed"
+        if target.get("head") in (None, "") or target.get("reviewRef") in (None, ""):
+            return "unready", "assignment_waiting_for_reviewed_handoff"
+        if target.get("state") not in {"included", "staged"}:
+            return "unready", "assignment_not_included_in_lane"
+        closure = {item["name"]: item for item in target.get("dependencyClosure", [])}
+        for dependency in target.get("dependencies", []):
+            prerequisite = closure.get(dependency["prerequisite"])
+            if dependency.get("head") in (None, "") or prerequisite is None or prerequisite.get("head") != dependency["head"]:
+                return "unready", "assignment_waiting_for_dependency_head"
+            acceptable_states = {"included", "staged"} if prerequisite.get("lane") == target.get("laneId") else {"staged"}
+            if prerequisite.get("state") not in acceptable_states:
+                return "unready", "assignment_waiting_for_dependency_stage"
+        try:
+            task_ref = f"refs/starlings/{batch_name}/tasks/{assignment}"
+            if gitops.ref_value(mirror, task_ref) != target["head"]:
+                return "stale", "assignment_head_ref_changed"
+            lane_tip = next(item["tip"] for item in new_lanes if item["id"] == arguments["laneId"])
+            if not gitops.is_ancestor(mirror, target["head"], lane_tip):
+                return "unready", "assignment_head_not_in_frozen_lane"
+        except (OSError, ValueError, StopIteration, gitops.GitError):
+            return "unready", "assignment_head_not_in_frozen_lane"
+    return "ready", "ready"
 
 
 def acceptance_metadata(store, connection, request, operation_id, created,

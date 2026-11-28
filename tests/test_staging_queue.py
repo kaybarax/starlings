@@ -209,7 +209,7 @@ class StagingQueueTests(unittest.TestCase):
         self.assertTrue(response.ok, response.error)
         self.assertEqual(response.operation_handle["state"], "succeeded")
         self.assertEqual(response.data["value"]["batch"], "queue-batch")
-        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
 
     def test_release_advance_reserves_and_runs_one_linked_child_with_truthful_pending_result(self):
         window = self.open_window("window-drain-success")
@@ -230,15 +230,25 @@ class StagingQueueTests(unittest.TestCase):
         parent = coordinator.get_operation(parent_id).data
         self.assertEqual(parent["state"], "succeeded")
         terminal = parent["terminalOutcome"]["data"]
-        self.assertTrue(terminal["candidateCreated"])
+        self.assertFalse(terminal["candidateCreated"])
         self.assertFalse(terminal["targetAdvanced"])
-        self.assertTrue(terminal["followupNeeded"])
+        self.assertFalse(terminal["followupNeeded"])
         child_id = terminal["candidateOperationId"]
         child = coordinator.get_operation(child_id).data
         self.assertEqual((child["method"], child["state"]), ("candidate.stage", "succeeded"))
-        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
-        # A guessed child handle is not a public way to replay the reserved work.
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
         self.assertEqual(coordinator.execute_operation(child_id).operation_handle["state"], "succeeded")
+
+    def test_frozen_empty_lane_is_a_noop_without_candidate_or_target_effect(self):
+        before = self.fixture.head("dev")
+        status, result = batches.stage(self.context, "queue-batch", ["lane-a"], owner="empty-lane-noop")
+        self.assertEqual(status, "ok")
+        self.assertEqual(result["no_op_lanes"], ["lane-a"])
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["staging_head"], before)
+        self.assertEqual(self.fixture.head("dev"), before)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM staged_candidate_provenance").fetchone()[0], 0)
 
     def test_release_advance_wrong_parent_fence_does_not_drain_later_queue(self):
         window = self.open_window("window-drain-fence")
@@ -279,7 +289,7 @@ class StagingQueueTests(unittest.TestCase):
         self.assertTrue(response.ok, response.error)
         stale = coordinator.get_operation(first.data["operation"]["id"]).data
         self.assertEqual((stale["state"], stale["phase"]), ("parked", "readiness-held"))
-        self.assertIn("queued_selectedLanes_changed", json.dumps(stale["progress"]))
+        self.assertIn("queued_frozen_lane_tip_changed", json.dumps(stale["progress"]))
         self.assertEqual(coordinator.get_operation(second.data["operation"]["id"]).data["state"], "succeeded")
 
     def test_owner_entry_revalidates_selection_after_a_barriered_lane_tip_change(self):
@@ -426,7 +436,77 @@ class StagingQueueTests(unittest.TestCase):
         children = [row for row in self.context.store.connection.execute(
             "SELECT id FROM operations WHERE method = 'candidate.stage' AND idempotency_key LIKE 'release-drain-%'")]
         self.assertEqual(len(children), 1)
-        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+    def test_terminal_child_is_mirrored_before_post_effect_readiness_can_park_parent(self):
+        fixture = Fixture(policy=policy_text("full"))
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        batches.prepare(context, "queue-crash", ["lane-a"], fixture.authority)
+        batches.freeze(context, "queue-crash", "lane-a")
+        target = "refs/heads/dev"
+        before = fixture.head("dev")
+        window_context = {
+            "operation_id": "window-child-terminal", "correlation_id": "corr-window-child-terminal",
+            "principal_id": "release-owner", "mode": "cooperative", "generation": "queue-test",
+            "configuration_digest": "sha256:" + "c" * 64,
+        }
+        with audit.scope(context.store, method="release.execute", **window_context) as audit_context:
+            window = release_windows.begin(
+                context.store, str(fixture.authority), "refs/heads/main",
+                operation_id=audit_context.operation_id, correlation_id=audit_context.correlation_id,
+                request_digest="f" * 64,
+            )
+        client = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+            fixture.authority,
+        ))
+        queued = client.accept_operation(Request(
+            "candidate.stage", {"batch": "queue-crash", "laneIds": ["lane-a"]},
+            {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": before},
+            "queue-stage-child-terminal-crash",
+        ))
+        parent_id = queued.data["operation"]["id"]
+        with audit.scope(context.store, method="release.execute", **window_context):
+            release_windows.close(context.store, window["id"], window["version"], "success",
+                                  evidence={"phase": "completed", "result_state": "success"})
+        original_snapshot = staging_queue.snapshot_for_operation(context.store, parent_id)
+        interrupted = False
+
+        def stop_after_child(point, info):
+            nonlocal interrupted
+            if point == "release-drain-child-terminal" and not interrupted:
+                interrupted = True
+                with context.store.transaction() as connection:
+                    connection.execute("UPDATE lanes SET tip = ? WHERE batch = ? AND name = ?",
+                                       ("0" * 40, "queue-crash", "lane-a"))
+                raise RuntimeError("injected stop after child terminal write")
+
+        context.hook = stop_after_child
+        def advance(key, expected_head):
+            return client.submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent_id,
+                 "expectedRef": target, "expectedHead": expected_head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": expected_head}, key,
+            ))
+        uncertain = advance("queue-advance-child-terminal-interrupted", before)
+        self.assertFalse(uncertain.ok)
+        child_link = staging_queue.drain_child_for_operation(context.store, parent_id)
+        child_row = context.store.connection.execute("SELECT state FROM operations WHERE id = ?", (child_link["operationId"],)).fetchone()
+        self.assertEqual(child_row["state"], "succeeded")
+        after = fixture.head("dev")
+        self.assertEqual(after, before)
+        context.hook = None
+        recovered = advance("queue-advance-child-terminal-recovery", after)
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertFalse(recovered.data["targetAdvanced"])
+        self.assertFalse(recovered.data["followupNeeded"])
+        self.assertEqual(client.get_operation(parent_id).data["state"], "succeeded")
+        self.assertEqual(staging_queue.snapshot_for_operation(context.store, parent_id), original_snapshot)
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertEqual(fixture.head("dev"), after)
 
     def test_close_winning_before_stage_admission_keeps_direct_path_single(self):
         window = self.open_window("window-close-wins")
@@ -436,7 +516,7 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(response.operation_handle["state"], "succeeded")
         self.assertNotEqual(response.operation_handle["phase"], "release-window-queued")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
-        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
 
     def test_window_opened_after_acceptance_moves_operation_to_queue_before_running(self):
         client = self.service()
@@ -614,6 +694,164 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(forged.error.code, "policy_denied")
         closed = self.close_window(window)
         self.assertEqual(closed["state"], "closed")
+
+    def test_unfinished_worker_enqueue_waits_then_drains_after_canonical_handoff_and_freeze(self):
+        fixture = Fixture(policy=policy_text("full"))
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        batches.prepare(context, "queue-lifecycle", ["lane-a"], fixture.authority)
+        assignment = batches.assign(context, "queue-lifecycle", "task-a", "lane-a", "worker-A", [])[1]
+        target = "refs/heads/dev"
+        initial_head = fixture.head("dev")
+        with audit.scope(
+            context.store, method="release.execute", operation_id="window-worker-lifecycle",
+            correlation_id="corr-window-worker-lifecycle", principal_id="release-owner",
+            mode="cooperative", generation="queue-test", configuration_digest="sha256:" + "c" * 64,
+        ) as audit_context:
+            window = release_windows.begin(
+                context.store, str(fixture.authority), "refs/heads/main",
+                operation_id=audit_context.operation_id, correlation_id=audit_context.correlation_id,
+                request_digest="e" * 64,
+            )
+        worker = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="worker-A", roles=frozenset({"worker"})),
+            fixture.authority,
+        ))
+        queued = worker.submit(Request(
+            "release.enqueue", {"batch": "queue-lifecycle", "laneId": "lane-a", "assignmentId": "task-a"},
+            {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": initial_head},
+            "queue-worker-lifecycle-request",
+        ))
+        self.assertTrue(queued.ok, queued.error)
+        parent_id = queued.operation_handle["id"]
+        original_snapshot = staging_queue.snapshot_for_operation(context.store, parent_id)
+        original_request = context.store.connection.execute(
+            "SELECT request_json, request_digest, idempotency_key FROM operations WHERE id = ?", (parent_id,),
+        ).fetchone()
+        with audit.scope(
+            context.store, method="release.execute", operation_id="window-worker-lifecycle",
+            correlation_id="corr-window-worker-lifecycle", principal_id="release-owner",
+            mode="cooperative", generation="queue-test", configuration_digest="sha256:" + "c" * 64,
+        ):
+            release_windows.close(context.store, window["id"], window["version"], "success",
+                                  evidence={"phase": "completed", "result_state": "success"})
+        coordinator = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+            fixture.authority,
+        ))
+        def advance(key):
+            return coordinator.submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent_id,
+                 "expectedRef": target, "expectedHead": initial_head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": initial_head}, key,
+            ))
+        waiting = advance("queue-advance-worker-not-ready")
+        self.assertTrue(waiting.ok, waiting.error)
+        self.assertFalse(waiting.data["advanced"])
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+        task_head = fixture.work(assignment["worktree"], {"feature.txt": "worker change\n"}, "task work")
+        batches.handoff(context, "queue-lifecycle", "task-a", task_head, "review:task-a", [])
+        batches.assemble(context, "queue-lifecycle", "lane-a")
+        batches.freeze(context, "queue-lifecycle", "lane-a")
+        drained = advance("queue-advance-worker-ready")
+        self.assertTrue(drained.ok, drained.error)
+        parent = worker.get_operation(parent_id).data
+        self.assertEqual(parent["state"], "succeeded")
+        child_id = parent["terminalOutcome"]["data"]["candidateOperationId"]
+        child = coordinator.get_operation(child_id).data
+        self.assertEqual(child["principalId"], "stage-coordinator")
+        self.assertEqual(parent["principalId"], "worker-A")
+        self.assertEqual(staging_queue.snapshot_for_operation(context.store, parent_id), original_snapshot)
+        final_request = context.store.connection.execute(
+            "SELECT request_json, request_digest, idempotency_key FROM operations WHERE id = ?", (parent_id,),
+        ).fetchone()
+        self.assertEqual(tuple(final_request), tuple(original_request))
+
+    def test_task_backed_landing_recovers_child_terminal_before_parent_settlement(self):
+        fixture = Fixture(policy=policy_text("none"))
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        batches.prepare(context, "queue-landed", ["lane-a"], fixture.authority)
+        assignment = batches.assign(context, "queue-landed", "task-a", "lane-a", "worker-A", [])[1]
+        target = "refs/heads/dev"
+        initial_head = fixture.head("dev")
+        window_ctx = {
+            "operation_id": "window-task-landing", "correlation_id": "corr-window-task-landing",
+            "principal_id": "release-owner", "mode": "cooperative", "generation": "queue-test",
+            "configuration_digest": "sha256:" + "c" * 64,
+        }
+        with audit.scope(context.store, method="release.execute", **window_ctx) as audit_context:
+            window = release_windows.begin(
+                context.store, str(fixture.authority), "refs/heads/main",
+                operation_id=audit_context.operation_id, correlation_id=audit_context.correlation_id,
+                request_digest="a" * 64,
+            )
+        worker = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="worker-A", roles=frozenset({"worker"})),
+            fixture.authority,
+        ))
+        queued = worker.submit(Request(
+            "release.enqueue", {"batch": "queue-landed", "laneId": "lane-a", "assignmentId": "task-a"},
+            {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": initial_head},
+            "queue-worker-landed-request",
+        ))
+        self.assertTrue(queued.ok, queued.error)
+        parent_id = queued.operation_handle["id"]
+        with audit.scope(context.store, method="release.execute", **window_ctx):
+            release_windows.close(context.store, window["id"], window["version"], "success",
+                                  evidence={"phase": "completed", "result_state": "success"})
+        coordinator = InProcessClient(AuthorityService(
+            context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+            fixture.authority,
+        ))
+
+        def advance(key, expected_head):
+            return coordinator.submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent_id,
+                 "expectedRef": target, "expectedHead": expected_head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": target, "expectedObjectId": expected_head}, key,
+            ))
+
+        held = advance("queue-landed-waiting", initial_head)
+        self.assertTrue(held.ok, held.error)
+        self.assertFalse(held.data["advanced"])
+        task_head = fixture.work(assignment["worktree"], {"feature.txt": "worker landed change\n"}, "task landed work")
+        batches.handoff(context, "queue-landed", "task-a", task_head, "review:task-a", [])
+        batches.assemble(context, "queue-landed", "lane-a")
+        batches.freeze(context, "queue-landed", "lane-a")
+        interrupted = False
+
+        def stop_after_terminal(point, info):
+            nonlocal interrupted
+            if point == "release-drain-child-terminal" and not interrupted:
+                interrupted = True
+                raise RuntimeError("injected crash after landed child terminal write")
+
+        context.hook = stop_after_terminal
+        uncertain = advance("queue-landed-interrupted", initial_head)
+        self.assertFalse(uncertain.ok)
+        after = fixture.head("dev")
+        self.assertNotEqual(after, initial_head)
+        link = staging_queue.drain_child_for_operation(context.store, parent_id)
+        child = context.store.connection.execute(
+            "SELECT state FROM operations WHERE id = ?", (link["operationId"],),
+        ).fetchone()
+        self.assertEqual(child["state"], "succeeded")
+        context.hook = None
+        recovered = advance("queue-landed-recovery", after)
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertTrue(recovered.data["targetAdvanced"])
+        self.assertTrue(recovered.data["candidateCreated"])
+        parent = worker.get_operation(parent_id).data
+        self.assertEqual(parent["state"], "succeeded")
+        self.assertEqual(parent["principalId"], "worker-A")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+        self.assertEqual(fixture.head("dev"), after)
 
     def test_worker_enqueue_without_window_refuses_without_creating_handle(self):
         batches.assign(self.context, "queue-batch", "task-a", "lane-a", "worker-A", [])

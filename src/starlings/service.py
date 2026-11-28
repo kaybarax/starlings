@@ -478,9 +478,42 @@ class AuthorityService:
         authority = str(self.authority)
         try:
             queued = staging_queue.queued_for_drain(self.context.store, authority)
+            uncertain_parents = set()
+            for pending in queued:
+                link = staging_queue.drain_child_for_operation(self.context.store, pending["operationId"])
+                child = self.context.store.connection.execute(
+                    "SELECT * FROM operations WHERE id = ?", (link.get("operationId"),),
+                ).fetchone() if link else None
+                if child is not None and child["state"] in {"succeeded", "failed"}:
+                    self._settle_drain_parent(pending["operationId"], child, link)
+                elif link is not None:
+                    uncertain_parents.add(pending["operationId"])
+                    self._mark_drain_uncertain(pending["operationId"], link,
+                                               "reserved_child_missing" if child is None else "child_outcome_uncertain")
+            requested_link = staging_queue.drain_child_for_operation(
+                self.context.store, request.arguments["operationId"],
+            )
+            if requested_link is not None:
+                if requested_link.get("releaseWindowId") != request.arguments["windowId"]:
+                    return _failure("stale_candidate", details={"reason": "reserved_child_window_mismatch"})
+                child = self.context.store.connection.execute(
+                    "SELECT * FROM operations WHERE id = ?", (requested_link.get("operationId"),),
+                ).fetchone()
+                if child is not None and child["state"] in {"succeeded", "failed"}:
+                    self._settle_drain_parent(request.arguments["operationId"], child, requested_link)
+                    return self._drain_parent_response(request.arguments["operationId"], [])
+                if child is not None and child["state"] in {"running", "parked"}:
+                    self._mark_drain_uncertain(request.arguments["operationId"], requested_link,
+                                               "child_outcome_uncertain")
+                    return _failure("parked_conflict", resource_ref=child["id"],
+                                    details={"reason": "child_outcome_uncertain", "childOperationId": child["id"]})
+            queued = staging_queue.queued_for_drain(self.context.store, authority)
             ready = []
             holds = []
             for item in queued:
+                if item["operationId"] in uncertain_parents:
+                    holds.append({"operationId": item["operationId"], "reason": "child_outcome_uncertain"})
+                    continue
                 check = staging_queue.readiness(self.context.store, authority, item)
                 if check.get("ready"):
                     ready.append((item, check))
@@ -489,6 +522,8 @@ class AuthorityService:
                     if check.get("stale"):
                         self._hold_stale_parent(item["operationId"], check.get("reason", "readiness_changed"))
             if not ready:
+                if request.arguments["operationId"] in uncertain_parents:
+                    return _failure("parked_conflict", details={"reason": "child_outcome_uncertain"})
                 return Response(True, {"advanced": False, "readiness": holds})
             item, selected = ready[0]
             args = request.arguments
@@ -509,6 +544,12 @@ class AuthorityService:
             child_link = staging_queue.drain_child_for_operation(self.context.store, item["operationId"])
             child_context = None
             if child_link is not None:
+                if (child_link.get("snapshotDigest") != selected["snapshotDigest"]
+                        or child_link.get("readinessDigest") != selected["readinessDigest"]
+                        or child_link.get("expectedHead") != selected["expectedHead"]
+                        or child_link.get("resourceVersion") != selected["resourceVersion"]):
+                    self._hold_stale_parent(item["operationId"], "reserved_child_readiness_fence_changed")
+                    return _failure("stale_candidate", details={"reason": "reserved_child_readiness_fence_changed"})
                 child_id = child_link.get("operationId")
                 child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
                 if child_row is None:
@@ -527,7 +568,7 @@ class AuthorityService:
                     return reserved
                 child_id, child_context, child_link = reserved
             capability = staging_queue._issue_drain_capability(
-                self.context.store, item["operationId"], child_id, selected["snapshotDigest"],
+                self.context.store, item["operationId"], child_id, selected["snapshotDigest"], selected["readinessDigest"],
                 selected["target"], selected["expectedHead"], selected["resourceVersion"],
                 self.authority_context.principal_id, child_context,
             )
@@ -545,6 +586,10 @@ class AuthorityService:
                 return _failure("parked_conflict", resource_ref=child_id,
                                 details={"reason": "child_outcome_uncertain", "childOperationId": child_id})
             child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
+            self.context.hook("release-drain-child-terminal", {
+                "parent": item["operationId"], "child": child_id,
+                "state": child_row["state"] if child_row is not None else None,
+            })
             self._settle_drain_parent(item["operationId"], child_row, child_link)
             return self._drain_parent_response(item["operationId"], holds)
         except Exception:
@@ -572,6 +617,8 @@ class AuthorityService:
         link = {"operationId": child_id, "releaseWindowId": selected["windowId"],
                 "snapshotDigest": selected["snapshotDigest"], "target": selected["target"],
                 "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"],
+                "readinessDigest": selected["readinessDigest"],
+                "readinessSnapshot": selected["readinessSnapshot"],
                 "readiness": "reserved"}
         progress = json.loads(parent_row["progress_json"])
         progress.append({"phase": "release-window-draining", "at": now,
@@ -587,8 +634,18 @@ class AuthorityService:
                 return _failure("stale_candidate", details={"reason": "queue_snapshot_changed"})
             fresh = staging_queue.readiness(self.context.store, str(self.authority), item)
             if (not fresh.get("ready") or fresh.get("expectedHead") != selected["expectedHead"]
-                    or fresh.get("resourceVersion") != selected["resourceVersion"]):
+                    or fresh.get("resourceVersion") != selected["resourceVersion"]
+                    or fresh.get("readinessDigest") != selected["readinessDigest"]):
                 return _failure("stale_candidate", details={"reason": fresh.get("reason", "readiness_changed")})
+            first_ready = None
+            for candidate_entry in staging_queue.queued_for_drain(self.context.store, str(self.authority)):
+                candidate_check = staging_queue.readiness(self.context.store, str(self.authority), candidate_entry)
+                if candidate_check.get("ready"):
+                    first_ready = candidate_entry["operationId"]
+                    break
+            if first_ready != parent_id:
+                return _failure("stale_candidate", details={"reason": "first_ready_parent_changed",
+                                                              "selectedOperationId": first_ready})
             parent_request_current = json.loads(current["request_json"])
             if parent_request_current != parent_request:
                 return _failure("stale_candidate", details={"reason": "parent_request_changed"})
@@ -596,10 +653,12 @@ class AuthorityService:
                 connection, child_request, authority_evaluation=child_eval,
                 acceptance={"phase": "accepted", "progress": [{"phase": "release-drain-child", "at": now,
                     "releaseDrainChild": {"parentId": parent_id, "snapshotDigest": selected["snapshotDigest"],
+                                           "readinessDigest": selected["readinessDigest"],
                                            "releaseWindowId": selected["windowId"], "target": selected["target"],
                                            "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"]}}],
                     "auditExpected": {"parentOperationId": parent_id, "releaseWindowId": selected["windowId"],
                                       "snapshotDigest": selected["snapshotDigest"], "target": selected["target"],
+                                      "readinessDigest": selected["readinessDigest"],
                                       "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"]}},
                 return_context=True,
             )
@@ -674,14 +733,19 @@ class AuthorityService:
             if child_outcome is None or child_row["state"] not in {"succeeded", "failed"}:
                 return
             state = "succeeded" if child_outcome.get("ok") is True else "failed"
+            child_value = child_outcome.get("data") if type(child_outcome) is dict else None
+            child_result = child_value.get("value") if type(child_value) is dict else None
+            child_request = json.loads(child_row["request_json"])
+            expected_head = child_request.get("expected", {}).get("expectedObjectId")
+            candidates = child_result.get("candidates") if type(child_result) is dict else None
+            actual_head = child_result.get("staging_head") if type(child_result) is dict else None
             outcome = {"ok": state == "succeeded", "data": {
                 "candidateOperationId": child_row["id"], "candidateOutcome": child_outcome,
-                "candidateCreated": bool(child_outcome.get("ok") is True and
-                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") in {"ok", "pending"}),
-                "targetAdvanced": bool(child_outcome.get("ok") is True and
-                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") == "ok"),
-                "followupNeeded": bool(child_outcome.get("ok") is True and
-                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") == "pending"),
+                "candidateCreated": bool(child_outcome.get("ok") is True and candidates),
+                "targetAdvanced": bool(child_outcome.get("ok") is True and type(actual_head) is str
+                                        and actual_head != expected_head),
+                "followupNeeded": bool(child_outcome.get("ok") is True and type(child_value) is dict
+                                        and child_value.get("status") == "pending"),
                 "stagedBy": child_row["principal_id"],
             }} if state == "succeeded" else {"ok": False, "error": child_outcome.get("error")}
             _, encoded = operations._canonical(outcome, operations.MAX_TERMINAL_BYTES)
@@ -706,14 +770,27 @@ class AuthorityService:
                              outcome="succeeded" if state == "succeeded" else "failed")
 
     def _drain_parent_response(self, parent_id, holds):
-        handle = self.operations.get(parent_id)
-        if handle is None:
+        row = self.context.store.connection.execute("SELECT state, terminal_json FROM operations WHERE id = ?", (parent_id,)).fetchone()
+        if row is None:
             return _failure("parked_conflict")
-        if handle["state"] == "failed" and handle["terminalOutcome"]:
-            error = handle["terminalOutcome"].get("error")
+        terminal = json.loads(row["terminal_json"]) if row["terminal_json"] else None
+        if row["state"] == "failed" and terminal:
+            error = terminal.get("error")
             return Response(False, error=from_stored(error),
-                            operation_handle=handle)
-        return Response(True, {"parentOperation": handle, "readiness": holds}, operation_handle=handle)
+                            )
+        if row["state"] != "succeeded" or not terminal:
+            return _failure("parked_conflict", details={"reason": "parent_outcome_not_terminal"})
+        data = terminal.get("data") if type(terminal.get("data")) is dict else {}
+        return Response(True, {
+            "operationId": parent_id,
+            "state": row["state"],
+            "candidateOperationId": data.get("candidateOperationId"),
+            "candidateCreated": data.get("candidateCreated", False),
+            "targetAdvanced": data.get("targetAdvanced", False),
+            "followupNeeded": data.get("followupNeeded", False),
+            "stagedBy": data.get("stagedBy"),
+            "readiness": holds,
+        })
 
     def _admit_operation_dispatch(self, connection, row, request_value, audit_context):
         if row["method"] != "candidate.stage":

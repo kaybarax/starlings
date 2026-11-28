@@ -62,6 +62,11 @@ def refs(batch):
     }
 
 
+def unique_parents(parents):
+    """Keep Git's first-parent order while removing repeated object IDs."""
+    return tuple(dict.fromkeys(parents))
+
+
 class Context:
     def __init__(self, state_dir, directory, clock=None, hook=None, create=True):
         directory = Path(directory).resolve(strict=True)
@@ -684,10 +689,10 @@ def build(mirror, old, tips, lanes, batch, date, identity=None):
         tree, conflicts = gitops.merge(mirror, current, tip)
         if conflicts:
             return None, None, {"lane": lane, "paths": conflicts}
-        if len(tips) > 1:
-            current = gitops.commit_tree(mirror, tree, (current, tip), f"starlings: intermediate {batch} {lane}", date, identity)
+        if len(tips) > 1 and tip != current:
+            current = gitops.commit_tree(mirror, tree, unique_parents((current, tip)), f"starlings: intermediate {batch} {lane}", date, identity)
     message = f"starlings: stage {batch} lanes {', '.join(lanes)}\n\n" + "".join(f"Lane-{lane}: {tip}\n" for lane, tip in zip(lanes, tips))
-    return gitops.commit_tree(mirror, tree, (old, *tips), message, date, identity), tree, None
+    return gitops.commit_tree(mirror, tree, unique_parents((old, *tips)), message, date, identity), tree, None
 
 
 def finalize(tx, batch, candidate_id, names):
@@ -746,7 +751,7 @@ def apply_resolution(ctx, b, old, tips, names, resolution, review, result):
         raise Failure("blocked", "undeclared-dependency", "staging resolution " + undeclared_reason(hidden) + "; nothing was written", result)
     tree = gitops.tree_of(mirror, resolution)
     message = f"starlings: stage {b['name']} lanes {', '.join(names)} with reviewed resolution\n\nResolution: {resolution}\nReview: {review}\n" + "".join(f"Lane-{lane}: {tip}\n" for lane, tip in zip(names, tips))
-    return gitops.commit_tree(mirror, tree, (old, *tips), message, b["created"], batch_identity(b)), tree
+    return gitops.commit_tree(mirror, tree, unique_parents((old, *tips)), message, b["created"], batch_identity(b)), tree
 
 
 def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
@@ -891,6 +896,9 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             already = [name for name, tip in zip(names, tips) if tip != b["base"] and gitops.is_ancestor(mirror, tip, old)]
             if already:
                 raise Failure("blocked", "already-landed", f"frozen tips of lanes {', '.join(already)} are already contained in {target} without a recorded landing; nothing was written", result)
+            if all(tip == b["base"] == old for tip in tips):
+                result.setdefault("no_op_lanes", []).extend(names)
+                continue
             commit, tree, conflict = build(mirror, old, tips, names, batch, b["created"], batch_identity(b))
             if conflict and resolution is None:
                 result["conflict"] = conflict
@@ -900,7 +908,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                 commit, tree = apply_resolution(ctx, b, old, tips, names, resolution, review, result)
             elif resolution is not None:
                 raise invalid(f"lanes {', '.join(names)} merge cleanly onto {target}; --resolution does not apply")
-            candidate = Candidate(b["project"], str(authority), target, old, (old, *tips), tree, commit)
+            candidate = Candidate(b["project"], str(authority), target, old, unique_parents((old, *tips)), tree, commit)
             members, resolutions = entries(c, batch, names)
             if conflict:
                 resolutions = (*resolutions, ("@stage", ",".join(names), resolution, review))
