@@ -1013,7 +1013,7 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     if record.get("kind") == "approval-plan":
         raise Failure("blocked", "no-ci-plan", "this plan authorizes through recorded approvals only and has no CI checks or quality receipt")
     try:
-        plan_model, candidate_record, policy, context_valid = validate_stored_plan(plan_row)
+        plan_model, candidate_record, policy, context_valid = validate_stored_plan(plan_row, c)
     except (KeyError, TypeError, ValueError) as exc:
         raise Failure("invalid", "invalid", f"stored plan record is invalid: {exc}") from exc
     if policy.get("port") is not None and plan_model.schema not in (3, 5):
