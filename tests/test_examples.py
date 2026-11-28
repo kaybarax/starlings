@@ -89,6 +89,44 @@ class ExamplesInitTests(unittest.TestCase):
 
 
 class QualificationSpecTests(unittest.TestCase):
+    def test_seed_project_initializes_only_fresh_tool_owned_service_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = qualification.Driver(Path(tmp) / "driver", "release-only", ("work",), {})
+            qualification.seed_project(driver)
+
+            service_record = driver.state / "starlings-service.json"
+            original = service_record.read_bytes()
+            record = json.loads(original)
+            self.assertEqual(record, {
+                "schema": 1,
+                "authority": str(driver.authority.resolve()),
+                "deploymentMode": "cooperative",
+                "modeGeneration": "tool-owned-driver-v1",
+            })
+            self.assertEqual(service_record.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(driver.state.stat().st_mode & 0o077, 0)
+
+            with self.assertRaisesRegex(RuntimeError, "refusing to adopt or replace"):
+                qualification.initialize_tool_owned_service(driver)
+            self.assertEqual(service_record.read_bytes(), original)
+
+    def test_seed_project_refuses_existing_operator_service_record_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = qualification.Driver(Path(tmp) / "driver", "release-only", ("work",), {})
+            driver.root.mkdir()
+            driver.state.mkdir(mode=0o700)
+            service_record = driver.state / "starlings-service.json"
+            service_record.write_text("operator-owned bytes\n", encoding="utf-8")
+            service_record.chmod(0o600)
+            original = service_record.read_bytes()
+
+            with self.assertRaisesRegex(RuntimeError, "refusing to adopt or replace"):
+                qualification.seed_project(driver)
+
+            self.assertEqual(service_record.read_bytes(), original)
+            self.assertFalse(driver.project.exists())
+            self.assertFalse(driver.authority.exists())
+
     def test_qualification_shape(self):
         spec = qualification.qualification_spec()
         self.assertEqual(sorted(spec), ["alpha", "beta", "delta", "gamma"])

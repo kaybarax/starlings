@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import sys
 import time
@@ -68,6 +69,73 @@ def git(cwd, *args, check=True):
     if check and proc.returncode:
         raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
     return proc
+
+
+def _fresh_tool_owned_state(driver):
+    state = Path(driver.state)
+    try:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_info = state.lstat()
+    except OSError as exc:
+        raise RuntimeError("cannot prepare private qualification state") from exc
+    if (not stat.S_ISDIR(state_info.st_mode) or stat.S_ISLNK(state_info.st_mode)
+            or state_info.st_uid != os.geteuid() or stat.S_IMODE(state_info.st_mode) & 0o077):
+        raise RuntimeError("qualification state must be a private directory owned by this process")
+    if any(state.iterdir()):
+        raise RuntimeError("refusing to adopt or replace existing qualification state or service configuration")
+    return state
+
+
+def initialize_tool_owned_service(driver):
+    """Bind a freshly created fictional authority to the local cooperative port.
+
+    This setup path is only for the disposable authority that this driver just
+    created. It never adopts or replaces an existing operator state/config.
+    """
+    state = _fresh_tool_owned_state(driver)
+    config = state / "starlings-service.json"
+
+    root = Path(driver.root).resolve(strict=True)
+    authority = Path(driver.authority).resolve(strict=True)
+    if authority != root / "authority.git":
+        raise RuntimeError("qualification service configuration must bind the driver's own authority")
+    authority_info = authority.lstat()
+    if (not stat.S_ISDIR(authority_info.st_mode) or stat.S_ISLNK(authority_info.st_mode)
+            or authority_info.st_uid != os.geteuid() or not gitops.is_bare(authority)):
+        raise RuntimeError("qualification authority must be a local bare repository owned by this process")
+
+    record = {
+        "schema": 1,
+        "authority": str(authority),
+        "deploymentMode": "cooperative",
+        "modeGeneration": "tool-owned-driver-v1",
+    }
+    raw = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(config, flags, 0o600)
+    except OSError as exc:
+        raise RuntimeError("refusing to replace an existing qualification service configuration") from exc
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1):
+            raise RuntimeError("qualification service configuration was not created as a private file")
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            config.unlink()
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    return record
 
 
 def machine_profile():
@@ -627,6 +695,9 @@ def markdown(index):
 
 
 def seed_project(driver):
+    _fresh_tool_owned_state(driver)
+    if driver.authority.exists() or driver.authority.is_symlink():
+        raise RuntimeError("refusing to reuse an existing qualification authority")
     started = time.monotonic()
     argv = [*starlings_argv(), "examples", "init", str(driver.project), "--preset", driver.preset, "--with-qualification", "--json"]
     proc = subprocess.run(argv, capture_output=True, text=True, env=child_env(), timeout=120, check=False)
@@ -639,6 +710,7 @@ def seed_project(driver):
     driver.authority.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     git(None, "init", "--quiet", "--bare", str(driver.authority))
     git(driver.project, "push", "--quiet", str(driver.authority), "HEAD:refs/heads/dev", "HEAD:refs/heads/main")
+    initialize_tool_owned_service(driver)
     driver.mark("seed", started)
 
 
