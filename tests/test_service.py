@@ -78,6 +78,42 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(result.error.code, "stale_candidate")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
 
+    def test_supersedes_rejects_nonstring_values_before_domain_owner_call(self):
+        head = self.fixture.head("dev")
+        for value in (7, True, [], {}):
+            with self.subTest(value=value):
+                result = self.client.call(
+                    Request(
+                        "policy.trust",
+                        {"commitId": head, "reviewRef": "review:malformed", "supersedes": value},
+                        {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                    )
+                )
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error.code, "invalid_request")
+                self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_valid_supersedes_string_reaches_existing_owner(self):
+        head = self.fixture.head("dev")
+        first = self.client.call(
+            Request(
+                "policy.trust",
+                {"commitId": head, "reviewRef": "review:policy-1"},
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            )
+        )
+        self.assertTrue(first.ok, first.error)
+        digest = first.data["value"]["digest"]
+        repeated = self.client.call(
+            Request(
+                "policy.trust",
+                {"commitId": head, "reviewRef": "review:policy-1", "supersedes": digest},
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            )
+        )
+        self.assertTrue(repeated.ok, repeated.error)
+        self.assertTrue(repeated.data["value"]["repeated"])
+
     def test_request_cannot_forge_actor_roles_or_mode(self):
         head = self.fixture.head("dev")
         result = self.client.call(

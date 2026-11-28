@@ -242,13 +242,16 @@ class AuthorityService:
         review = request.arguments["reviewRef"]
         if type(commit) is not str or type(review) is not str or not review.strip():
             return _failure("invalid_request", "commitId and reviewRef must be nonempty strings")
+        supersedes = request.arguments.get("supersedes")
+        if supersedes is not None and type(supersedes) is not str:
+            return _failure("invalid_request", "supersedes must be a string when provided")
         try:
             status, value = verifier.trust(
                 self.context,
                 self.authority,
                 commit,
                 review,
-                supersedes=request.arguments.get("supersedes"),
+                supersedes=supersedes,
             )
         except batches.Failure as exc:
             code = "policy_denied" if exc.status == "denied" else "invalid_request"
