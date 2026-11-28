@@ -1,0 +1,155 @@
+import unittest
+
+from fixtures import Fixture, policy_text
+from starlings import batches
+from starlings.service import (
+    AuthorityContext,
+    AuthorityService,
+    InProcessClient,
+    ModeConfiguration,
+    Request,
+    ServiceConfigurationError,
+)
+
+
+def cooperative_context(**kwargs):
+    mode = ModeConfiguration.bootstrap(
+        {
+            "deploymentMode": "cooperative",
+            "modeGeneration": "1",
+            "modeConfigurationDigest": "sha256:" + "a" * 64,
+        }
+    )
+    return AuthorityContext(mode, **kwargs)
+
+
+class AuthorityServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture(policy=policy_text())
+        self.addCleanup(self.fixture.close)
+        self.context = self.fixture.context()
+        self.addCleanup(self.context.close)
+        self.client = InProcessClient(
+            AuthorityService(self.context, cooperative_context(), self.fixture.authority)
+        )
+
+    def test_capabilities_only_advertise_implemented_service_surface(self):
+        result = self.client.call(Request("capabilities.get"))
+        self.assertTrue(result.ok)
+        self.assertEqual(result.data["serviceMode"], "cooperative")
+        self.assertEqual(
+            result.data["supportedMethods"],
+            ["capabilities.get", "policy.trust", "resource.list"],
+        )
+        self.assertIn("durable_operations", result.data["deferredFeatures"])
+        self.assertNotIn("provenance.baseline.set", result.data["supportedMethods"])
+
+    def test_resource_list_reads_current_owner_state(self):
+        batches.prepare(self.context, "batch1", ["lane1"], self.fixture.authority)
+        result = self.client.call(Request("resource.list", {"batch": "batch1", "resourceType": "lane"}))
+        self.assertTrue(result.ok)
+        self.assertEqual([row["lane"] for row in result.data["items"]], ["lane1"])
+
+    def test_policy_trust_delegates_once_to_verifier_with_exact_head_fence(self):
+        head = self.fixture.head("dev")
+        result = self.client.call(
+            Request(
+                "policy.trust",
+                {"commitId": head, "reviewRef": "review:policy-1"},
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            )
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.data["authorityResult"], "not_enforced_cooperative")
+        row = self.context.store.connection.execute("SELECT digest, review FROM trusted_policies").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["review"], "review:policy-1")
+
+    def test_stale_expected_head_fails_before_domain_owner_write(self):
+        head = self.fixture.head("dev")
+        result = self.client.call(
+            Request(
+                "policy.trust",
+                {"commitId": head, "reviewRef": "review:policy-1"},
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": "0" * 40},
+            )
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "stale_candidate")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_request_cannot_forge_actor_roles_or_mode(self):
+        head = self.fixture.head("dev")
+        result = self.client.call(
+            Request(
+                "policy.trust",
+                {
+                    "commitId": head,
+                    "reviewRef": "review:forged",
+                    "roles": ["root", "uid-0"],
+                    "deploymentMode": "enforced",
+                },
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            )
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "invalid_request")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_cooperative_uid_zero_check_is_record_only_and_not_claim_grantable(self):
+        context = AuthorityContext(
+            cooperative_context().mode,
+            roles=frozenset({"uid-0", "root"}),
+            local_state_owner=False,
+        )
+        service = AuthorityService(self.context, context, self.fixture.authority)
+        head = self.fixture.head("dev")
+        result = service.call(
+            Request(
+                "policy.trust",
+                {"commitId": head, "reviewRef": "review:policy-1"},
+                {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            )
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "policy_denied")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_unimplemented_protected_operations_fail_closed_before_writes(self):
+        for method in ("authority.mode.configure", "provenance.baseline.set", "release.open"):
+            with self.subTest(method=method):
+                result = self.client.call(Request(method))
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error.code, "unsupported")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_bootstrap_requires_explicit_new_mode_and_only_legacy_gets_default(self):
+        with self.assertRaises(ServiceConfigurationError):
+            ModeConfiguration.bootstrap(None)
+        legacy = ModeConfiguration.bootstrap(None, existing_legacy_schema1=True)
+        self.assertEqual(legacy.deployment_mode, "cooperative")
+        self.assertEqual(legacy.source, "legacy_compat_default")
+        with self.assertRaises(ServiceConfigurationError):
+            AuthorityContext(ModeConfiguration("cooperative", "", "bad", "untrusted"))
+        for value in (
+            {"deploymentMode": "oops", "modeGeneration": "1", "modeConfigurationDigest": "sha256:" + "a" * 64},
+            {"deploymentMode": "cooperative", "modeGeneration": "", "modeConfigurationDigest": "sha256:" + "a" * 64},
+            {"deploymentMode": "cooperative", "modeGeneration": "1", "modeConfigurationDigest": "bad"},
+        ):
+            with self.subTest(value=value), self.assertRaises(ServiceConfigurationError):
+                ModeConfiguration.bootstrap(value)
+
+    def test_enforced_instance_cannot_use_direct_in_process_entry(self):
+        mode = ModeConfiguration.bootstrap(
+            {
+                "deploymentMode": "enforced",
+                "modeGeneration": "2",
+                "modeConfigurationDigest": "sha256:" + "b" * 64,
+            }
+        )
+        with self.assertRaisesRegex(ServiceConfigurationError, "direct in-process entry is disabled"):
+            AuthorityService(self.context, AuthorityContext(mode), self.fixture.authority)
+
+
+if __name__ == "__main__":
+    unittest.main()

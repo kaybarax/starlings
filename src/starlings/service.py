@@ -1,0 +1,281 @@
+"""Provisional in-process authority service and cooperative client port.
+
+The request objects here are deliberately internal and typed.  They are not the
+wire API: version negotiation, operation handles, idempotency and audit events
+are later milestone work.  Domain effects stay in their existing owner modules.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from importlib.resources import files
+import json
+from pathlib import Path
+from typing import Mapping, Protocol
+
+from . import batches, gitops, verifier
+
+
+class ServiceConfigurationError(ValueError):
+    """Trusted authority startup configuration is missing or malformed."""
+
+
+@dataclass(frozen=True)
+class ModeConfiguration:
+    deployment_mode: str
+    generation: str
+    digest: str | None
+    source: str
+
+    @classmethod
+    def bootstrap(cls, value, *, existing_legacy_schema1=False):
+        """Resolve a mode without accepting request or client supplied values.
+
+        The legacy default is available only when the bootstrap caller has
+        established that this is an existing schema-1 installation.
+        """
+        if value is None:
+            if existing_legacy_schema1 is True:
+                return cls("cooperative", "legacy", None, "legacy_compat_default")
+            raise ServiceConfigurationError("deploymentMode is required for a new authority")
+        if type(value) is not dict or set(value) != {
+            "deploymentMode", "modeGeneration", "modeConfigurationDigest"
+        }:
+            raise ServiceConfigurationError("authority mode configuration has an invalid shape")
+        mode, generation, digest = (
+            value["deploymentMode"], value["modeGeneration"], value["modeConfigurationDigest"]
+        )
+        if mode not in ("cooperative", "enforced"):
+            raise ServiceConfigurationError("deploymentMode must be cooperative or enforced")
+        if type(generation) is not str or not generation.strip():
+            raise ServiceConfigurationError("modeGeneration must be a nonempty string")
+        if type(digest) is not str or not digest.startswith("sha256:") or len(digest) != 71:
+            raise ServiceConfigurationError("modeConfigurationDigest must be a SHA-256 digest")
+        if any(char not in "0123456789abcdef" for char in digest[7:]):
+            raise ServiceConfigurationError("modeConfigurationDigest must be a SHA-256 digest")
+        return cls(mode, generation, digest, "trusted_startup_configuration")
+
+
+@dataclass(frozen=True)
+class AuthorityContext:
+    """Server-created identity and immutable mode for one service instance.
+
+    ``roles`` and ``local_state_owner`` are trusted bootstrap inputs, not
+    request fields. Cooperative roles make no OS-level identity claim.
+    """
+
+    mode: ModeConfiguration
+    principal_id: str = "local-state-owner"
+    roles: frozenset[str] = field(default_factory=frozenset)
+    local_state_owner: bool = True
+
+    def __post_init__(self):
+        if not isinstance(self.mode, ModeConfiguration):
+            raise ServiceConfigurationError("authority context requires trusted mode configuration")
+        if self.mode.deployment_mode not in ("cooperative", "enforced"):
+            raise ServiceConfigurationError("invalid authority deployment mode")
+        if type(self.mode.generation) is not str or not self.mode.generation.strip():
+            raise ServiceConfigurationError("invalid authority mode generation")
+        if self.mode.source == "legacy_compat_default":
+            if self.mode.deployment_mode != "cooperative" or self.mode.digest is not None:
+                raise ServiceConfigurationError("invalid legacy cooperative mode configuration")
+        elif (
+            self.mode.source != "trusted_startup_configuration"
+            or type(self.mode.digest) is not str
+            or not self.mode.digest.startswith("sha256:")
+            or len(self.mode.digest) != 71
+            or any(char not in "0123456789abcdef" for char in self.mode.digest[7:])
+        ):
+            raise ServiceConfigurationError("invalid trusted authority mode configuration")
+        if type(self.principal_id) is not str or not self.principal_id.strip():
+            raise ServiceConfigurationError("principal id must be a nonempty string")
+        if type(self.roles) is not frozenset or any(type(role) is not str for role in self.roles):
+            raise ServiceConfigurationError("trusted roles must be a frozenset of strings")
+        if type(self.local_state_owner) is not bool:
+            raise ServiceConfigurationError("local state-owner context must be boolean")
+
+
+@dataclass(frozen=True)
+class Request:
+    method: str
+    arguments: Mapping[str, object] = field(default_factory=dict)
+    expected: Mapping[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ServiceError:
+    code: str
+    message: str
+    retryable: bool = False
+    remediation: str = "correct_request"
+
+
+@dataclass(frozen=True)
+class Response:
+    ok: bool
+    data: Mapping[str, object] | None = None
+    error: ServiceError | None = None
+
+
+class ClientPort(Protocol):
+    def call(self, request: Request) -> Response: ...
+
+
+def _protected_operations():
+    path = files("starlings").joinpath("schemas/protected-operations-v1.json")
+    matrix = json.loads(path.read_text(encoding="utf-8"))
+    result = {}
+    for entry in matrix["operations"]:
+        method = entry["method"]
+        if method in result:
+            raise RuntimeError(f"duplicate protected operation {method}")
+        result[method] = entry
+    return result
+
+
+_AUTHORITY_MATRIX = _protected_operations()
+
+
+def _failure(code, message, remediation="correct_request"):
+    return Response(False, error=ServiceError(code, message, False, remediation))
+
+
+class AuthorityService:
+    """Dispatch a deliberately small supported surface to existing owners."""
+
+    def __init__(self, context, authority_context: AuthorityContext, authority=None):
+        self.context = context
+        self.authority_context = authority_context
+        self.authority = Path(authority).resolve(strict=True) if authority is not None else None
+        if authority_context.mode.deployment_mode != "cooperative":
+            raise ServiceConfigurationError(
+                "direct in-process entry is disabled for an enforced authority"
+            )
+
+    @property
+    def supported_methods(self):
+        return frozenset({"capabilities.get", "resource.list", "policy.trust"})
+
+    def capabilities(self):
+        mode = self.authority_context.mode
+        return {
+            "serviceMode": mode.deployment_mode,
+            "modeGeneration": mode.generation,
+            "modeConfigurationDigest": mode.digest,
+            "modeSource": mode.source,
+            "capabilityIds": ["authority.service.in_process.v1"],
+            "supportedMethods": sorted(self.supported_methods),
+            "deferredFeatures": [
+                "durable_operations", "idempotency", "audit_events", "release_windows",
+                "socket_transport", "mcp_adapter"
+            ],
+        }
+
+    def _authorize(self, method):
+        entry = _AUTHORITY_MATRIX.get(method)
+        if entry is None:
+            return None, ServiceError("unsupported", f"method {method!r} is not in the protected-operation matrix")
+        authority = entry["authority"]
+        mode = self.authority_context.mode.deployment_mode
+        if authority == "uid-0":
+            if mode == "cooperative" and self.authority_context.local_state_owner:
+                return "not_enforced_cooperative", None
+            return None, ServiceError("policy_denied", "uid-0 authority is not available in this context", False, "review_policy_or_request_approval")
+        if authority not in self.authority_context.roles:
+            return None, ServiceError("policy_denied", f"trusted service context lacks required authority {authority!r}", False, "review_policy_or_request_approval")
+        return "authorized_cooperative", None
+
+    @staticmethod
+    def _validate_request(request):
+        if not isinstance(request, Request):
+            return "request must be a typed Request"
+        if type(request.method) is not str or not request.method:
+            return "method must be a nonempty string"
+        if type(request.arguments) is not dict or type(request.expected) is not dict:
+            return "arguments and expected must be dictionaries"
+        forbidden = {"actorUid", "actor_uid", "uid", "roles", "principalId", "principal_id", "deploymentMode", "mode"}
+        if forbidden.intersection(request.arguments) or forbidden.intersection(request.expected):
+            return "caller identity and service mode are not request fields"
+        return None
+
+    def call(self, request: Request) -> Response:
+        if isinstance(request, Request) and request.method == "authority.mode.configure":
+            return _failure("unsupported", "authority.mode.configure is unavailable in cooperative mode")
+        invalid = self._validate_request(request)
+        if invalid:
+            return _failure("invalid_request", invalid)
+        if request.method not in self.supported_methods:
+            return _failure("unsupported", f"method {request.method!r} is not implemented")
+        if request.method == "capabilities.get":
+            if request.arguments or request.expected:
+                return _failure("invalid_request", "capabilities.get takes no arguments or fence")
+            return Response(True, self.capabilities())
+        if request.method == "resource.list":
+            return self._list_resources(request)
+        authority_result, denial = self._authorize(request.method)
+        if denial:
+            return Response(False, error=denial)
+        if request.method == "policy.trust":
+            return self._trust(request, authority_result)
+        return _failure("unsupported", f"method {request.method!r} is not implemented")
+
+    def _trust(self, request, authority_result):
+        allowed = {"commitId", "reviewRef", "supersedes"}
+        if set(request.arguments) - allowed or not {"commitId", "reviewRef"}.issubset(request.arguments):
+            return _failure("invalid_request", "policy.trust arguments have an invalid shape")
+        if set(request.expected) != {"expectedRef", "expectedObjectId"}:
+            return _failure("invalid_request", "policy.trust requires an exact expected ref and object id")
+        if self.authority is None:
+            return _failure("unsupported", "policy.trust has no authority bound to this service")
+        ref, expected_head = request.expected["expectedRef"], request.expected["expectedObjectId"]
+        if type(ref) is not str or not ref.startswith("refs/heads/"):
+            return _failure("invalid_request", "expectedRef must name a branch")
+        if type(expected_head) is not str or len(expected_head) not in (40, 64) or any(c not in "0123456789abcdef" for c in expected_head):
+            return _failure("invalid_request", "expectedObjectId must be a complete Git object id")
+        try:
+            observed = gitops.ref_value(self.authority, ref)
+        except (ValueError, OSError):
+            return _failure("invalid_request", "expected ref could not be read")
+        if observed != expected_head:
+            return _failure("stale_candidate", "expected authority ref head is stale", "refresh_candidate_and_replan")
+        commit = request.arguments["commitId"]
+        review = request.arguments["reviewRef"]
+        if type(commit) is not str or type(review) is not str or not review.strip():
+            return _failure("invalid_request", "commitId and reviewRef must be nonempty strings")
+        try:
+            status, value = verifier.trust(
+                self.context,
+                self.authority,
+                commit,
+                review,
+                supersedes=request.arguments.get("supersedes"),
+            )
+        except batches.Failure as exc:
+            code = "policy_denied" if exc.status == "denied" else "invalid_request"
+            return _failure(code, "policy.trust was rejected by the policy owner")
+        return Response(True, {"status": status, "value": value, "authorityResult": authority_result})
+
+    def _list_resources(self, request):
+        if set(request.arguments) != {"batch", "resourceType"} or request.expected:
+            return _failure("invalid_request", "resource.list requires batch and resourceType")
+        batch, resource_type = request.arguments["batch"], request.arguments["resourceType"]
+        if type(batch) is not str or not batch:
+            return _failure("invalid_request", "batch must be a nonempty string")
+        if resource_type not in ("lane", "assignment", "candidate"):
+            return _failure("unsupported", f"resource type {resource_type!r} is not supported")
+        try:
+            status, data = batches.status(self.context, batch)
+        except batches.Failure:
+            return _failure("invalid_request", "resource query was rejected by the current owner")
+        keys = {"lane": "lanes", "assignment": "tasks", "candidate": "candidates"}
+        return Response(True, {"resourceType": resource_type, "items": data[keys[resource_type]]})
+
+
+class InProcessClient:
+    """Cooperative client-port implementation for the same service object."""
+
+    def __init__(self, service: AuthorityService):
+        self._service = service
+
+    def call(self, request: Request) -> Response:
+        return self._service.call(request)
