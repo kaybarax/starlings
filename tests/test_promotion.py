@@ -771,6 +771,18 @@ class PromotionCLITests(PromotionCase):
         self.staged(f)
         plan, run = self.release(f)
         pid, rid = plan["plan_id"], run["receipt_id"]
+        # This recovery CLI scenario exercises protected promotion/recovery.
+        # Give its fictional fixture an explicit cooperative role record
+        # rather than relying on the restricted schema-1 compatibility role.
+        service_record = f.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(f.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "promotion-cli-test-v1",
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         code, blocked = self.cli(f, "promote", pid, "--receipt", rid)
         self.assertEqual((code, blocked["error"]["code"]), (5, "approval-required"))
         self.assertEqual(self.cli(f, "approve", pid, "--by", "alice", "--expires-in", "10")[0], 2)

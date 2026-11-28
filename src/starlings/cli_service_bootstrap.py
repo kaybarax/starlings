@@ -9,6 +9,7 @@ and are deliberately rejected by this in-process factory.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -19,12 +20,20 @@ import threading
 from types import SimpleNamespace
 
 from . import batches, gitops, migrations, store as store_module
+from .cooperative_bootstrap import (
+    COOPERATIVE_ROLE_VOCABULARY,
+    PRINCIPAL_ID,
+    StartupBundle,
+    activate_configured_role_snapshot,
+    activate_legacy_owner_bridge,
+)
 from .service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration
 from .store import MIGRATION_NAMES, SCHEMA_VERSION
 
 
 CONFIG_NAME = "starlings-service.json"
-_CONFIG_FIELDS = {"schema", "authority", "deploymentMode", "modeGeneration"}
+_CONFIG_FIELDS_V1 = {"schema", "authority", "deploymentMode", "modeGeneration"}
+_CONFIG_FIELDS_V2 = _CONFIG_FIELDS_V1 | {"cooperativeRoles"}
 _MAX_CONFIG_BYTES = 64 * 1024
 
 
@@ -160,11 +169,20 @@ def _read_config(path):
 
 
 def _configuration(state_dir, version, ledger):
+    """Compatibility pair backed by the complete immutable startup snapshot."""
+    bundle = _startup_bundle(state_dir, version, ledger)
+    return bundle.mode, bundle.authority
+
+
+def _startup_bundle(state_dir, version, ledger):
     path = Path(state_dir) / CONFIG_NAME
     if path.exists() or path.is_symlink():
         value = _read_config(path)
-        if (type(value) is not dict or set(value) != _CONFIG_FIELDS
-                or type(value.get("schema")) is not int or value["schema"] != 1):
+        if type(value) is not dict or type(value.get("schema")) is not int:
+            _fail()
+        schema = value["schema"]
+        fields = _CONFIG_FIELDS_V1 if schema == 1 else _CONFIG_FIELDS_V2 if schema == 2 else None
+        if fields is None or set(value) != fields:
             _fail()
         authority = value.get("authority")
         generation = value.get("modeGeneration")
@@ -178,23 +196,50 @@ def _configuration(state_dir, version, ledger):
         if mode != "cooperative":
             _fail("enforced authority requires the authenticated local service connector")
         digest = "sha256:" + hashlib.sha256(_canonical(value)).hexdigest()
-        return ModeConfiguration.bootstrap({
+        mode_configuration = ModeConfiguration.bootstrap({
             "deploymentMode": mode,
             "modeGeneration": generation,
             "modeConfigurationDigest": digest,
-        }), _authority_path(Path(authority))
+        })
+        roles = frozenset({"policy_role"})
+        if schema == 2:
+            raw_roles = value.get("cooperativeRoles")
+            if (type(raw_roles) is not list or any(type(role) is not str for role in raw_roles)
+                    or len(raw_roles) != len(set(raw_roles))
+                    or not set(raw_roles) <= COOPERATIVE_ROLE_VOCABULARY):
+                _fail("cooperative role configuration is invalid")
+            roles = frozenset(raw_roles)
+        return StartupBundle(
+            mode_configuration, _authority_path(Path(authority)), roles=roles,
+            configuration_schema=schema,
+        )
     if _legacy_02_proven(version, ledger):
-        return ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None
+        return StartupBundle(
+            ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None,
+            roles=frozenset({"policy_role"}),
+        )
     _fail("local service configuration is required for this authority")
 
 
 def _resource_authority_row(connection, command, resource_id):
     if command == "plan":
         row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
+    elif command == "promote":
+        row = connection.execute(
+            "SELECT p.authority AS plan_authority, b.authority AS batch_authority "
+            "FROM plans p JOIN batches b ON b.name=p.batch WHERE p.id=?",
+            (resource_id,),
+        ).fetchone()
+        if (row is None or type(row["plan_authority"]) is not str
+                or row["plan_authority"] != row["batch_authority"]):
+            _fail("the requested plan is not registered to one local authority")
+        row = {"authority": row["plan_authority"]}
     elif command == "run":
         row = connection.execute(
             "SELECT p.authority FROM plans p WHERE p.id=?", (resource_id,),
         ).fetchone()
+    elif command == "recover":
+        row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
     elif command == "cancel":
         row = connection.execute(
             "SELECT p.authority FROM runs r JOIN plans p ON p.id=r.plan_id WHERE r.id=?", (resource_id,),
@@ -235,7 +280,8 @@ def local_quality_client(args, command, resource_id):
         _fail("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
     database, schema_version, ledger = _private_state(state_dir)
-    mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+    startup = _startup_bundle(state_dir, schema_version, ledger)
+    configured_authority = startup.authority
     actual_authority = _readonly_resource_authority(database, command, resource_id)
     if configured_authority is not None and configured_authority != actual_authority:
         _fail("startup authority does not match the authority bound to this stored resource")
@@ -244,12 +290,27 @@ def local_quality_client(args, command, resource_id):
             context_authority = _resource_authority(context, command, resource_id)
             if context_authority != actual_authority:
                 _fail("startup authority does not match the authority bound to this stored resource")
+            if command == "check":
+                # Receipt evaluation is a role-free read. Its artifact/audit
+                # writes are ordinary result persistence, not grant intent.
+                startup = replace(startup, roles=frozenset())
+            elif startup.mode.source == "legacy_compat_default":
+                startup = activate_legacy_owner_bridge(
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                )
+            elif startup.configuration_schema == 2:
+                startup = activate_configured_role_snapshot(
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                    expected_bundle=startup,
+                )
             # The cooperative 0.2 owner could plan, run and verify its local
             # checks. This role means only the single OS state owner in the
             # cooperative model; no distinct approver or root persona is added.
             authority_context = AuthorityContext(
-                mode, principal_id="cooperative-local-owner",
-                roles=frozenset({"policy_role"}), local_state_owner=True,
+                startup.mode, principal_id=PRINCIPAL_ID,
+                roles=startup.roles, local_state_owner=True,
             )
             service = AuthorityService(context, authority_context, actual_authority)
             yield InProcessClient(service)
@@ -267,9 +328,52 @@ class _ReadOnlyStore:
         self._operation_lock = threading.RLock()
 
 
+def _inspection_resource_authority(connection, args):
+    """Derive a legacy inspection binding only from its stored resource row."""
+    kind = getattr(args, "resource_kind", None)
+    if kind == "operation":
+        row = connection.execute(
+            "SELECT * FROM operations WHERE id = ?", (getattr(args, "handle", None),),
+        ).fetchone()
+        if row is None:
+            _fail("the requested operation is not registered in this local state")
+        from . import service_inspection
+        service = SimpleNamespace(context=SimpleNamespace(store=_ReadOnlyStore(connection)))
+        authority = service_inspection._request_authority(service, row)
+    elif kind == "release-window":
+        window_id = getattr(args, "window_id", None)
+        active = getattr(args, "active", False)
+        target = getattr(args, "target", None)
+        if window_id is not None:
+            rows = connection.execute(
+                "SELECT DISTINCT authority FROM release_windows WHERE id = ?", (window_id,),
+            ).fetchall()
+        elif active and target is not None:
+            rows = connection.execute(
+                "SELECT DISTINCT authority FROM release_windows WHERE target = ? "
+                "AND state IN ('open','parked','closing','ambiguous') ORDER BY authority LIMIT 2",
+                (target,),
+            ).fetchall()
+        elif active:
+            rows = connection.execute(
+                "SELECT DISTINCT authority FROM release_windows "
+                "WHERE state IN ('open','parked','closing','ambiguous') ORDER BY authority LIMIT 2",
+            ).fetchall()
+        else:
+            _fail("a legacy release-window inspection needs a stored window selector")
+        if len(rows) > 1:
+            _fail("legacy inspection authority is ambiguous; use explicit startup configuration")
+        authority = rows[0]["authority"] if rows else None
+    else:
+        _fail("legacy inspection requires a stored operation or release-window selector")
+    if type(authority) is not str or not Path(authority).is_absolute():
+        _fail("the requested inspection resource is not registered in this local state")
+    return _authority_path(Path(authority))
+
+
 @contextmanager
 def local_inspection_client(args):
-    """Open an explicitly configured service client without writable state setup.
+    """Open a role-free inspection client without writable state setup.
 
     Inspection rejects old schemas rather than invoking migration or normal
     ``batches.Context`` setup, both of which can change files on read paths.
@@ -301,14 +405,15 @@ def local_inspection_client(args):
         )] if schema_version >= 7 else [])
         if schema_version != SCHEMA_VERSION:
             _fail("read-only inspection requires the current state schema; run the documented migration first")
-        mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+        startup = _startup_bundle(state_dir, schema_version, ledger)
+        configured_authority = startup.authority
         if configured_authority is None:
-            _fail("read-only inspection requires an explicit configured authority")
+            configured_authority = _inspection_resource_authority(connection, args)
         store = _ReadOnlyStore(connection)
         context = SimpleNamespace(store=store)
         authority_context = AuthorityContext(
-            mode, principal_id="cooperative-local-owner",
-            roles=frozenset({"policy_role"}), local_state_owner=True,
+            startup.mode, principal_id=PRINCIPAL_ID,
+            roles=frozenset(), local_state_owner=True,
         )
         service = AuthorityService(context, authority_context, configured_authority)
         yield InProcessClient(service)
