@@ -333,6 +333,19 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(set(trust["required"]), {"expectedRef", "expectedObjectId"})
         self.assertEqual(trust["properties"]["expectedObjectId"]["type"], ["string", "null"])
 
+    def test_recovery_fence_query_includes_one_exact_release_window_selector(self):
+        method = next(item for item in self.api["readOnlyMethods"]
+                      if item["method"] == "recovery.fence.get")
+        self.assertEqual(method["paramsSchema"], "RecoveryFenceQuery")
+        query = self.api["$defs"]["RecoveryFenceQuery"]
+        windows = [variant for variant in query["oneOf"]
+                   if variant.get("properties", {}).get("resourceType", {}).get("const") == "release-window"]
+        self.assertEqual(len(windows), 1)
+        self.assertFalse(windows[0]["additionalProperties"])
+        self.assertEqual(set(windows[0]["required"]), {"resourceType", "windowId"})
+        self.assertEqual(windows[0]["properties"]["windowId"]["pattern"],
+                         "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -355,6 +355,8 @@ def perform(args, json_output=False):
                 raise UsageError("recover requires BATCH unless --window is selected")
             if args.evidence_ref is not None:
                 raise UsageError("--evidence-ref is supported only with --window")
+            if args.lease_seconds is None:
+                args.lease_seconds = 600
         from . import cli_promotion_recovery
         return cli_promotion_recovery.perform(args)
     if args.command == "enqueue":

@@ -9,7 +9,7 @@ from __future__ import annotations
 import secrets
 
 from . import batches
-from .cli_service_bootstrap import BootstrapError, local_resource_client
+from .cli_service_bootstrap import local_resource_client
 from .contracts import RecoveryWindowFenceQuery
 from .service import Request
 

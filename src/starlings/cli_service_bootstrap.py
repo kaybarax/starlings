@@ -499,12 +499,12 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
                 startup = replace(startup, roles=frozenset())
             elif startup.mode.source == "legacy_compat_default":
                 startup = activate_legacy_owner_bridge(
-                    state_dir=state_dir, command=command_key, resource_id=resource_id,
+                    state_dir=state_dir, command=command, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                 )
             elif startup.configuration_schema == 2:
                 startup = activate_configured_role_snapshot(
-                    state_dir=state_dir, command=command_key, resource_id=resource_id,
+                    state_dir=state_dir, command=command, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                     expected_bundle=startup,
                 )
