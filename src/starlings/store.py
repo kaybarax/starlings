@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -123,9 +123,39 @@ CREATE TABLE IF NOT EXISTS audit_events(
 CREATE TRIGGER audit_events_no_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
 CREATE TRIGGER audit_events_no_delete BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
 """
+SCHEMA_V10 = SCHEMA
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS release_windows(
+    id TEXT PRIMARY KEY, authority TEXT NOT NULL, target TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE, correlation_id TEXT NOT NULL, request_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('open', 'parked', 'closing', 'closed', 'ambiguous')),
+    outcome TEXT CHECK(outcome IN ('success', 'failure', 'reconciled')),
+    evidence_json TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0),
+    opened REAL NOT NULL, updated REAL NOT NULL, closed REAL,
+    CHECK((state = 'closed' AND outcome IS NOT NULL AND closed IS NOT NULL) OR
+          (state != 'closed' AND outcome IS NULL AND closed IS NULL)));
+CREATE UNIQUE INDEX release_windows_one_active_authority_target
+ON release_windows(authority, target)
+WHERE state IN ('open', 'parked', 'closing', 'ambiguous');
+CREATE TABLE IF NOT EXISTS provenance_baselines(
+    record_id TEXT PRIMARY KEY, authority TEXT NOT NULL, target_ref TEXT NOT NULL,
+    baseline_head TEXT NOT NULL, record_json TEXT NOT NULL, created REAL NOT NULL,
+    UNIQUE(authority, target_ref, baseline_head));
+CREATE TABLE IF NOT EXISTS staged_candidate_provenance(
+    record_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, authority TEXT NOT NULL,
+    target_ref TEXT NOT NULL, base_head TEXT NOT NULL, candidate_commit TEXT NOT NULL,
+    first_parent TEXT NOT NULL, parents_json TEXT NOT NULL, candidate_record_json TEXT NOT NULL,
+    assembly_record_json TEXT NOT NULL, policy_digest TEXT, evidence_refs_json TEXT NOT NULL,
+    created REAL NOT NULL, UNIQUE(authority, target_ref, candidate_id));
+CREATE TRIGGER provenance_baselines_no_update BEFORE UPDATE ON provenance_baselines BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
+CREATE TRIGGER provenance_baselines_no_delete BEFORE DELETE ON provenance_baselines BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
+CREATE TRIGGER staged_candidate_provenance_no_update BEFORE UPDATE ON staged_candidate_provenance BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
+CREATE TRIGGER staged_candidate_provenance_no_delete BEFORE DELETE ON staged_candidate_provenance BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
+SCHEMA_TABLES_V10 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V10))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -136,8 +166,9 @@ MIGRATION_NAMES = {
     7: "create-durable-operations",
     8: "add-operation-idempotency-keys",
     9: "add-audit-events",
+    10: "add-release-windows-and-provenance",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-10"
+INITIAL_SCHEMA_NAME = "initialize-schema-11"
 
 
 class LeaseHeld(RuntimeError):
@@ -219,7 +250,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -257,6 +288,13 @@ def _validate_current_table_shape(connection, version):
         "audit_events_no_update": "create trigger audit_events_no_update before update on audit_events begin select raise(abort, 'audit events are append-only'); end",
         "audit_events_no_delete": "create trigger audit_events_no_delete before delete on audit_events begin select raise(abort, 'audit events are append-only'); end",
     }
+    if version >= 11:
+        allowed_triggers.update({
+            "provenance_baselines_no_update": "create trigger provenance_baselines_no_update before update on provenance_baselines begin select raise(abort, 'provenance records are immutable'); end",
+            "provenance_baselines_no_delete": "create trigger provenance_baselines_no_delete before delete on provenance_baselines begin select raise(abort, 'provenance records are immutable'); end",
+            "staged_candidate_provenance_no_update": "create trigger staged_candidate_provenance_no_update before update on staged_candidate_provenance begin select raise(abort, 'provenance records are immutable'); end",
+            "staged_candidate_provenance_no_delete": "create trigger staged_candidate_provenance_no_delete before delete on staged_candidate_provenance begin select raise(abort, 'provenance records are immutable'); end",
+        })
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
 
@@ -308,6 +346,18 @@ def _migration_step(connection, version, migration_start=None):
             if statement.strip().startswith(("CREATE TABLE IF NOT EXISTS audit_events", "CREATE TRIGGER audit_events_")):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (10, ?)", (MIGRATION_NAMES[9],))
+    elif version == 10:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith((
+                "CREATE TABLE IF NOT EXISTS release_windows",
+                "CREATE UNIQUE INDEX release_windows_one_active_authority_target",
+                "CREATE TABLE IF NOT EXISTS provenance_baselines",
+                "CREATE TABLE IF NOT EXISTS staged_candidate_provenance",
+                "CREATE TRIGGER provenance_",
+                "CREATE TRIGGER staged_candidate_provenance_",
+            )):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (11, ?)", (MIGRATION_NAMES[10],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -325,13 +375,15 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
             required.add("operations")
         if version >= 10:
             required.add("audit_events")
+        if version >= 11:
+            required.update({"release_windows", "provenance_baselines", "staged_candidate_provenance"})
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
@@ -347,6 +399,17 @@ def _validate_database(connection, allow_new=False):
             )
             if index is None or _normalize_table_sql(index["sql"]) != expected_index:
                 raise ValueError("state database idempotency key index is missing or malformed")
+        if version >= 11:
+            index = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'release_windows_one_active_authority_target'"
+            ).fetchone()
+            expected_index = _normalize_table_sql(
+                "CREATE UNIQUE INDEX release_windows_one_active_authority_target "
+                "ON release_windows(authority, target) "
+                "WHERE state IN ('open', 'parked', 'closing', 'ambiguous')"
+            )
+            if index is None or _normalize_table_sql(index["sql"]) != expected_index:
+                raise ValueError("state database active release-window index is missing or malformed")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")
@@ -375,7 +438,12 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 9
                 and entries[0]["name"] == "initialize-schema-9"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema10_init = (
+                versions == list(range(10, version + 1))
+                and entries[0]["version"] == 10
+                and entries[0]["name"] == "initialize-schema-10"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -383,6 +451,7 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-7" if legacy_schema7_init and entry["version"] == 7
                     else "initialize-schema-8" if legacy_schema8_init and entry["version"] == 8
                     else "initialize-schema-9" if legacy_schema9_init and entry["version"] == 9
+                    else "initialize-schema-10" if legacy_schema10_init and entry["version"] == 10
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries
