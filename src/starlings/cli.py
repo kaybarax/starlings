@@ -15,7 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
-from . import cli_client, cli_governance, cli_queue_window, cli_release
+from . import cli_client, cli_authority, cli_governance, cli_queue_window, cli_release
 from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -120,6 +120,25 @@ def parser():
     discard.add_argument("--force", action="store_true", help="also set aside a valid, publishable promotion of the current upstream heads")
     for command in (sync, publish, discard):
         command.add_argument("--authority", type=Path, help="absolute path to the local bare authority (default: authority.git in the state directory)")
+    provenance_cmd = commands.add_parser("provenance", help="review and record integration baseline or parked out-of-band history")
+    provenance_actions = provenance_cmd.add_subparsers(dest="action", required=True, parser_class=Parser)
+    baseline = provenance_actions.add_parser("baseline", help="select the current exact target head as a reviewed provenance baseline")
+    baseline.add_argument("--target-ref", required=True, help="fully qualified protected branch ref")
+    baseline.add_argument("--reason", required=True, help="review reason for selecting the baseline")
+    accept_history = provenance_actions.add_parser("accept-history", help="accept one exact parked external history edge after review")
+    accept_history.add_argument("--target-ref", required=True, help="fully qualified protected branch ref")
+    accept_history.add_argument("--park-id", required=True, help="exact provenance park identifier")
+    accept_history.add_argument("--source-direction", required=True, choices=("local", "upstream"))
+    accept_history.add_argument("--review", required=True, help="review reason for accepting the parked history")
+    accept_history.add_argument("--evidence-ref", action="append", default=[], help="review evidence reference (repeatable)")
+    weakening_cmd = commands.add_parser("test-weakening", help="approve or revoke one exact protected test-weakening grant")
+    weakening_actions = weakening_cmd.add_subparsers(dest="action", required=True, parser_class=Parser)
+    weakening_approve = weakening_actions.add_parser("approve", help="approve the weakening comparison linked to one plan")
+    weakening_approve.add_argument("plan_id")
+    weakening_approve.add_argument("--review", help="review reference for the grant")
+    weakening_approve.add_argument("--expires-in", type=int, default=86400, help="seconds until expiry (60..2592000)")
+    weakening_revoke = weakening_actions.add_parser("revoke", help="revoke one exact active weakening grant")
+    weakening_revoke.add_argument("grant_id")
     protect = authority.add_parser("protect", help="install the generated update/reference-transaction hook into a bare authority and record its digest")
     protect.add_argument("--authority", required=True, type=Path, help="absolute path to a local bare repository")
     check_intent = authority.add_parser("check-intent", help="hook callback: allow a protected ref update only with a matching journaled intent")
@@ -184,6 +203,9 @@ def parser():
     for command in (prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, policy, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, enqueue, diagnose_cmd, protect, check_intent, sync, publish, discard, release_cmd):
         command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR; default: ~/.local/state/starlings/projects/<project> for the starlings.toml in --directory)")
     for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, enqueue, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
+        command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
+    for command in (baseline, accept_history, weakening_approve, weakening_revoke):
+        command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR)")
         command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
     return result
 
@@ -335,6 +357,13 @@ def perform(args, json_output=False):
         return demo.run(args.directory, json_output)
     if args.command == "authority" and args.action == "check-intent":
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
+    if args.command == "authority" and args.action in {"sync", "publish", "discard"}:
+        return cli_authority.authority(args)
+    if args.command == "provenance":
+        return (cli_authority.provenance_baseline(args) if args.action == "baseline"
+                else cli_authority.provenance_accept_history(args))
+    if args.command == "test-weakening":
+        return cli_authority.weakening(args)
     if args.command in ("plan", "run", "cancel", "check"):
         return cli_client.perform(args)
     if args.command in ("stage", "approve", "revoke") or (args.command == "policy" and args.action == "trust"):
