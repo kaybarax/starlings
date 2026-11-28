@@ -310,7 +310,7 @@ class ReleaseFlowTests(ReleaseCase):
 
     def test_approval_only_release_cannot_replace_frozen_grant_after_target_lease(self):
         from test_promotion import Clock
-        from starlings import release_windows, store as store_module
+        from starlings import store as store_module
 
         m = self.make()
         m.clock = Clock(1_000_000_000)
