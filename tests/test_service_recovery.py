@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 import base64
 import json
 import subprocess
+import shutil
 
 from fixtures import Fixture, policy_text
-from starlings import batches, promotion, runner, service_recovery, verifier
+from starlings import batches, gitops, promotion, runner, service_recovery, verifier
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from test_promotion import PromotionCase, gated_policy
 import test_verifier as tv
@@ -229,7 +231,7 @@ class ServiceRecoveryOwnerTests(PromotionCase):
         artifact = result.data["resultArtifact"]
         self.assertEqual((artifact["kind"], artifact["resourceId"]), ("recovery.result", "b1"))
 
-    def test_dead_host_process_recovery_is_recorded_without_receipt(self):
+    def _client_with_dead_run(self):
         fixture = self.make(gated_policy())
         self.ready(fixture)
         self.staged(fixture)
@@ -264,22 +266,87 @@ class ServiceRecoveryOwnerTests(PromotionCase):
             }, fence.data, "recovery-dead-run-key-001")
             accepted = client.accept_operation(request)
             self.assertTrue(accepted.ok, accepted.error)
-            result = client.execute_operation(accepted.data["operation"]["id"])
-            self.assertTrue(result.ok, result.error)
-            run_action = next(item for item in result.data["actions"] if item["kind"] == "run")
-            self.assertTrue(run_action["groupsReaped"])
-            self.assertFalse(job.exists())
-            state = context.store.connection.execute(
-                "SELECT state,receipt_id FROM runs WHERE id=?", (run["run_id"],),
-            ).fetchone()
-            self.assertEqual((state["state"], state["receipt_id"]), ("interrupted", None))
-            self.assertEqual(context.store.connection.execute(
-                "SELECT COUNT(*) FROM run_processes WHERE run_id=?", (run["run_id"],),
-            ).fetchone()[0], 0)
-        finally:
+            return fixture, context, client, accepted, run["run_id"], worker, job
+        except BaseException:
             if worker.poll() is None:
                 worker.kill()
                 worker.wait(timeout=5)
+            raise
+
+    def test_job_cleanup_before_late_fence_failure_is_returned_as_truthful_partial_result(self):
+        fixture, context, client, accepted, run_id, worker, job = self._client_with_dead_run()
+        self.addCleanup(lambda: worker.kill() if worker.poll() is None else None)
+        real_rmtree = shutil.rmtree
+
+        def remove_job_then_drift(path, *args, **kwargs):
+            value = real_rmtree(path, *args, **kwargs)
+            if Path(path) == job:
+                with context.store.transaction() as connection:
+                    connection.execute("UPDATE runs SET reason='late unrelated drift' WHERE id=?", (run_id,))
+            return value
+
+        with patch("starlings.promotion.shutil.rmtree", side_effect=remove_job_then_drift):
+            result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.data["status"], "blocked")
+        self.assertFalse(job.exists())
+        run_action = next(item for item in result.data["actions"] if item["kind"] == "run")
+        self.assertEqual(run_action["state"], "running")
+        self.assertTrue(run_action["groupsReaped"])
+        self.assertEqual(run_action["removedJobs"], ["dead-child"])
+        self.assertNotIn(str(job), json.dumps(result.data))
+        page = client.call(Request("artifact.read", {"reference": result.data["resultArtifact"]}))
+        self.assertTrue(page.ok, page.error)
+        payload = json.loads(base64.b64decode(page.data["contentBase64"]))["payload"]["data"]
+        partial = next(item for item in payload["actions"] if item["kind"] == "run")
+        self.assertEqual(partial["state"], "running")
+        self.assertEqual(partial["removed_jobs"], ["dead-child"])
+        self.assertEqual(partial["released_leases"], [])
+        self.assertFalse(partial["run_worktree_root_removed"])
+        self.assertFalse(partial["mirror_pruned"])
+        state = context.store.connection.execute(
+            "SELECT state,receipt_id,reason FROM runs WHERE id=?", (run_id,),
+        ).fetchone()
+        self.assertEqual((state["state"], state["receipt_id"], state["reason"]),
+                         ("running", None, "late unrelated drift"))
+
+    def test_git_prune_failure_keeps_prior_cleanup_in_full_error_artifact(self):
+        fixture, context, client, accepted, run_id, worker, job = self._client_with_dead_run()
+        self.addCleanup(lambda: worker.kill() if worker.poll() is None else None)
+        owner_git = gitops.git
+
+        def fail_prune(repository, *args, **kwargs):
+            if tuple(args[:2]) == ("worktree", "prune"):
+                raise OSError("injected mirror prune failure")
+            return owner_git(repository, *args, **kwargs)
+
+        with patch("starlings.promotion.gitops.git", side_effect=fail_prune):
+            result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "parked_conflict")
+        details = result.error.details
+        self.assertIn("resultArtifact", details)
+        summary = next(item for item in details["result"]["actions"] if item["kind"] == "run")
+        self.assertEqual(summary["state"], "running")
+        self.assertEqual(list(summary["removedJobs"]), ["dead-child"])
+        self.assertTrue(summary["runWorktreeRootRemoved"])
+        self.assertFalse(summary["mirrorPruned"])
+        self.assertNotIn(str(job), str(details))
+        page = client.call(Request("artifact.read", {"reference": details["resultArtifact"]}))
+        self.assertTrue(page.ok, page.error)
+        payload = json.loads(base64.b64decode(page.data["contentBase64"]))["payload"]["data"]
+        partial = next(item for item in payload["actions"] if item["kind"] == "run")
+        self.assertEqual(partial["state"], "running")
+        self.assertEqual(partial["removed_jobs"], ["dead-child"])
+        self.assertEqual(partial["released_leases"], [])
+        self.assertTrue(partial["run_worktree_root_removed"])
+        self.assertFalse(partial["mirror_pruned"])
+        self.assertFalse(job.exists())
+        self.assertFalse((context.root / "worktrees" / "runs" / run_id).exists())
+        state = context.store.connection.execute(
+            "SELECT state,receipt_id FROM runs WHERE id=?", (run_id,),
+        ).fetchone()
+        self.assertEqual((state["state"], state["receipt_id"]), ("running", None))
 
 
     def test_real_journal_recovery_runs_under_service_guard(self):
