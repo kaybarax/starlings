@@ -92,6 +92,87 @@ class Plan(Record):
 
 
 @dataclass(frozen=True)
+class BoundPlan(Record):
+    """Schema-3 plan that pins the exact validated head check-port plan.
+
+    Schema 2 remains the content contract for existing and opaque-policy plans.
+    This separate record version is used only when a trusted [port] binding is
+    configured, so a run never has to regenerate the adapter plan.
+    """
+
+    candidate_id: str
+    policy_digest: str
+    gate: str
+    checks: tuple[str, ...]
+    executor: str
+    environment: str
+    selection: str
+    inputs_digest: str
+    check_port_run: dict
+    schema: ClassVar[int] = 3
+    kind: ClassVar[str] = "plan"
+
+    def __post_init__(self):
+        Plan(
+            self.candidate_id, self.policy_digest, self.gate, self.checks,
+            self.executor, self.environment, self.selection, self.inputs_digest,
+        )
+        value = self.check_port_run
+        required = {
+            "schema", "adapter_schema", "binding_fingerprint", "candidate_id",
+            "candidate_fingerprint", "base", "head", "head_plan", "count_ids",
+        }
+        if type(value) is not dict or set(value) != required:
+            raise ValueError("check_port_run: expected the closed schema-1 bound context")
+        if value["schema"] != 1 or value["adapter_schema"] != 1:
+            raise ValueError("check_port_run: unsupported context or adapter schema")
+        reference(value["candidate_id"], "candidate")
+        for field in ("binding_fingerprint", "candidate_fingerprint"):
+            digest(value[field], field)
+        if value["candidate_id"] != self.candidate_id or value["candidate_fingerprint"] != self.candidate_id.removeprefix("candidate:"):
+            raise ValueError("check_port_run: candidate context differs from plan")
+        for field in ("base", "head"):
+            digest(value[field], field, (40, 64))
+        if len(value["base"]) != len(value["head"]):
+            raise ValueError("check_port_run: base and head object ID formats differ")
+        ids = value["count_ids"]
+        if type(ids) is not list or any(type(item) is not str for item in ids) or len(set(ids)) != len(ids):
+            raise ValueError("check_port_run.count_ids: expected distinct IDs")
+        from . import check_adapter
+        try:
+            check_adapter.validate_plan(value["head_plan"], ids)
+        except check_adapter.ContractError as exc:
+            raise ValueError(f"check_port_run.head_plan: {exc}") from exc
+        head_plan = value["head_plan"]
+        expected = {
+            "candidate_id": value["candidate_id"],
+            "candidate_fingerprint": value["candidate_fingerprint"],
+            "binding_fingerprint": value["binding_fingerprint"],
+            "base": value["base"],
+            "head": value["head"],
+        }
+        if any(head_plan.get(key) != expected_value for key, expected_value in expected.items()):
+            raise ValueError("check_port_run.head_plan: context differs from the bound plan")
+
+
+def plan_from_dict(value):
+    """Load a canonical schema-2 or schema-3 plan without dropping fields."""
+    if type(value) is not dict or value.get("kind") != "plan":
+        raise ValueError("plan: unexpected kind")
+    schema = value.get("schema")
+    cls = {2: Plan, 3: BoundPlan}.get(schema)
+    if cls is None:
+        raise ValueError("plan: unsupported schema")
+    fields = {key: item for key, item in value.items() if key not in ("schema", "kind", "id")}
+    if "checks" in fields:
+        fields["checks"] = tuple(fields["checks"])
+    record = cls(**fields)
+    if value.get("id") != record.id or record.to_dict() != value:
+        raise ValueError("plan: content ID or canonical record does not match")
+    return record
+
+
+@dataclass(frozen=True)
 class ApprovalPlan(Record):
     """A no-CI plan that records an explicit approval-only gate decision.
 

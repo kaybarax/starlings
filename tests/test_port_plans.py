@@ -73,6 +73,9 @@ elif verb == "plan":
         counter.write_text(str(value))
         out["extensions"] = {{"sequence": value}}
     out["plan_fingerprint"] = hashlib.sha256(json.dumps(out,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+elif verb == "run":
+    selected = [{{"id": group["id"], "status": "passed", "evidence": {{"source": "fixture", "path": "../../ordinary-data"}}}} for group in groups if group["status"] == "selected"]
+    out = {{"schema":1,"kind":"check-port-evidence","status":"passed","candidate_id":option("--candidate-id"),"candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,"base":option("--base"),"head":option("--head"),"plan_fingerprint":option("--plan-fingerprint"),"checks":selected}}
 else: raise SystemExit(3)
 print(json.dumps(out,separators=(",",":")))
 '''
@@ -104,6 +107,11 @@ elif verb == "plan":
            "binding_fingerprint":binding_fp,"base":option("--base"),"head":option("--head"),
            "groups":[{"id":"unit","status":"selected","steps":steps,"counts":{"cases":len(cases)}}]}
     out["plan_fingerprint"] = hashlib.sha256(json.dumps(out,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+elif verb == "run":
+    out = {"schema":1,"kind":"check-port-evidence","status":"passed",
+           "candidate_id":option("--candidate-id"),"candidate_fingerprint":candidate_fp,
+           "binding_fingerprint":binding_fp,"base":option("--base"),"head":option("--head"),
+           "plan_fingerprint":option("--plan-fingerprint"),"checks":[{"id":"unit","status":"passed"}]}
 else:
     raise SystemExit(3)
 print(json.dumps(out,separators=(",",":")))
@@ -315,8 +323,10 @@ class PortPlanIntegrationTests(VerifierCase):
         self.assertIn("step_selection_changed", {change["kind"] for change in comparison["changes"]})
         self.assertEqual(len(result["protected_binding_fingerprint"]), 64)
         self.assertNotEqual(result["protected_binding_fingerprint"], result["candidate"]["id"].removeprefix("candidate:"))
-        # Port analysis is additive and does not alter the existing Plan v2 ID.
+        # Configured port plans pin the exact validated head inventory in v3.
         self.assertEqual(result["plan_id"], result["plan"]["id"])
+        self.assertEqual(result["plan"]["schema"], 3)
+        self.assertEqual(result["plan"]["check_port_run"]["head_plan"]["plan_fingerprint"], comparison["head_plan_fingerprint"])
         self.assertEqual(self.slot_leases(fixture), [])
 
     def test_detected_decrease_blocks_run_until_trusted_independent_service_approval(self):

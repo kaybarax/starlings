@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import tomllib
 
 from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
-from .contracts import ApprovalPlan, LANE_REF, Candidate, Evidence, Plan, Receipt
+from .contracts import ApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, plan_from_dict
 from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
 from .policy import PolicyError, parse, validate_port_binding
@@ -496,6 +497,10 @@ def compare_candidate_port(ctx, mirror, candidate, policy, binding_fingerprint, 
             return {**head_result, "base": base, "head": head}
         comparison = compare_port_plans(base_result["plan"], head_result["plan"], base_result["description"], head_result["description"])
         comparison.update({"base": base, "head": head, "base_invocations": base_result["invocations"], "head_invocations": head_result["invocations"]})
+        # The exact head plan is retained in the schema-3 Starlings Plan for
+        # its later run. It is not part of the weakening summary.
+        comparison["_head_plan"] = head_result["plan"]
+        comparison["_count_ids"] = [item["id"] for item in head_result["description"].get("counts", [])]
         return comparison
     finally:
         if not preserve_root:
@@ -719,7 +724,24 @@ def plan(ctx, batch, gate, candidate_id=None):
             port_comparison, authors,
         )
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
-    record = Plan(candidate.id, trusted["digest"], gate, tuple(checks), executor, config["environment"], selection, request_digest(inputs))
+    if policy.get("port") is None:
+        record = Plan(candidate.id, trusted["digest"], gate, tuple(checks), executor, config["environment"], selection, request_digest(inputs))
+    else:
+        port_run = {
+            "schema": 1,
+            "adapter_schema": check_adapter.SCHEMA,
+            "binding_fingerprint": protected_binding_fingerprint,
+            "candidate_id": candidate.id,
+            "candidate_fingerprint": candidate.id.removeprefix("candidate:"),
+            "base": candidate.base,
+            "head": candidate.commit,
+            "head_plan": port_comparison["_head_plan"],
+            "count_ids": port_comparison["_count_ids"],
+        }
+        record = BoundPlan(
+            candidate.id, trusted["digest"], gate, tuple(checks), executor,
+            config["environment"], selection, request_digest(inputs), port_run,
+        )
     with ctx.store.transaction() as tx:
         repeated = tx.execute("SELECT 1 FROM plans WHERE id = ?", (record.id,)).fetchone() is not None
         if not repeated:
@@ -739,7 +761,8 @@ def plan(ctx, batch, gate, candidate_id=None):
                 raise Failure("stale", "comparison-changed", "the deterministic comparison changed for an existing plan; plan was not rebound")
             tx.execute("INSERT OR IGNORE INTO plan_weakening_comparisons(plan_id,comparison_id) VALUES (?,?)", (record.id, weakening_record.id))
     weakening_detection = "unsupported" if policy.get("port") is None else port_comparison["status"]
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "weakening_comparison_id": weakening_record.id if weakening_record is not None else None, "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    public_port_comparison = {key: value for key, value in port_comparison.items() if not key.startswith("_")}
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "weakening_comparison_id": weakening_record.id if weakening_record is not None else None, "port_comparison": public_port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):
@@ -747,6 +770,36 @@ def normalize_target(value):
         return None
     check_text(value, "--target")
     return value if value.startswith("refs/") else "refs/heads/" + value
+
+
+def validate_stored_plan(plan_row):
+    """Load a stored plan without losing its versioned check-port context."""
+    value = json.loads(plan_row["record"])
+    model = plan_from_dict(value)
+    if model.id != plan_row["id"]:
+        raise ValueError("stored plan ID differs from its canonical record")
+    candidate = json.loads(plan_row["candidate"])
+    policy = json.loads(plan_row["policy"])
+    if model.candidate_id != candidate.get("id"):
+        raise ValueError("stored plan is bound to a different immutable candidate")
+    if model.schema == 3:
+        if policy.get("port") is None:
+            raise ValueError("schema-3 plan has no trusted [port] binding")
+        context = model.check_port_run
+        expected = {
+            "candidate_id": candidate.get("id"),
+            "candidate_fingerprint": str(candidate.get("id", "")).removeprefix("candidate:"),
+            "base": candidate.get("base") or candidate.get("commit"),
+            "head": candidate.get("commit"),
+            "binding_fingerprint": check_adapter.binding_fingerprint(policy["port"]),
+        }
+        if any(context.get(key) != item for key, item in expected.items()):
+            raise ValueError("stored check-port context differs from the immutable candidate or trusted binding")
+    elif policy.get("port") is not None:
+        # An older plan has no stored head adapter plan. It must never gain
+        # run linkage by regenerating candidate-controlled output at run time.
+        return model, candidate, policy, False
+    return model, candidate, policy, True
 
 
 def stored_weakening_comparison(connection, plan_id):
@@ -937,6 +990,31 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def bounded_file_bytes(path, limit):
+    """Read at most limit + 1 bytes from a regular, non-symlink file."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("retained evidence is not a regular file")
+        if metadata.st_size > limit:
+            raise ValueError("retained evidence exceeds its size bound")
+        chunks, remaining = [], limit + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        if len(content) > limit:
+            raise ValueError("retained evidence exceeds its size bound")
+        return content
+    finally:
+        os.close(descriptor)
+
+
 def safe_file(root, relative):
     path = Path(root) / relative
     if not relative.startswith(("logs/", "artifacts/")):
@@ -947,6 +1025,61 @@ def safe_file(root, relative):
         if current.is_symlink():
             return None
     return path if path.is_file() else None
+
+
+def check_port_receipt_reasons(ctx, plan_row, receipt_model, receipt_row, plan_model, rows, retained_port_bytes):
+    """Revalidate the exact inert adapter bytes bound through Evidence IDs."""
+    if plan_model.schema != 3:
+        return []
+    context = plan_model.check_port_run
+    run_id = receipt_row["run_id"]
+    stdout_name = f"logs/{run_id}/check-port.stdout"
+    accepted_name = f"logs/{run_id}/check-port.accepted.json"
+    digests = dict(receipt_model.artifacts)
+    reasons = []
+    if stdout_name not in digests or accepted_name not in digests:
+        return ["schema-3 plan receipt is missing its bound check-port run evidence"]
+    references = []
+    for item in rows:
+        manifest = json.loads(item["files"])
+        for name in (stdout_name, accepted_name):
+            if name in manifest:
+                references.append((name, item["check_id"], manifest[name]))
+    expected_check = plan_model.checks[0]
+    if len(references) != 2 or {(name, check_id) for name, check_id, _ in references} != {(stdout_name, expected_check), (accepted_name, expected_check)}:
+        reasons.append("check-port evidence is not bound to the first planned Evidence record")
+    for name, _, value in references:
+        if digests.get(name) != value:
+            reasons.append("check-port evidence digest differs between the receipt and Evidence manifest")
+    stdout_path = safe_file(ctx.root, stdout_name)
+    accepted_path = safe_file(ctx.root, accepted_name)
+    if stdout_path is None or accepted_path is None:
+        return reasons + ["bound check-port evidence file is missing or is a symlink"]
+    stdout_bytes = retained_port_bytes.get(stdout_name)
+    metadata_bytes = retained_port_bytes.get(accepted_name)
+    if type(stdout_bytes) is not bytes or type(metadata_bytes) is not bytes:
+        return reasons + ["bound check-port evidence exceeds its retained size bound or could not be read"]
+    if hashlib.sha256(stdout_bytes).hexdigest() != digests.get(stdout_name):
+        return reasons + ["bound check-port stdout differs from the receipt digest"]
+    if hashlib.sha256(metadata_bytes).hexdigest() != digests.get(accepted_name):
+        return reasons + ["bound check-port metadata differs from the receipt digest"]
+    try:
+        metadata = json.loads(metadata_bytes.decode("ascii"))
+        if type(metadata) is not dict or set(metadata) != {"schema", "kind", "exit_code", "stdout_sha256"}:
+            raise ValueError("accepted-run record has unknown or missing fields")
+        if metadata["schema"] != 1 or metadata["kind"] != "starlings-check-port-accepted-run":
+            raise ValueError("accepted-run record has an unsupported schema")
+        if type(metadata["exit_code"]) is not int or metadata["exit_code"] not in check_adapter.EXIT_STATUS:
+            raise ValueError("accepted-run record has an invalid child exit code")
+        if hashlib.sha256(stdout_bytes).hexdigest() != metadata["stdout_sha256"]:
+            raise ValueError("accepted-run stdout digest does not match retained bytes")
+        response = check_adapter.parse_response(stdout_bytes)
+        check_adapter.validate_run_exit(metadata["exit_code"], response, context["head_plan"], context["count_ids"])
+        if response["status"] != "passed" and receipt_model.outcome == "passed":
+            raise ValueError("non-passing check-port evidence cannot authorize a passed receipt")
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, check_adapter.ContractError) as exc:
+        reasons.append(f"bound check-port run evidence is invalid: {exc}")
+    return reasons
 
 
 def consumed_approvals(ctx, record):
@@ -1040,6 +1173,22 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
         return "invalid", {"receipt_id": receipt_id, "status": "invalid", "reasons": invalid_reasons}
     plan_record = json.loads(plan_row["record"])
     candidate = json.loads(plan_row["candidate"])
+    try:
+        plan_model, stored_candidate, stored_policy, _ = validate_stored_plan(plan_row)
+        if stored_candidate != candidate:
+            raise ValueError("plan candidate column differs from its canonical candidate")
+    except (KeyError, TypeError, ValueError) as exc:
+        invalid_reasons.append(f"stored plan record is malformed: {exc}")
+        plan_model, stored_policy = None, {}
+    legacy_configured_port = bool(stored_policy.get("port") is not None and plan_model is not None and plan_model.schema != 3)
+    if legacy_configured_port:
+        if historical:
+            historical_note = "legacy configured-port receipt has no run-evidence linkage; check-port qualification is not asserted"
+        else:
+            stale_reasons.append("legacy configured-port plan predates bound run evidence; replan before using this receipt")
+            historical_note = None
+    else:
+        historical_note = None
     current_fingerprint = None
     if not historical:
         try:
@@ -1058,10 +1207,24 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
     if record.target != expected:
         invalid_reasons.append(f"receipt target {record.target} is not the expected target {expected}")
     digests = dict(record.artifacts)
+    port_payloads = {}
+    if plan_model is not None and plan_model.schema == 3:
+        port_payloads = {
+            f"logs/{row['run_id']}/check-port.stdout": check_adapter.MAX_BYTES,
+            f"logs/{row['run_id']}/check-port.accepted.json": 4096,
+        }
     for path, value in record.artifacts:
         found = safe_file(ctx.root, path)
         if found is None:
             invalid_reasons.append(f"retained file is missing: {path}")
+        elif path in port_payloads:
+            try:
+                content = bounded_file_bytes(found, port_payloads[path])
+                port_payloads[path] = content
+                if hashlib.sha256(content).hexdigest() != value:
+                    invalid_reasons.append(f"retained file was modified: {path}")
+            except (OSError, ValueError) as exc:
+                invalid_reasons.append(f"retained file is invalid: {path}: {exc}")
         elif file_digest(found) != value:
             invalid_reasons.append(f"retained file was modified: {path}")
     rows = c.execute("SELECT * FROM evidence WHERE run_id = ? ORDER BY position", (row["run_id"],)).fetchall()
@@ -1076,12 +1239,15 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
                 invalid_reasons.append(f"evidence for {item['check_id']} does not match its content ID")
         if sorted(path for item in rows for path in json.loads(item["files"])) != sorted(digests):
             invalid_reasons.append("receipt binds files that no evidence lists")
+    if plan_model is not None and plan_model.schema == 3:
+        invalid_reasons += check_port_receipt_reasons(ctx, plan_row, record, row, plan_model, rows, port_payloads)
     if plan_record["executor"] == "github":
         invalid_reasons += hosted_reasons(ctx, plan_row, plan_record, candidate, rows)
     if historical:
         status = "invalid" if invalid_reasons else "failed" if record.outcome != "passed" else "evidence-valid"
         return status, {
-            "status": status, "outcome": record.outcome, "reasons": invalid_reasons, "authorizes": False,
+            "status": status, "outcome": record.outcome,
+            "reasons": invalid_reasons + ([historical_note] if historical_note else []), "authorizes": False,
         }
     consumed = consumed_approvals(ctx, record)
     dead = dead_approvals(c, record.plan_id, consumed, ctx.store.clock())
