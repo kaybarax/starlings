@@ -195,10 +195,49 @@ def _owner_result_unavailable(response, reason):
     )
 
 
-def _raise_promotion_owner_error(client, response, plan_id):
+def _request_handle(response, request):
+    """Return a durable operation handle bound to this exact request."""
+    from .operations import snapshot_request
+
+    try:
+        _, digest, _ = snapshot_request(request)
+    except (TypeError, ValueError):
+        return None
+    handle = _plain(response.operation_handle) if response.operation_handle is not None else None
+    if (type(handle) is not dict or type(handle.get("id")) is not str or not handle["id"]
+            or handle.get("method") != request.method
+            or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("requestDigest") != digest
+            or handle.get("state") not in {"accepted", "running", "parked", "succeeded", "failed"}):
+        return None
+    return handle
+
+
+def _terminal_matches(response, handle):
+    outcome = handle.get("terminalOutcome")
+    if type(outcome) is not dict or outcome.get("ok") is not response.ok:
+        return False
+    if response.ok:
+        return (handle["state"] == "succeeded" and set(outcome) == {"ok", "data"}
+                and type(outcome.get("data")) is dict
+                and outcome["data"] == _plain(response.data))
+    if handle["state"] != "failed" or set(outcome) != {"ok", "error"}:
+        return False
+    terminal_error = outcome["error"]
+    response_error = response.error
+    return (type(terminal_error) is dict and response_error is not None
+            and terminal_error.get("code") == response_error.code
+            and terminal_error.get("details") == (_plain(response_error.details) or {}))
+
+
+def _raise_promotion_owner_error(client, response, plan_id, *, handle):
     details = _plain(response.error.details) if response.error and response.error.details else {}
+    details = details if type(details) is dict else {}
     reference = details.get("resultArtifact")
     if reference is not None:
+        terminal_details = handle["terminalOutcome"]["error"].get("details", {})
+        if terminal_details.get("resultArtifact") != reference:
+            _owner_result_unavailable(response, "operation_handle_invalid")
         try:
             payload = _read_result(client, reference, kind="promotion.result", resource_id=plan_id)
         except batches.Failure as exc:
@@ -208,7 +247,9 @@ def _raise_promotion_owner_error(client, response, plan_id):
         owner_error = payload["error"]
         status, code, message = payload["status"], owner_error.get("code"), owner_error.get("message")
         if (status not in batches.EXIT or type(code) is not str or type(message) is not str
-                or set(owner_error) - {"code", "message"}):
+                or status == "ok" or set(owner_error) - {"code", "message"}
+                or details.get("ownerStatus") is not None and details.get("ownerStatus") != status
+                or details.get("ownerCode") is not None and details.get("ownerCode") != code):
             _owner_result_unavailable(response, "owner_error_profile_invalid")
         # Promotion's legacy owner profile stores the full owner data as the
         # artifact's data member; the error object carries status/code/message.
@@ -217,10 +258,14 @@ def _raise_promotion_owner_error(client, response, plan_id):
     _raise_service_error(response)
 
 
-def _raise_recovery_error(client, response, batch):
+def _raise_recovery_error(client, response, batch, *, handle):
     details = _plain(response.error.details) if response.error and response.error.details else {}
+    details = details if type(details) is dict else {}
     reference = details.get("resultArtifact")
     if reference is not None:
+        terminal_details = handle["terminalOutcome"]["error"].get("details", {})
+        if terminal_details.get("resultArtifact") != reference:
+            _owner_result_unavailable(response, "operation_handle_invalid")
         try:
             payload = _read_result(client, reference, kind="recovery.result", resource_id=batch)
         except batches.Failure as exc:
@@ -231,7 +276,12 @@ def _raise_recovery_error(client, response, batch):
                 and owner_error["status"] in batches.EXIT
                 and type(owner_error.get("code")) is str
                 and type(owner_error.get("message")) is str
-                and set(owner_error) <= {"status", "code", "message", "data"}):
+                and set(owner_error) <= {"status", "code", "message", "data"}
+                and owner_error["status"] != "ok"
+                and (details.get("ownerStatus") is None
+                     or details.get("ownerStatus") == owner_error["status"])
+                and (details.get("ownerCode") is None
+                     or details.get("ownerCode") == owner_error["code"])):
             recovery_result = _distinct_confirmed_recovery_result(payload, owner_error)
             owner_data = owner_error.get("data")
             raise RecoveryOwnerFailure(
@@ -246,27 +296,63 @@ def _raise_recovery_error(client, response, batch):
     _raise_service_error(response)
 
 
-def _complete(client, response, *, command, resource_id):
+def _complete(client, response, *, command, resource_id, request=None):
+    handle = _request_handle(response, request) if request is not None else None
+    details = _plain(response.error.details) if response.error is not None else {}
+    supplied_reference = (details.get("resultArtifact") if type(details) is dict else None)
     if not response.ok:
+        if handle is None:
+            if supplied_reference is not None or response.operation_handle is not None:
+                raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+            _raise_service_error(response)
+        if handle["state"] == "parked" and handle.get("terminalOutcome") is None:
+            _raise_service_error(response)
+        if handle["state"] in {"accepted", "running"}:
+            if handle.get("terminalOutcome") is not None or supplied_reference is not None:
+                raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+            _raise_service_error(response)
+        if not _terminal_matches(response, handle):
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
         if command == "promote":
-            _raise_promotion_owner_error(client, response, resource_id)
-        _raise_recovery_error(client, response, resource_id)
+            _raise_promotion_owner_error(client, response, resource_id, handle=handle)
+        _raise_recovery_error(client, response, resource_id, handle=handle)
+    if handle is None:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if handle["state"] == "parked":
+        raise batches.Failure("parked", "parked_conflict", "The operation is parked and needs reconciliation.",
+                              {"operationHandle": handle})
+    if handle["state"] in {"accepted", "running"}:
+        if handle.get("terminalOutcome") is not None or supplied_reference is not None:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        if handle["state"] in {"accepted", "running"} and _plain(response.data) != handle:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        return "pending", {"operation_handle": handle}
+    if not _terminal_matches(response, handle):
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     data = dict(response.data or {})
     reference = data.get("resultArtifact")
     if reference is None:
-        handle = _plain(response.operation_handle) if response.operation_handle is not None else None
-        if handle and handle.get("state") in {"accepted", "running", "parked"}:
-            return "pending", {"operation_handle": handle}
         raise batches.Failure("parked", "artifact_missing", "The operation result is unavailable.")
     kind = "promotion.result" if command == "promote" else "recovery.result"
+    expected_method = "promotion.promote" if command == "promote" else request.method if request is not None else None
+    if (request is None or request.method != expected_method or type(reference) is not dict
+            or reference.get("kind") != kind or reference.get("resourceId") != resource_id
+            or handle["terminalOutcome"]["data"].get("resultArtifact") != reference):
+        raise batches.Failure("parked", "artifact_invalid_reference", "The operation result is unavailable.")
     payload = _read_result(client, reference, kind=kind, resource_id=resource_id)
     result = dict(payload["data"])
     status = payload["status"]
     if status not in batches.EXIT:
         raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
-    handle = _plain(response.operation_handle) if response.operation_handle is not None else None
-    if handle and handle.get("state") in {"accepted", "running", "parked"}:
-        result["operation_handle"] = handle
+    response_status = (response.data or {}).get("status")
+    result_identity_matches = (
+        result.get("plan_id") in (None, resource_id) if command == "promote"
+        else result.get("batch") in (None, resource_id)
+    )
+    if (status not in batches.EXIT or response_status != status or payload.get("error") is not None
+            or not result_identity_matches):
+        raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
+    result["operation_handle"] = handle
     return status, result
 
 
@@ -311,7 +397,7 @@ def _promote(client, args):
         f"cli-promote-{secrets.token_hex(16)}",
     )
     response = _submit(client, request)
-    return _complete(client, response, command="promote", resource_id=args.plan_id)
+    return _complete(client, response, command="promote", resource_id=args.plan_id, request=request)
 
 
 def _recover(client, args):
@@ -347,7 +433,7 @@ def _recover(client, args):
     arguments["leaseSeconds"] = args.lease_seconds
     request = Request(method, arguments, expected, f"cli-recover-{secrets.token_hex(16)}")
     response = _submit(client, request)
-    return _complete(client, response, command="recover", resource_id=args.batch)
+    return _complete(client, response, command="recover", resource_id=args.batch, request=request)
 
 
 def perform(args):
