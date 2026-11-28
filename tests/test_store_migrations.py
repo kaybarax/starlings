@@ -51,12 +51,32 @@ class StoreMigrationTests(unittest.TestCase):
         connection.commit()
         return connection
 
+    def schema8_with_operation(self):
+        connection = sqlite3.connect(self.path)
+        for statement in store.SCHEMA_V8.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO schema_migrations VALUES (8, 'initialize-schema-8')")
+        connection.execute("INSERT INTO schema_version VALUES (8)")
+        connection.execute(
+            "INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "op_historical", "policy.trust", "legacy-principal", "cooperative", "old-generation",
+                "d" * 64,
+                '{"arguments":{"commitId":"abc","reviewRef":"historical"},"expected":{"expectedObjectId":"abc","expectedRef":"refs/heads/dev"},"method":"policy.trust"}',
+                "accepted", "accepted", '[{"phase":"accepted","at":1}]', None, "[]", 1, 1, 1,
+            ),
+        )
+        connection.commit()
+        return connection
+
     def test_populated_schema6_migrates_preserving_ids_and_serialized_records(self):
         source = self.schema6()
         source.close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
             self.assertEqual(tuple(connection.execute("SELECT id, details FROM authority_journal").fetchone()), ("journal-a", '{"release":"abc"}'))
             self.assertEqual(tuple(connection.execute("SELECT authority, digest, commit_sha, review FROM trusted_policies").fetchone()), ("/authority.git", "digest", "commit-a", "review"))
             self.assertEqual(tuple(connection.execute("SELECT batch, name, lane, head, review FROM tasks").fetchone()), ("b1", "task-a", "ledger", "commit-a", "review-a"))
@@ -64,7 +84,7 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
         with store.Store(self.path) as reopened:
-            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
         backups = list((self.root / "migration-backups").glob("*.sqlite3"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
@@ -79,20 +99,38 @@ class StoreMigrationTests(unittest.TestCase):
         self.schema7().close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
             self.assertEqual(
                 tuple(connection.execute("SELECT id, details FROM authority_journal WHERE id = 'schema7-row'").fetchone()),
                 ("schema7-row", "{}"),
             )
             self.assertEqual(
                 [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                [(7, "initialize-schema-7"), (8, "create-durable-operations")],
+                [(7, "initialize-schema-7"), (8, "create-durable-operations"), (9, "add-operation-idempotency-keys")],
             )
             self.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
         backups = list((self.root / "migration-backups").glob("*.sqlite3"))
         self.assertEqual(len(backups), 1)
         metadata = json.loads(Path(str(backups[0]) + ".json").read_text())
         self.assertEqual(metadata["source_schema"], 7)
+
+    def test_schema8_migration_preserves_accepted_operation_without_manufacturing_key(self):
+        self.schema8_with_operation().close()
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
+            row = connection.execute(
+                "SELECT id, state, request_digest, request_json, idempotency_key FROM operations WHERE id = 'op_historical'"
+            ).fetchone()
+            self.assertEqual(tuple(row), (
+                "op_historical", "accepted", "d" * 64,
+                '{"arguments":{"commitId":"abc","reviewRef":"historical"},"expected":{"expectedObjectId":"abc","expectedRef":"refs/heads/dev"},"method":"policy.trust"}',
+                None,
+            ))
+            self.assertEqual(
+                [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
+                [(8, "initialize-schema-8"), (9, "add-operation-idempotency-keys")],
+            )
 
     def test_malformed_schema7_operation_table_collision_is_refused_before_backup(self):
         self.schema7().close()
@@ -118,7 +156,7 @@ class StoreMigrationTests(unittest.TestCase):
         preview = store.migration_preview(self.path)
         self.assertEqual(preview, store.migration_preview(self.path))
         self.assertEqual(self.path.read_bytes(), before_preview)
-        self.assertEqual(preview["steps"], [6, 7])
+        self.assertEqual(preview["steps"], [6, 7, 8])
         self.assertNotEqual(preview["input_digest"], preview["output_digest"])
         with store.Store(self.path):
             pass
@@ -146,7 +184,7 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertNotIn("schema_migrations", {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")})
         raw.close()
         with store.Store(self.path) as migrated:
-            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
         self.assertEqual(len(list((self.root / "migration-backups").glob("*.sqlite3"))), 1)
 
     def test_injected_step_failure_rolls_back_and_preserves_recoverable_backup(self):
@@ -238,11 +276,11 @@ class StoreMigrationTests(unittest.TestCase):
     def test_new_empty_store_initializes_and_backup_symlink_collision_refuses(self):
         self.path.touch(mode=0o600)
         with store.Store(self.path) as initialized:
-            self.assertEqual(initialized.connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(initialized.connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
             self.assertEqual(initialized.connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-            self.assertEqual(tuple(initialized.connection.execute("SELECT version, name FROM schema_migrations").fetchone()), (8, store.INITIAL_SCHEMA_NAME))
+            self.assertEqual(tuple(initialized.connection.execute("SELECT version, name FROM schema_migrations").fetchone()), (9, store.INITIAL_SCHEMA_NAME))
         with store.Store(self.path) as reopened:
-            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 8)
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 9)
 
         self.path.unlink()
         self.schema6().close()

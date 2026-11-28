@@ -1,8 +1,8 @@
 """Provisional in-process authority service and cooperative client port.
 
 The request objects here are deliberately internal and typed. They are not the
-wire API: negotiation, client idempotency and audit events remain later work.
-Durable operation handles are managed here; domain effects stay in their owners.
+wire API: negotiation and audit events remain later work. Durable operation
+handles and client idempotency are managed here; domain effects stay in owners.
 """
 
 from __future__ import annotations
@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Mapping, Protocol
 
 from . import batches, gitops, verifier
-from .operations import InvalidOperation, OperationManager, snapshot_request
+from .operations import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    IdempotencyConflict,
+    InvalidOperation,
+    OperationManager,
+    snapshot_request,
+)
 
 
 class ServiceConfigurationError(ValueError):
@@ -101,6 +107,7 @@ class Request:
     method: str
     arguments: Mapping[str, object] = field(default_factory=dict)
     expected: Mapping[str, object] = field(default_factory=dict)
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +209,12 @@ class AuthorityService:
             return "method must be a nonempty string"
         if type(request.arguments) is not dict or type(request.expected) is not dict:
             return "arguments and expected must be dictionaries"
+        if request.idempotency_key is not None and (
+            type(request.idempotency_key) is not str
+            or not request.idempotency_key
+            or len(request.idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
+        ):
+            return "idempotency key must be a nonempty string of at most 256 characters"
         forbidden = {"actorUid", "actor_uid", "uid", "roles", "principalId", "principal_id", "deploymentMode", "mode"}
         if forbidden.intersection(request.arguments) or forbidden.intersection(request.expected):
             return "caller identity and service mode are not request fields"
@@ -245,13 +258,23 @@ class AuthorityService:
             return _failure("invalid_request", invalid)
         if request.method not in {"policy.trust"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
-        # Guards run before acceptance so malformed or forged requests have no
-        # operation record and can never cross the owner boundary.
-        preflight = self._preflight_mutation(request)
-        if preflight is not None:
-            return preflight
+        _, denial = self._authorize(request.method)
+        if denial:
+            return Response(False, error=denial)
+        # Shape and trusted-context validation must still hold on a retry. The
+        # current ref fence runs only for a key that has not been accepted.
+        shape_error = self._validate_trust_request(request, check_head=False, require_key=True)
+        if shape_error is not None:
+            return shape_error
         try:
-            operation_id = self.operations.accept(request)
+            operation_id, validation_error = self.operations.accept(
+                request,
+                validate_new=lambda: self._validate_trust_request(request, require_key=True),
+            )
+            if validation_error is not None:
+                return validation_error
+        except IdempotencyConflict:
+            return _failure("idempotency_conflict", "idempotency key is already bound to another request")
         except InvalidOperation as exc:
             return _failure("invalid_request", str(exc))
         return Response(True, {"operation": self.operations.get(operation_id)})
@@ -296,7 +319,9 @@ class AuthorityService:
             return Response(False, error=denial)
         return self._validate_trust_request(request)
 
-    def _validate_trust_request(self, request):
+    def _validate_trust_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request", "policy.trust requires an idempotency key")
         allowed = {"commitId", "reviewRef", "supersedes"}
         if set(request.arguments) - allowed or not {"commitId", "reviewRef"}.issubset(request.arguments):
             return _failure("invalid_request", "policy.trust arguments have an invalid shape")
@@ -309,17 +334,18 @@ class AuthorityService:
             return _failure("invalid_request", "expectedRef must name a branch")
         if type(expected_head) is not str or len(expected_head) not in (40, 64) or any(c not in "0123456789abcdef" for c in expected_head):
             return _failure("invalid_request", "expectedObjectId must be a complete Git object id")
-        try:
-            observed = gitops.ref_value(self.authority, ref)
-        except (ValueError, OSError):
-            return _failure("invalid_request", "expected ref could not be read")
-        if observed != expected_head:
-            return _failure("stale_candidate", "expected authority ref head is stale", "refresh_candidate_and_replan")
         if type(request.arguments["commitId"]) is not str or type(request.arguments["reviewRef"]) is not str or not request.arguments["reviewRef"].strip():
             return _failure("invalid_request", "commitId and reviewRef must be nonempty strings")
         supersedes = request.arguments.get("supersedes")
         if supersedes is not None and type(supersedes) is not str:
             return _failure("invalid_request", "supersedes must be a string when provided")
+        if check_head:
+            try:
+                observed = gitops.ref_value(self.authority, ref)
+            except (ValueError, OSError):
+                return _failure("invalid_request", "expected ref could not be read")
+            if observed != expected_head:
+                return _failure("stale_candidate", "expected authority ref head is stale", "refresh_candidate_and_replan")
         return None
 
     def _trust(self, request, authority_result):

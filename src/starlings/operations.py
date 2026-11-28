@@ -1,8 +1,9 @@
 """Durable lifecycle records for cooperative authority operations.
 
 This module stores accepted requests and outcomes; domain rules remain in the
-service owners. It intentionally does not implement client-key deduplication or
-replay an operation whose process may have stopped after entering ``running``.
+service owners. Client keys are reserved atomically with their durable handles;
+an operation whose process may have stopped after entering ``running`` is never
+replayed.
 """
 
 from __future__ import annotations
@@ -15,10 +16,15 @@ import secrets
 
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_TERMINAL_BYTES = 64 * 1024
+MAX_IDEMPOTENCY_KEY_LENGTH = 256
 
 
 class InvalidOperation(ValueError):
     """The request cannot be represented as a bounded canonical JSON value."""
+
+
+class IdempotencyConflict(ValueError):
+    """A client key is already bound to another request or service context."""
 
 
 def _validate_json(value, depth=0):
@@ -67,7 +73,9 @@ def snapshot_request(request):
         "expected": request.expected,
     }
     copied, encoded = _canonical(value, MAX_REQUEST_BYTES)
-    frozen = Request(copied["method"], copied["arguments"], copied["expected"])
+    frozen = Request(
+        copied["method"], copied["arguments"], copied["expected"], request.idempotency_key
+    )
     return frozen, hashlib.sha256(encoded).hexdigest(), encoded.decode("ascii")
 
 
@@ -79,24 +87,44 @@ class OperationManager:
         self.authority_context = authority_context
         self.dispatcher = dispatcher
 
-    def accept(self, request):
+    def accept(self, request, validate_new=None):
         detached, digest, request_json = snapshot_request(request)
+        key = detached.idempotency_key
+        if type(key) is not str or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+            raise InvalidOperation("idempotency key must be a nonempty string of at most 256 characters")
         now = self.store.clock()
         operation_id = "op_" + secrets.token_hex(16)
         context = self.authority_context
         with self.store.transaction() as connection:
+            existing = connection.execute(
+                "SELECT o.* FROM operations o WHERE o.idempotency_key = ?", (key,)
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["principal_id"] != context.principal_id
+                    or existing["method"] != detached.method
+                    or existing["request_digest"] != digest
+                    or existing["service_mode"] != context.mode.deployment_mode
+                    or existing["mode_generation"] != context.mode.generation
+                ):
+                    raise IdempotencyConflict("idempotency key is already bound")
+                return existing["id"], None
+            if validate_new is not None:
+                validation_error = validate_new()
+                if validation_error is not None:
+                    return None, validation_error
             connection.execute(
-                "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, "
+                "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, idempotency_key, "
                 "request_digest, request_json, state, phase, progress_json, terminal_json, "
-                "evidence_json, created, updated, version) VALUES (?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, NULL, ?, ?, ?, 1)",
+                "evidence_json, created, updated, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, NULL, ?, ?, ?, 1)",
                 (
                     operation_id, detached.method, context.principal_id,
-                    context.mode.deployment_mode, context.mode.generation, digest, request_json,
+                    context.mode.deployment_mode, context.mode.generation, key, digest, request_json,
                     "accepted", json.dumps([{"phase": "accepted", "at": now}], separators=(",", ":")),
                     "[]", now, now,
                 ),
             )
-        return operation_id
+        return operation_id, None
 
     def execute(self, operation_id):
         if type(operation_id) is not str or not operation_id:
@@ -127,7 +155,8 @@ class OperationManager:
             from .service import Request
 
             response = self.dispatcher(Request(
-                request_value["method"], request_value["arguments"], request_value["expected"]
+                request_value["method"], request_value["arguments"], request_value["expected"],
+                row["idempotency_key"],
             ))
             outcome = self._response_value(response)
         except Exception:
@@ -219,6 +248,7 @@ class OperationManager:
             "id": row["id"],
             "method": row["method"],
             "principalId": row["principal_id"],
+            "idempotencyKey": row["idempotency_key"],
             "serviceMode": row["service_mode"],
             "modeGeneration": row["mode_generation"],
             "requestDigest": row["request_digest"],

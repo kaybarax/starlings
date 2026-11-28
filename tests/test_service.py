@@ -58,6 +58,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "policy.trust",
                 {"commitId": head, "reviewRef": "review:policy-1"},
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                "service-policy-trust-1",
             )
         )
         self.assertTrue(result.ok, result.error)
@@ -73,6 +74,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "policy.trust",
                 {"commitId": head, "reviewRef": "review:policy-1"},
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": "0" * 40},
+                "service-stale-1",
             )
         )
         self.assertFalse(result.ok)
@@ -88,6 +90,7 @@ class AuthorityServiceTests(unittest.TestCase):
                         "policy.trust",
                         {"commitId": head, "reviewRef": "review:malformed", "supersedes": value},
                         {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                        f"service-malformed-{type(value).__name__}",
                     )
                 )
                 self.assertFalse(result.ok)
@@ -101,6 +104,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "policy.trust",
                 {"commitId": head, "reviewRef": "review:policy-1"},
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                "service-supersedes-1",
             )
         )
         self.assertTrue(first.ok, first.error)
@@ -110,6 +114,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "policy.trust",
                 {"commitId": head, "reviewRef": "review:policy-1", "supersedes": digest},
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                "service-supersedes-2",
             )
         )
         self.assertTrue(repeated.ok, repeated.error)
@@ -127,6 +132,7 @@ class AuthorityServiceTests(unittest.TestCase):
                     "deploymentMode": "enforced",
                 },
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                "service-forged-1",
             )
         )
         self.assertFalse(result.ok)
@@ -146,6 +152,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "policy.trust",
                 {"commitId": head, "reviewRef": "review:policy-1"},
                 {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+                "service-role-denied-1",
             )
         )
         self.assertFalse(result.ok)

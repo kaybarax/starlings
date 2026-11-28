@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS authority_journal(
 # Keep this literal snapshot as the source of truth for validating historical
 # schema-6/7 databases. New schema objects belong in SCHEMA, not this snapshot.
 SCHEMA_V7 = SCHEMA
-SCHEMA = SCHEMA_V7 + """
+SCHEMA_V8 = SCHEMA_V7 + """
 CREATE TABLE IF NOT EXISTS operations(
     id TEXT PRIMARY KEY, method TEXT NOT NULL, principal_id TEXT NOT NULL,
     service_mode TEXT NOT NULL CHECK(service_mode IN ('cooperative', 'enforced')),
@@ -111,6 +111,10 @@ CREATE TABLE IF NOT EXISTS operations(
     phase TEXT NOT NULL, progress_json TEXT NOT NULL, terminal_json TEXT, evidence_json TEXT NOT NULL,
     created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0));
 """
+SCHEMA = SCHEMA_V8.replace(
+    "created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0));",
+    "created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0), idempotency_key TEXT);",
+)
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 MIGRATION_NAMES = {
@@ -121,8 +125,9 @@ MIGRATION_NAMES = {
     5: "complete-schema-6-tables",
     6: "create-migration-ledger",
     7: "create-durable-operations",
+    8: "add-operation-idempotency-keys",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-8"
+INITIAL_SCHEMA_NAME = "initialize-schema-9"
 
 
 class LeaseHeld(RuntimeError):
@@ -163,6 +168,10 @@ def _create_schema(connection):
     for statement in SCHEMA.split(";"):
         if statement.strip():
             connection.execute(statement)
+    connection.execute(
+        "CREATE UNIQUE INDEX operations_idempotency_key_unique "
+        "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL"
+    )
 
 
 def _create_schema_v7(connection):
@@ -190,7 +199,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA
         for statement in source.split(";"):
             if statement.strip():
                 connection.execute(statement)
@@ -251,13 +260,23 @@ def _migration_step(connection, version, migration_start=None):
         )
     elif version == 7:
         operation_ddl = next(
-            statement for statement in SCHEMA.split(";")
+            statement for statement in SCHEMA_V8.split(";")
             if statement.strip().startswith("CREATE TABLE IF NOT EXISTS operations")
         )
         connection.execute(operation_ddl)
         connection.execute(
             "INSERT INTO schema_migrations(version, name) VALUES (8, ?)",
             (MIGRATION_NAMES[7],),
+        )
+    elif version == 8:
+        connection.execute("ALTER TABLE operations ADD COLUMN idempotency_key TEXT")
+        connection.execute(
+            "CREATE UNIQUE INDEX operations_idempotency_key_unique "
+            "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL"
+        )
+        connection.execute(
+            "INSERT INTO schema_migrations(version, name) VALUES (9, ?)",
+            (MIGRATION_NAMES[8],),
         )
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
@@ -276,7 +295,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 8 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -286,6 +305,16 @@ def _validate_database(connection, allow_new=False):
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
         if version >= 6:
             _validate_current_table_shape(connection, version)
+        if version >= 9:
+            index = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'operations_idempotency_key_unique'"
+            ).fetchone()
+            expected_index = _normalize_table_sql(
+                "CREATE UNIQUE INDEX operations_idempotency_key_unique "
+                "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+            if index is None or _normalize_table_sql(index["sql"]) != expected_index:
+                raise ValueError("state database idempotency key index is missing or malformed")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")
@@ -304,12 +333,18 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 7
                 and entries[0]["name"] == "initialize-schema-7"
             )
-            if not initialized_directly and not legacy_schema7_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema8_init = (
+                versions == list(range(8, version + 1))
+                and entries[0]["version"] == 8
+                and entries[0]["name"] == "initialize-schema-8"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
                     f"initialize-schema-{version}" if initialized_directly
                     else "initialize-schema-7" if legacy_schema7_init and entry["version"] == 7
+                    else "initialize-schema-8" if legacy_schema8_init and entry["version"] == 8
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries

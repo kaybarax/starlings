@@ -1,7 +1,12 @@
 import json
+import itertools
+from concurrent.futures import ThreadPoolExecutor
+import sqlite3
+import threading
 import unittest
 
 from fixtures import Fixture, policy_text
+from starlings.operations import IdempotencyConflict, OperationManager
 from starlings.service import (
     AuthorityContext,
     AuthorityService,
@@ -29,13 +34,15 @@ class OperationTests(unittest.TestCase):
         self.addCleanup(lambda: self.context.close())
         self.service = AuthorityService(self.context, cooperative_context(), self.fixture.authority)
         self.client = InProcessClient(self.service)
+        self.keys = itertools.count(1)
 
-    def request(self, arguments=None):
+    def request(self, arguments=None, idempotency_key=None):
         head = self.fixture.head("dev")
         return Request(
             "policy.trust",
             arguments if arguments is not None else {"commitId": head, "reviewRef": "review:operation"},
             {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            idempotency_key or f"operation-test-{next(self.keys)}",
         )
 
     def test_direct_call_records_terminal_handle_and_keeps_response_payload(self):
@@ -57,15 +64,22 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result.operation_handle["evidenceRefs"], evidence)
 
     def test_accept_survives_disconnect_and_new_service_executes_once(self):
-        accepted = self.client.accept_operation(self.request())
+        request = self.request()
+        accepted = self.client.accept_operation(request)
         self.assertTrue(accepted.ok)
         operation_id = accepted.data["operation"]["id"]
+        retry = self.client.accept_operation(request)
+        self.assertTrue(retry.ok)
+        self.assertEqual(retry.data["operation"]["id"], operation_id)
         self.context.close()
         self.context = self.fixture.context()
         service = AuthorityService(self.context, cooperative_context(), self.fixture.authority)
         reattached = InProcessClient(service)
         handle = reattached.get_operation(operation_id)
         self.assertEqual(handle.data["state"], "accepted")
+        retried_accept = reattached.accept_operation(request)
+        self.assertTrue(retried_accept.ok)
+        self.assertEqual(retried_accept.data["operation"]["id"], operation_id)
         result = reattached.execute_operation(operation_id)
         self.assertTrue(result.ok, result.error)
         self.assertEqual(result.operation_handle["state"], "succeeded")
@@ -86,6 +100,146 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(recovered.data["terminalOutcome"]["data"]["value"]["digest"], completed.data["value"]["digest"])
         self.assertEqual(len(recovered.data["evidenceRefs"]), 1)
 
+    def test_lost_terminal_response_exact_retry_returns_same_handle_without_second_effect(self):
+        request = self.request()
+        first = self.client.submit(request)
+        self.assertTrue(first.ok, first.error)
+        retry = self.client.submit(request)
+        self.assertTrue(retry.ok, retry.error)
+        self.assertEqual(retry.operation_handle["id"], first.operation_handle["id"])
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
+    def test_exact_accepted_retry_resolves_original_after_head_moves(self):
+        request = self.request()
+        accepted = self.client.accept_operation(request)
+        operation = accepted.data["operation"]
+        self.fixture.external_commit("dev", "ledger.txt", "total = 4\n")
+        retry = self.client.accept_operation(request)
+        self.assertTrue(retry.ok, retry.error)
+        self.assertEqual(retry.data["operation"]["id"], operation["id"])
+        self.assertEqual(retry.data["operation"]["state"], "accepted")
+
+    def test_accepted_schema8_operation_migrates_then_remains_gettable_and_executable(self):
+        accepted = self.client.accept_operation(self.request())
+        operation_id = accepted.data["operation"]["id"]
+        database = self.fixture.state / "starlings.db"
+        self.context.close()
+        connection = sqlite3.connect(database)
+        connection.execute("DROP INDEX operations_idempotency_key_unique")
+        connection.execute("ALTER TABLE operations DROP COLUMN idempotency_key")
+        connection.execute("UPDATE schema_version SET version = 8")
+        connection.execute("DELETE FROM schema_migrations")
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (8, 'initialize-schema-8')")
+        connection.commit()
+        connection.close()
+        self.context = self.fixture.context()
+        service = AuthorityService(self.context, cooperative_context(), self.fixture.authority)
+        client = InProcessClient(service)
+        handle = client.get_operation(operation_id)
+        self.assertTrue(handle.ok)
+        self.assertEqual(handle.data["state"], "accepted")
+        self.assertIsNone(handle.data["idempotencyKey"])
+        completed = client.execute_operation(operation_id)
+        self.assertTrue(completed.ok, completed.error)
+        self.assertEqual(completed.operation_handle["state"], "succeeded")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
+    def test_key_conflicts_for_principal_method_or_digest_do_not_disclose_handle(self):
+        original = self.request()
+        accepted = self.client.accept_operation(original)
+        original_handle = accepted.data["operation"]
+        key = original_handle["idempotencyKey"]
+        cases = (
+            (AuthorityContext(self.service.authority_context.mode, principal_id="foreign"),
+             Request("policy.trust", dict(original.arguments), dict(original.expected), key)),
+            (self.service.authority_context,
+             Request("policy.trust", {**original.arguments, "reviewRef": "review:different"}, dict(original.expected), key)),
+            (self.service.authority_context,
+             Request("other.method", dict(original.arguments), dict(original.expected), key)),
+        )
+        for context, changed in cases:
+            with self.subTest(principal=context.principal_id, method=changed.method, arguments=changed.arguments):
+                manager = self.service.operations
+                if context is not self.service.authority_context:
+                    manager = OperationManager(self.context.store, context, self.service._dispatch)
+                with self.assertRaises(IdempotencyConflict):
+                    manager.accept(changed)
+                self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+                found = manager.get(original_handle["id"])
+                if context.principal_id == "foreign":
+                    self.assertIsNone(found)
+                else:
+                    self.assertEqual(found["id"], original_handle["id"])
+
+        foreign = AuthorityService(
+            self.context, cases[0][0], self.fixture.authority
+        ).accept_operation(cases[0][1])
+        self.assertFalse(foreign.ok)
+        self.assertEqual(foreign.error.code, "idempotency_conflict")
+        self.assertIsNone(foreign.data)
+        digest_conflict = self.client.accept_operation(cases[1][1])
+        self.assertFalse(digest_conflict.ok)
+        self.assertEqual(digest_conflict.error.code, "idempotency_conflict")
+        self.assertIsNone(digest_conflict.data)
+
+    def test_mode_generation_change_conflicts_without_dispatching_old_operation(self):
+        request = self.request()
+        accepted = self.client.accept_operation(request)
+        new_mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative",
+            "modeGeneration": "new-generation",
+            "modeConfigurationDigest": "sha256:" + "b" * 64,
+        })
+        new_service = AuthorityService(
+            self.context, AuthorityContext(new_mode), self.fixture.authority
+        )
+        result = new_service.accept_operation(request)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "idempotency_conflict")
+        self.assertIsNone(result.data)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+        self.assertEqual(accepted.data["operation"]["state"], "accepted")
+
+    def test_missing_and_malformed_keys_are_refused_on_all_mutation_entrypoints(self):
+        valid = self.request()
+        missing = Request(valid.method, valid.arguments, valid.expected)
+        for invoke in (self.client.call, self.client.submit, self.client.accept_operation):
+            result = invoke(missing)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error.code, "invalid_request")
+        for key in ("", True, [], "k" * 257):
+            result = self.client.accept_operation(Request(valid.method, valid.arguments, valid.expected, key))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error.code, "invalid_request")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    def test_concurrent_separate_store_reservations_share_one_operation_and_owner_effect(self):
+        request = self.request()
+        dispatches = []
+        dispatch_lock = threading.Lock()
+        start = threading.Barrier(2)
+        def submit_in_own_store(_):
+            context = self.fixture.context()
+            try:
+                service = AuthorityService(context, cooperative_context(), self.fixture.authority)
+                def witnessed_dispatch(owner_request):
+                    with dispatch_lock:
+                        dispatches.append(owner_request.method)
+                    return service._dispatch(owner_request)
+                service.operations.dispatcher = witnessed_dispatch
+                start.wait()
+                return InProcessClient(service).submit(request)
+            finally:
+                context.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit_in_own_store, range(2)))
+        self.assertTrue(all(result.ok for result in results), [result.error for result in results])
+        self.assertEqual(len({result.operation_handle["id"] for result in results}), 1)
+        self.assertEqual(dispatches, ["policy.trust"])
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
     def test_canonical_digest_ignores_object_key_order_and_input_is_snapshotted(self):
         arguments = {"commitId": self.fixture.head("dev"), "reviewRef": "review:stable"}
         request = self.request(arguments)
@@ -96,11 +250,24 @@ class OperationTests(unittest.TestCase):
             "policy.trust",
             {"reviewRef": "review:stable", "commitId": self.fixture.head("dev")},
             {"expectedObjectId": self.fixture.head("dev"), "expectedRef": "refs/heads/dev"},
+            first["idempotencyKey"],
         )).data["operation"]
         self.assertEqual(digest, second["requestDigest"])
+        self.assertEqual(first["id"], second["id"])
         self.assertEqual(json.loads(self.context.store.connection.execute(
             "SELECT request_json FROM operations WHERE id = ?", (first["id"],)
         ).fetchone()[0])["arguments"]["reviewRef"], "review:stable")
+
+    def test_canonical_digest_excludes_client_key(self):
+        head = self.fixture.head("dev")
+        first = self.client.accept_operation(self.request(
+            {"commitId": head, "reviewRef": "review:key-excluded"}, "key-excluded-a"
+        )).data["operation"]
+        second = self.client.accept_operation(self.request(
+            {"commitId": head, "reviewRef": "review:key-excluded"}, "key-excluded-b"
+        )).data["operation"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first["requestDigest"], second["requestDigest"])
 
     def test_invalid_json_payloads_are_refused_before_acceptance(self):
         for value in (float("nan"), object(), ("not", "json"), {1: "not a JSON key"}, "x" * 300_000):
@@ -125,6 +292,7 @@ class OperationTests(unittest.TestCase):
             "policy.trust",
             {"commitId": self.fixture.head("dev"), "reviewRef": "review:forged", "roles": ["uid-0"]},
             {"expectedRef": "refs/heads/dev", "expectedObjectId": self.fixture.head("dev")},
+            "forged-request",
         ))
         self.assertFalse(bad.ok)
         unsupported = self.client.call(Request("release.open"))
@@ -133,7 +301,8 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
 
     def test_running_operation_is_honest_nonterminal_and_not_replayed(self):
-        accepted = self.client.accept_operation(self.request())
+        request = self.request()
+        accepted = self.client.accept_operation(request)
         operation_id = accepted.data["operation"]["id"]
         with self.context.store.transaction() as connection:
             connection.execute(
@@ -147,11 +316,13 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result.data["state"], "running")
         self.assertEqual(result.operation_handle["state"], "running")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+        self.assertEqual(self.client.submit(request).operation_handle["id"], operation_id)
 
     def test_owner_exception_and_unserializable_result_are_parked_not_replayed(self):
         for result_kind in ("exception", "invalid-result"):
             with self.subTest(result_kind=result_kind):
-                accepted = self.client.accept_operation(self.request())
+                request = self.request()
+                accepted = self.client.accept_operation(request)
                 operation_id = accepted.data["operation"]["id"]
                 calls = []
 
@@ -166,7 +337,7 @@ class OperationTests(unittest.TestCase):
                 self.assertEqual(result.operation_handle["state"], "parked")
                 self.assertTrue(result.operation_handle["reconciliationRequired"])
                 self.assertIsNone(result.operation_handle["terminalOutcome"])
-                self.client.execute_operation(operation_id)
+                self.client.submit(request)
                 self.assertEqual(calls, [1])
                 self.service.operations.dispatcher = self.service._dispatch
 
