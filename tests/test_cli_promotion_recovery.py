@@ -209,6 +209,84 @@ class CliPromotionRecoveryTests(unittest.TestCase):
         self.assertEqual(result["data"]["proof_kind"], "approval-authorization")
         self.assertEqual(result["data"]["state"], "landed")
 
+    def test_real_clientport_prior_promotion_response_cannot_satisfy_new_mutation_key(self):
+        fixture, plan = self.fixture()
+        _service_config(fixture, roles=["policy_role", "staging"])
+        from starlings import cli_promotion_recovery
+
+        original_submit = cli_promotion_recovery._submit
+        saved = []
+
+        def substitute_prior(client, request):
+            current = original_submit(client, request)
+            if not saved:
+                saved.append(current)
+                return current
+            return saved[0]
+
+        with patch("starlings.cli_promotion_recovery._submit", side_effect=substitute_prior):
+            first_code, first = self.cli_inline(fixture, "promote", plan["plan_id"], "--receipt", plan["receipt_id"])
+            second_code, second = self.cli_inline(fixture, "promote", plan["plan_id"], "--receipt", plan["receipt_id"])
+        self.assertEqual(first_code, batches.EXIT["ok"], first)
+        self.assertEqual(second_code, batches.EXIT["parked"], second)
+        self.assertEqual(second["error"]["code"], "operation_handle_invalid")
+        operations = self.operations(fixture, "promotion.promote")
+        self.assertEqual(len(operations), 2)
+        self.assertNotEqual(operations[0]["key"], operations[1]["key"])
+
+    def test_real_clientport_prior_recovery_response_cannot_satisfy_new_mutation_key(self):
+        fixture, _plan = self.fixture()
+        _service_config(fixture, roles=["policy_role", "coordinator"])
+        from starlings import cli_promotion_recovery
+
+        original_submit = cli_promotion_recovery._submit
+        saved = []
+
+        def substitute_prior(client, request):
+            current = original_submit(client, request)
+            if not saved:
+                saved.append(current)
+                return current
+            return saved[0]
+
+        with patch("starlings.cli_promotion_recovery._submit", side_effect=substitute_prior):
+            first_code, first = self.cli_inline(fixture, "recover", "b1")
+            second_code, second = self.cli_inline(fixture, "recover", "b1")
+        self.assertEqual(first_code, batches.EXIT["ok"], first)
+        self.assertEqual(second_code, batches.EXIT["parked"], second)
+        self.assertEqual(second["error"]["code"], "operation_handle_invalid")
+        operations = self.operations(fixture, "recovery.reconcile")
+        self.assertEqual(len(operations), 2)
+        self.assertNotEqual(operations[0]["key"], operations[1]["key"])
+
+    def test_terminal_promotion_requires_response_artifact_and_terminal_handle_coherence(self):
+        from starlings.service import Response
+        from starlings import cli_promotion_recovery
+
+        for altered in ("missing-artifact", "nonterminal-handle"):
+            with self.subTest(altered=altered):
+                fixture, plan = self.fixture()
+                _service_config(fixture, roles=["policy_role", "staging"])
+                original_submit = cli_promotion_recovery._submit
+
+                def alter_response(client, request):
+                    response = original_submit(client, request)
+                    if altered == "missing-artifact":
+                        data = dict(response.data or {})
+                        data.pop("resultArtifact", None)
+                        return Response(response.ok, data, response.error, response.operation_handle)
+                    handle = dict(response.operation_handle)
+                    handle["state"] = "accepted"
+                    handle["terminalOutcome"] = None
+                    return Response(response.ok, response.data, response.error, handle)
+
+                with patch("starlings.cli_promotion_recovery._submit", side_effect=alter_response):
+                    code, result = self.cli_inline(
+                        fixture, "promote", plan["plan_id"], "--receipt", plan["receipt_id"],
+                    )
+                self.assertEqual(code, batches.EXIT["parked"], result)
+                self.assertIn(result["error"]["code"], {"operation_handle_invalid", "artifact_missing"})
+
     def test_schema2_coordinator_role_reconciles_through_public_recover(self):
         fixture, _plan = self.fixture()
         _service_config(fixture, roles=["policy_role", "coordinator"])

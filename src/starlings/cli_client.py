@@ -128,32 +128,124 @@ def _read_result(client, reference):
     return payload["payload"]["status"], payload["payload"]["data"]
 
 
-def _complete(client, response, *, failure_artifact=None):
+def _request_handle(response, request):
+    """Return only a handle bound to this exact accepted mutation request."""
+    from .operations import snapshot_request
+
+    try:
+        _, digest, _ = snapshot_request(request)
+    except (TypeError, ValueError):
+        return None
+    handle = _plain(response.operation_handle) if response.operation_handle is not None else None
+    if (type(handle) is not dict or type(handle.get("id")) is not str or not handle["id"]
+            or handle.get("method") != request.method
+            or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("requestDigest") != digest
+            or handle.get("state") not in {"accepted", "running", "parked", "succeeded", "failed"}):
+        return None
+    return handle
+
+
+def _terminal_matches(response, handle):
+    outcome = handle.get("terminalOutcome")
+    if type(outcome) is not dict or outcome.get("ok") is not response.ok:
+        return False
+    if response.ok:
+        return (handle["state"] == "succeeded" and set(outcome) == {"ok", "data"}
+                and type(outcome.get("data")) is dict
+                and outcome["data"] == _plain(response.data))
+    if handle["state"] != "failed" or set(outcome) != {"ok", "error"}:
+        return False
+    terminal_error = outcome["error"]
+    response_error = response.error
+    return (type(terminal_error) is dict and response_error is not None
+            and terminal_error.get("code") == response_error.code
+            and terminal_error.get("details") == (_plain(response_error.details) or {}))
+
+
+def _complete(client, response, *, request=None, failure_artifact=None):
+    # Mutation results are accepted only when the durable receipt names the
+    # exact Request submitted by this invocation. receipt.check is synchronous
+    # and intentionally does not pass through this helper.
+    handle = _request_handle(response, request) if request is not None else None
     if not response.ok:
+        details = _plain(response.error.details) if response.error is not None else {}
+        has_artifact = type(details) is dict and details.get("resultArtifact") is not None
+        if handle is not None and handle["state"] == "parked" and handle.get("terminalOutcome") is None:
+            _raise_response(response)
+        if handle is not None and handle["state"] in {"accepted", "running"}:
+            if handle.get("terminalOutcome") is not None or response.ok:
+                raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+            return response, ("pending", {"operation_handle": handle})
+        if has_artifact and (handle is None or not _terminal_matches(response, handle)):
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        if handle is not None and not _terminal_matches(response, handle):
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
         if failure_artifact is not None and response.error is not None:
-            details = _plain(response.error.details or {})
             reference = details.pop("resultArtifact", None)
+            if response.error.code == "failed_check" and reference is None:
+                raise batches.Failure("parked", "artifact_missing", "The operation result is unavailable.")
             if reference is not None:
                 try:
+                    if (type(reference) is not dict or reference.get("kind") != "run.result"):
+                        raise batches.Failure("parked", "artifact_invalid_reference", "The operation result is unavailable.")
                     status, data = _read_result(client, reference)
+                    if (status not in batches.EXIT or status != details.get("status")
+                            or reference.get("resourceId") not in {
+                                data.get("run_id"), data.get("receipt_id"), data.get("plan_id"),
+                            }
+                            or data.get("plan_id") != request.arguments.get("planId")):
+                        raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
                     if status == "failed":
                         # Failed owner responses retain structured diagnostics;
                         # full artifacts are returned as the historical run data.
                         raise batches.Failure("failed", "failed_check", "A required check completed unsuccessfully.", data)
+                    raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
                 except batches.Failure as exc:
                     if exc.status == "failed":
                         raise
+                    raise batches.Failure("parked", "owner_result_unavailable",
+                                          "The full run result could not be verified.") from None
         _raise_response(response)
+    if handle is None:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if handle["state"] == "parked":
+        raise batches.Failure("parked", "parked_conflict", "The operation is parked and needs reconciliation.",
+                              {"operationHandle": handle})
+    if handle["state"] in {"accepted", "running"}:
+        if handle.get("terminalOutcome") is not None:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        data = _plain(response.data)
+        if handle["state"] in {"accepted", "running"} and data != handle:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        return response, ("pending", {"operation_handle": handle})
+    if not _terminal_matches(response, handle):
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     data = dict(response.data or {})
     reference = data.pop("resultArtifact", None)
     if reference is None:
-        handle = response.operation_handle
-        if handle and handle.get("state") in {"accepted", "running", "parked"}:
-            return response, ("pending", {"operation_handle": _plain(handle)})
         return response, None
+    expected_kind = {"plan.create": "plan.result", "run.start": "run.result"}.get(request.method)
+    if type(reference) is not dict or reference.get("kind") != expected_kind:
+        raise batches.Failure("parked", "artifact_invalid_reference", "The operation result is unavailable.")
+    terminal_data = handle["terminalOutcome"]["data"]
+    if terminal_data.get("resultArtifact") != reference:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     status, historical = _read_result(client, reference)
-    if response.operation_handle and response.operation_handle.get("state") in {"accepted", "running", "parked"}:
-        historical["operation_handle"] = dict(response.operation_handle)
+    if status not in batches.EXIT:
+        raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
+    if request.method == "plan.create":
+        if (reference.get("resourceId") != historical.get("plan_id")
+                or historical.get("batch") != request.arguments.get("batch")
+                or historical.get("gate") != request.arguments.get("gate")):
+            raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
+    elif (reference.get("resourceId") not in {historical.get("run_id"), historical.get("receipt_id"), historical.get("plan_id")}
+            or historical.get("plan_id") != request.arguments.get("planId")
+            or status != data.get("status")):
+        raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
+    if status == "ok" and not response.ok:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    historical["operation_handle"] = handle
     return response, (status, historical)
 
 
@@ -170,7 +262,7 @@ def plan(client, *, batch, gate, candidate=None):
     if gate == "release":
         expected.update({key: fence[key] for key in ("stagingRef", "expectedStagingObjectId")})
     request = Request("plan.create", arguments, expected, _operation_key("plan"))
-    response, result = _complete(client, client.submit(request))
+    response, result = _complete(client, client.submit(request), request=request)
     if result is None:
         raise batches.Failure("parked", "artifact_missing", "The operation result is unavailable.")
     return result
@@ -191,7 +283,8 @@ def run(client, *, plan_id, force_fresh=False, timeout=None, owner=None, interru
         "candidateId": candidate["id"],
     }
     request = Request("run.start", arguments, expected, _operation_key("run"))
-    response, result = _complete(client, client.submit(request, interrupt=interrupt), failure_artifact=True)
+    response, result = _complete(client, client.submit(request, interrupt=interrupt), request=request,
+                                 failure_artifact=True)
     if result is None:
         raise batches.Failure("parked", "artifact_missing", "The operation result is unavailable.")
     return result
@@ -204,10 +297,21 @@ def cancel(client, *, run_id):
         {"expectedRunFingerprint": current["runFingerprint"]}, _operation_key("cancel"),
     )
     response = client.submit(request)
-    handle = response.operation_handle
-    if response.ok and handle and handle.get("state") in {"accepted", "running", "parked"}:
-        return "pending", {"operation_handle": _plain(handle)}
+    handle = _request_handle(response, request)
+    if response.operation_handle is not None and handle is None:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if handle and handle.get("state") == "parked":
+        raise batches.Failure("parked", "parked_conflict", "The operation is parked and needs reconciliation.",
+                              {"operationHandle": handle})
+    if handle and handle.get("state") in {"accepted", "running"}:
+        if handle.get("terminalOutcome") is not None:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        return "pending", {"operation_handle": handle}
+    if handle is not None and not _terminal_matches(response, handle):
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     received = _response_data(response)
+    if received.get("runId") != run_id or received.get("status") not in batches.EXIT:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     data = {
         "run_id": received["runId"],
         "state": received["state"],
@@ -229,9 +333,18 @@ def check(client, *, receipt_id, target=None):
         _raise_response(response)
     data = dict(response.data or {})
     reference = data.pop("resultArtifact", None)
-    if reference is None:
+    if (type(reference) is not dict or reference.get("kind") != "receipt.check"
+            or reference.get("resourceId") != receipt_id):
         raise batches.Failure("parked", "artifact_missing", "The check result is unavailable.")
-    return _read_result(client, reference)
+    status, historical = _read_result(client, reference)
+    from .service_quality import receipt_check_projection
+    from .verifier import normalize_target
+    projected = receipt_check_projection(historical.get("status", status), historical)
+    if (historical.get("receipt_id") != receipt_id
+            or target is not None and historical.get("expected_target") != normalize_target(target)
+            or projected != data):
+        raise batches.Failure("parked", "artifact_invalid_content", "The check result could not be verified.")
+    return status, historical
 
 
 def perform(args):

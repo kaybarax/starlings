@@ -14,7 +14,7 @@ import unittest
 from types import SimpleNamespace
 
 from fixtures import Fixture, environment, git
-from starlings import batches, migrations, runner, signer, store, verifier
+from starlings import batches, cli_client, migrations, runner, signer, store, verifier
 from starlings.policy import preset, render
 from starlings.cli_service_bootstrap import BootstrapError, _configuration, _legacy_02_proven, _private_state
 from starlings.store import MIGRATION_NAMES, SCHEMA_VERSION
@@ -385,10 +385,71 @@ class CliClientTests(unittest.TestCase):
             self._assert_role_free_client(client)
 
     def test_nonterminal_operation_keeps_structured_handle_without_fake_success(self):
-        handle = {"id": "operation-test", "state": "running", "terminalOutcome": None}
+        from starlings.operations import snapshot_request
+
+        request = Request("plan.create", {"batch": "b1", "gate": "staging"}, {}, "cli-test")
+        _, digest, _ = snapshot_request(request)
+        handle = {"id": "operation-test", "method": request.method,
+                  "idempotencyKey": request.idempotency_key, "requestDigest": digest,
+                  "state": "running", "terminalOutcome": None}
         response = SimpleNamespace(ok=True, data=handle, error=None, operation_handle=handle)
-        _, result = _complete(None, response)
+        _, result = _complete(None, response, request=request)
         self.assertEqual(result, ("pending", {"operation_handle": handle}))
+
+    def test_real_clientport_prior_run_response_cannot_satisfy_new_force_fresh_request(self):
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "plan", "b1") as client:
+            plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+
+        class SubstitutePriorResponse:
+            def __init__(self, delegate):
+                self.delegate = delegate
+                self.saved = None
+
+            def call(self, request):
+                return self.delegate.call(request)
+
+            def submit(self, request, *, interrupt=None):
+                current = self.delegate.submit(request, interrupt=interrupt)
+                if self.saved is None:
+                    self.saved = current
+                    return current
+                return self.saved
+
+        with local_quality_client(args, "run", plan["plan_id"]) as client:
+            substituted = SubstitutePriorResponse(client)
+            self.assertEqual(cli_client.run(substituted, plan_id=plan["plan_id"])[0], "ok")
+            with self.assertRaises(batches.Failure) as caught:
+                cli_client.run(substituted, plan_id=plan["plan_id"], force_fresh=True)
+        self.assertEqual(caught.exception.code, "operation_handle_invalid")
+
+    def test_terminal_run_artifact_removed_from_response_fails_closed(self):
+        from starlings.service import Response
+
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "plan", "b1") as client:
+            plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+
+        class RemoveResponseArtifact:
+            def __init__(self, delegate):
+                self.delegate = delegate
+                self.request = None
+
+            def call(self, request):
+                return self.delegate.call(request)
+
+            def submit(self, request, *, interrupt=None):
+                self.request = request
+                response = self.delegate.submit(request, interrupt=interrupt)
+                data = dict(response.data or {})
+                data.pop("resultArtifact", None)
+                return Response(response.ok, data, response.error, response.operation_handle)
+
+        with local_quality_client(args, "run", plan["plan_id"]) as client:
+            adapted = RemoveResponseArtifact(client)
+            with self.assertRaises(batches.Failure) as caught:
+                cli_client.run(adapted, plan_id=plan["plan_id"])
+        self.assertEqual(caught.exception.code, "operation_handle_invalid")
 
     def test_public_plan_run_cached_and_forced_run_check_and_cancel(self):
         code, planned = self.cli("plan", "b1", "--gate", "staging")
