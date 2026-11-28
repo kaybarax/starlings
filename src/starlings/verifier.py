@@ -9,13 +9,13 @@ import stat
 import tempfile
 import tomllib
 
-from . import gitops, signer
+from . import gitops, signer, topology
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import ApprovalPlan, BoundApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, RetryBoundPlan, RetryPlan, plan_from_dict
 from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
-from .policy import PolicyError, parse, validate_port_binding
+from .policy import PolicyError, parse, validate as validate_policy, validate_port_binding
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
 
@@ -51,18 +51,17 @@ def trusted_policy(ctx, digest):
 
 def trust_resources(ctx, authority, policy):
     c = ctx.store.connection
-    branches = {policy["staging"], policy["release"]}
+    branches = set(topology.effective_targets(policy))
     current = current_trust(c, authority)
     if current is not None:
-        try:
-            previous = trusted_policy(ctx, current["digest"])
-            branches.update((previous["staging"], previous["release"]))
-        except (Failure, PolicyError, UnicodeError):
-            pass
+        previous = trusted_policy(ctx, current["digest"])
+        branches.update(topology.effective_targets(previous))
     lanes = set()
     for row in c.execute("SELECT * FROM batches WHERE authority = ?", (str(authority),)).fetchall():
-        branches.update((row["staging"], row["release"]))
-        if json.loads(row["policy"])["gates"]["task"]["scope"] != "none":
+        batch_policy = json.loads(row["policy"])
+        validate_policy(batch_policy)
+        branches.update(topology.effective_targets(batch_policy))
+        if batch_policy["gates"]["task"]["scope"] != "none":
             lanes.update(f"lane:{row['name']}/{lane['name']}" for lane in c.execute("SELECT name FROM lanes WHERE batch = ?", (row["name"],)).fetchall())
     return sorted(f"target:{authority}:refs/heads/{branch}" for branch in branches) + sorted(lanes)
 
@@ -161,6 +160,9 @@ def record_trust(ctx, authority, commit, review, supersedes, digest, blob, polic
 
 
 def gate_target(policy, gate):
+    managed = topology.managed_topology(policy)
+    if managed is not None:
+        return "refs/heads/" + managed.target
     return "refs/heads/" + (policy["release"] if gate == "release" else policy["staging"])
 
 

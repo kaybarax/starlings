@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 
-from . import gitops, upstream, verifier
+from . import gitops, upstream, verifier, policy as policy_module
 from .errors import ApiError
 from .service_artifacts import ArtifactError
 from .service import Response, _failure
@@ -41,20 +41,21 @@ def _provenance_digest(service, authority, refs):
     store = service.context.store
     connection = store.connection
     with store._operation_lock:
+        placeholders = ",".join("?" for _ in refs)
         baseline = [dict(row) for row in connection.execute(
             "SELECT target_ref,record_id,version FROM provenance_active_baselines "
-            "WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref",
+            f"WHERE authority=? AND target_ref IN ({placeholders}) ORDER BY target_ref",
             (str(authority), *refs),
         )]
         parks = [dict(row) for row in connection.execute(
             "SELECT park_id,target_ref,expected_head,observed_head,baseline_record_id,baseline_version,reason,created "
-            "FROM provenance_parks WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref,created,park_id",
+            f"FROM provenance_parks WHERE authority=? AND target_ref IN ({placeholders}) ORDER BY target_ref,created,park_id",
             (str(authority), *refs),
         )]
         resolutions = [dict(row) for row in connection.execute(
             "SELECT record_id,park_id,target_ref,expected_head,observed_head,baseline_record_id,baseline_version,"
             "predecessor_head,accepted_head,source_direction,review_reason,evidence_refs_json,operation_id,created "
-            "FROM provenance_park_resolutions WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref,created,record_id",
+            f"FROM provenance_park_resolutions WHERE authority=? AND target_ref IN ({placeholders}) ORDER BY target_ref,created,record_id",
             (str(authority), *refs),
         )]
     value = json.dumps({"baselines": baseline, "parks": parks, "resolutions": resolutions},
@@ -63,12 +64,16 @@ def _provenance_digest(service, authority, refs):
 
 
 def fence(service, request):
-    if request.arguments or request.expected or request.idempotency_key is not None:
+    if (type(request.arguments) is not dict
+            or set(request.arguments) not in (set(), {"trunkBatch"})
+            or request.expected or request.idempotency_key is not None):
         return _failure("invalid_request")
     if service.authority is None:
         return _failure("unsupported")
     try:
         authority = service.authority
+        if "trunkBatch" in request.arguments:
+            return _trunk_fence(service, request.arguments["trunkBatch"])
         result = {}
         policy = upstream.governing(service.context, authority, result=result)
         release, staging = upstream.branches(policy)
@@ -93,6 +98,52 @@ def fence(service, request):
             "provenanceDigest": provenance_digest,
         })
     except (upstream.Failure, OSError, ValueError):
+        return _failure("parked_conflict")
+
+
+def _trunk_fence(service, batch_name):
+    """Resolve a one-target fence only from a registered, currently trusted batch."""
+    if type(batch_name) is not str or not batch_name or len(batch_name) > 128:
+        return _failure("invalid_request")
+    store, authority = service.context.store, service.authority
+    try:
+        row = store.connection.execute(
+            "SELECT authority,policy,policy_digest FROM batches WHERE name=?", (batch_name,),
+        ).fetchone()
+        trusted = verifier.current_trust(store.connection, str(authority))
+        if (row is None or row["authority"] != str(authority) or trusted is None
+                or row["policy_digest"] != trusted["digest"]):
+            return _failure("policy_denied")
+        policy = verifier.trusted_policy(service.context, trusted["digest"])
+        stored_policy = json.loads(row["policy"])
+        managed = policy_module.managed_topology(policy)
+        if managed is None or stored_policy != policy:
+            return _failure("policy_denied")
+        target_ref = f"refs/heads/{managed.target}"
+        local = gitops.ref_value(authority, target_ref) if authority.exists() else None
+        if policy["authority"]["mode"] == "mirror":
+            observations = upstream.heads(service.context.root, policy)
+            upstream_head = observations.get(managed.target)
+        elif policy["authority"]["mode"] == "local-bare":
+            upstream_head = None
+        else:
+            return _failure("policy_denied")
+        if upstream_head is not None and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", upstream_head):
+            return _failure("parked_conflict")
+        version, digest, source = trusted["seq"], trusted["digest"], "trusted"
+        provenance_digest = _provenance_digest(service, authority, (target_ref,))
+        return Response(True, {
+            "resourceVersion": version,
+            "policyDigest": digest,
+            "policySource": source,
+            "topology": "trunk-only",
+            "targetRef": target_ref,
+            "expectedLocalTargetObjectId": local,
+            "expectedUpstreamTargetObjectId": upstream_head,
+            "provenanceDigest": provenance_digest,
+        })
+    except (upstream.Failure, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError,
+            policy_module.PolicyError):
         return _failure("parked_conflict")
 
 
@@ -269,6 +320,12 @@ class _ServiceDispatchFence:
     def __init__(self, service, expected):
         self.service = service
         self.expected = dict(expected)
+        self.trunk = expected.get("topology") == "trunk-only"
+        if self.trunk:
+            branch = expected["targetRef"].removeprefix("refs/heads/")
+            self.expected_local = {branch: expected["expectedLocalTargetObjectId"]}
+            self.expected_upstream = {branch: expected["expectedUpstreamTargetObjectId"]}
+            return
         self.expected_local = {
             expected["releaseRef"].removeprefix("refs/heads/"): expected["expectedLocalReleaseObjectId"],
             expected["stagingRef"].removeprefix("refs/heads/"): expected["expectedLocalStagingObjectId"],
@@ -280,6 +337,32 @@ class _ServiceDispatchFence:
 
     def __call__(self, policy, local_heads, upstream_heads, *, result=None):
         authority = self.service.authority
+        if self.trunk:
+            managed = policy_module.managed_topology(policy)
+            trusted = verifier.current_trust(
+                self.service.context.store.connection, str(authority),
+            )
+            target_ref = f"refs/heads/{managed.target}" if managed is not None else None
+            version, digest, source = _trusted_version(self.service, authority, policy)
+            provenance_digest = _provenance_digest(
+                self.service, authority, (self.expected["targetRef"],),
+            )
+            matches = (
+                trusted is not None and managed is not None
+                and target_ref == self.expected["targetRef"]
+                and version == self.expected["resourceVersion"]
+                and digest == self.expected["policyDigest"]
+                and source == self.expected["policySource"] == "trusted"
+                and provenance_digest == self.expected["provenanceDigest"]
+                and local_heads == self.expected_local
+                and upstream_heads == self.expected_upstream
+            )
+            if not matches:
+                observed = {"authority_heads": dict(local_heads), "upstream_heads": dict(upstream_heads)}
+                if result is not None:
+                    result.update(observed)
+                raise upstream.Failure("stale", "service-fence", "the accepted trunk fence changed before the next owner write", result if result is not None else observed)
+            return
         release, staging = upstream.branches(policy)
         version, digest, source = _trusted_version(self.service, authority, policy)
         provenance_digest = _provenance_digest(
@@ -308,7 +391,9 @@ class _ServiceDispatchFence:
             )
 
     def local_write_succeeded(self, branch, old, new):
-        if branch not in self.expected_local or self.expected_local[branch] != old:
+        if (branch not in self.expected_local or self.expected_local[branch] != old
+                or type(new) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", new)
+                or old == new):
             raise upstream.Failure(
                 "stale", "service-fence",
                 "an owner ref write did not match the accepted local-head progression",

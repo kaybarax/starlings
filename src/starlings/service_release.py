@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from . import audit, batches, promotion, release, service_authority, upstream
+from . import audit, batches, promotion, release, service_authority, upstream, verifier
 from .errors import ApiError
 from .service import Request, Response, _failure, execution_interrupt
 
@@ -21,8 +21,12 @@ _EXPECTED_KEYS = {
     "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId",
     "provenanceDigest",
 }
+_TRUNK_EXPECTED_KEYS = {
+    "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
+    "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
+}
 _ARGUMENT_KEYS = {
-    "releaseMode", "timeoutSeconds", "leaseSeconds", "approvalReview", "allowUnprotected", "ownerLabel",
+    "releaseMode", "timeoutSeconds", "leaseSeconds", "approvalReview", "allowUnprotected", "ownerLabel", "trunkBatch",
 }
 _MODES = {"dry-run", "promote", "publish"}
 
@@ -45,7 +49,22 @@ def _object_id(value):
     )
 
 
-def _valid_expected(expected):
+def _valid_expected(expected, *, trunk=False):
+    if trunk:
+        return (
+            type(expected) is dict and set(expected) == _TRUNK_EXPECTED_KEYS
+            and type(expected.get("resourceVersion")) is int and expected["resourceVersion"] >= 0
+            and _digest(expected.get("policyDigest"))
+            and expected.get("policySource") == "trusted"
+            and expected.get("topology") == "trunk-only"
+            and type(expected.get("targetRef")) is str
+            and expected["targetRef"].startswith("refs/heads/")
+            and len(expected["targetRef"]) <= 512
+            and all(_object_id(expected.get(key)) for key in (
+                "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId",
+            ))
+            and _digest(expected.get("provenanceDigest"))
+        )
     return (
         type(expected) is dict and set(expected) == _EXPECTED_KEYS
         and type(expected.get("resourceVersion")) is int and expected["resourceVersion"] >= 0
@@ -69,7 +88,8 @@ def _valid_expected(expected):
 class _FenceRequest:
     """Read-only shape for the existing authority.fence.get owner."""
 
-    arguments = {}
+    def __init__(self, arguments=None):
+        self.arguments = arguments or {}
     expected = {}
     idempotency_key = None
 
@@ -84,6 +104,20 @@ class _ReleaseApprovalGrant:
         self.evaluation = evaluation
 
     def _owner_fence(self, ctx, plan_row, candidate, target):
+        if self.fence.trunk:
+            branch = self.fence.expected["targetRef"].removeprefix("refs/heads/")
+            base = self.fence.expected_local[branch]
+            if (plan_row["authority"] != str(self.service.authority)
+                    or plan_row["gate"] != "release"
+                    or target != self.fence.expected["targetRef"]
+                    or candidate.get("target") not in (target, branch)
+                    or candidate.get("base") != base):
+                raise batches.Failure("stale", "service-fence", "the accepted trunk candidate or base changed")
+            policy = verifier.trusted_policy(
+                ctx, self.fence.expected["policyDigest"],
+            )
+            upstream._service_fence_check(self.fence, self.service.authority, policy)
+            return
         release_branch = self.fence.expected["releaseRef"].removeprefix("refs/heads/")
         staging_branch = self.fence.expected["stagingRef"].removeprefix("refs/heads/")
         expected_parents = [
@@ -156,10 +190,16 @@ def validate(service, request, *, check_fence=True, require_key=False):
             type(args["ownerLabel"]) is not str or not args["ownerLabel"].strip()
             or len(args["ownerLabel"]) > 128):
         return _failure("invalid_request")
-    if not _valid_expected(request.expected):
+    trunk_batch = args.get("trunkBatch")
+    if "trunkBatch" in args and (type(trunk_batch) is not str or not trunk_batch or len(trunk_batch) > 128):
+        return _failure("invalid_request")
+    trunk = "trunkBatch" in args
+    if not _valid_expected(request.expected, trunk=trunk):
         return _failure("invalid_request")
     if check_fence:
-        observed = service_authority.fence(service, _FenceRequest())
+        observed = service_authority.fence(service, _FenceRequest(
+            {"trunkBatch": trunk_batch} if trunk else {},
+        ))
         if not observed.ok:
             return observed
         if observed.data != request.expected:
@@ -292,6 +332,7 @@ def dispatch(service, request, authority_result):
     if interrupt is not None and not hasattr(interrupt, "is_set"):
         return _failure("invalid_request")
     try:
+        owner_kwargs = {"batch": args["trunkBatch"]} if "trunkBatch" in args else {}
         status, result = release.release(
             service.context, authority=service.authority, mode=(
                 "dry-run" if args.get("releaseMode", "promote") == "dry-run" else
@@ -305,6 +346,7 @@ def dispatch(service, request, authority_result):
             timeout=args.get("timeoutSeconds"), owner=active[1].operation_id,
             seconds=args.get("leaseSeconds", 600),
             allow_unprotected=args.get("allowUnprotected", False), interrupt=interrupt,
+            **owner_kwargs,
             _service_fence=fence, _service_approval=service_approval,
         )
     except batches.Failure as exc:
