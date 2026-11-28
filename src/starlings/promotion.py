@@ -285,25 +285,61 @@ def mark(ctx, lease, promotion_id, state, observed, resolution=None):
         return tx.execute("UPDATE promotions SET state = ?, observed = ?, resolution = COALESCE(?, resolution), finished = ? WHERE id = ? AND state IN ('intent', 'ambiguous')", (state, observed, resolution, ctx.store.clock(), promotion_id)).rowcount
 
 
-def reconcile_target(ctx, lease, repository, target):
+def _recovery_before_effect(service_fence, subject, lease):
+    if service_fence is not None and not service_fence.before_effect(subject, lease):
+        raise Failure("stale", "recovery-fence", "accepted recovery state changed; recovery is parked")
+
+
+def reconcile_target(ctx, lease, repository, target, *, _service_fence=None, _service_batch=None,
+                     _service_authority=None, _action_sink=None):
     actions = []
-    for row in ctx.store.connection.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND state = 'intent' ORDER BY created", (repository, target)).fetchall():
+    if _service_batch is None:
+        rows = ctx.store.connection.execute(
+            "SELECT * FROM promotions WHERE repository = ? AND target = ? AND state = 'intent' ORDER BY created",
+            (repository, target),
+        ).fetchall()
+    else:
+        if _service_authority is None:
+            rows = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE batch=? AND repository=? AND target=? AND state='intent' ORDER BY created",
+                (_service_batch, repository, target),
+            ).fetchall()
+        else:
+            rows = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE batch=? AND authority=? AND repository=? AND target=? AND state='intent' ORDER BY created",
+                (_service_batch, _service_authority, repository, target),
+            ).fetchall()
+    for row in rows:
+        subject = {"kind": "promotion", "id": row["id"]}
+        _recovery_before_effect(_service_fence, subject, lease)
         observed, problems = landed_problems(repository, target, row["new"], row["tree"], json.loads(row["parents"]))
         action = {"kind": "promotion", "promotion_id": row["id"], "plan_id": row["plan_id"], "receipt_id": row["receipt_id"], "target": target, "old": row["old"], "new": row["new"], "observed": observed, "recovered": True}
         if observed == row["new"] and not problems:
+            _recovery_before_effect(_service_fence, subject, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 record = complete(ctx, tx, row, observed)
+            if _service_fence is not None:
+                if record is None or not _service_fence.confirm_promotion(row["id"], "landed", observed, lease):
+                    raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action.update({"state": "landed", "promotion": record.to_dict() if record else None})
             if record is not None and row["gate"] == "staging":
                 action.update(disposition_view(ctx, row["batch"], row["candidate_id"], row["new"]))
         elif observed == row["old"]:
-            mark(ctx, lease, row["id"], "not-applied", observed)
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, row["id"], "not-applied", observed)
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(row["id"], "not-applied", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action["state"] = "not-applied"
         else:
-            mark(ctx, lease, row["id"], "ambiguous", observed)
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, row["id"], "ambiguous", observed)
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(row["id"], "ambiguous", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action.update({"state": "ambiguous", "reasons": problems})
         actions.append(action)
+        if _action_sink is not None:
+            _action_sink.append(action)
     return actions
 
 
@@ -758,10 +794,21 @@ def group_alive(pgid):
     return True
 
 
-def interrupt_run(ctx, run, mirror, guest):
+def interrupt_run(ctx, run, mirror, guest, *, _service_fence=None, lease=None):
     action = {"kind": "run", "run_id": run["id"], "plan_id": run["plan_id"], "state": "interrupted", "killed_groups": [], "released_leases": [], "removed_worktrees": []}
     c = ctx.store.connection
-    for row in c.execute("SELECT * FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall():
+    process_rows = c.execute("SELECT * FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall()
+    subject = {"kind": "run", "id": run["id"]}
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
+        # A service recovery never kills a process it finds live and never
+        # invokes a guest runtime. Those cases remain pending for an approved
+        # cleanup path or a later observation of actual process death.
+        if guest:
+            return {**action, "state": "pending", "reason": "guest-cleanup-requires-approved-runtime"}
+        if any(group_alive(row["pgid"]) for row in process_rows):
+            return {**action, "state": "pending", "reason": "worker-still-live"}
+    for row in process_rows:
         if guest:
             from .runner import stop_container
             stop_container(f"starlings-{run['id'].removeprefix('run-')}-{row['check_id']}")
@@ -774,25 +821,45 @@ def interrupt_run(ctx, run, mirror, guest):
                     pass
                 time.sleep(0.01)
             action["killed_groups"].append(row["pgid"])
+        if _service_fence is not None:
+            _recovery_before_effect(_service_fence, subject, lease)
         shutil.rmtree(row["job"], ignore_errors=True)
+        if _service_fence is not None and Path(row["job"]).exists():
+            return {**action, "state": "pending", "reason": "job-cleanup-unconfirmed"}
     action["groups_reaped"] = not any(group_alive(row["pgid"]) for row in c.execute("SELECT pgid FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall())
+    if _service_fence is not None and not action["groups_reaped"]:
+        return {**action, "state": "pending", "reason": "process-cleanup-unconfirmed"}
     runs = ctx.root / "worktrees" / "runs" / run["id"]
     if runs.is_dir():
         for worktree in sorted(runs.iterdir()):
+            if _service_fence is not None:
+                _recovery_before_effect(_service_fence, subject, lease)
             gitops.git(mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
             action["removed_worktrees"].append(str(worktree))
+            if _service_fence is not None and worktree.exists():
+                return {**action, "state": "pending", "reason": "worktree-cleanup-unconfirmed"}
+        if _service_fence is not None:
+            _recovery_before_effect(_service_fence, subject, lease)
         shutil.rmtree(runs, ignore_errors=True)
+        if _service_fence is not None and runs.exists():
+            return {**action, "state": "pending", "reason": "worktree-cleanup-unconfirmed"}
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
     gitops.git(mirror, "worktree", "prune")
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
     with ctx.store.transaction() as tx:
         action["released_leases"] = [row["resource"] for row in tx.execute("SELECT resource FROM leases WHERE owner = ? ORDER BY resource", (run["id"],)).fetchall()]
         tx.execute("DELETE FROM leases WHERE owner = ?", (run["id"],))
         if action["groups_reaped"]:
             tx.execute("DELETE FROM run_processes WHERE run_id = ?", (run["id"],))
         tx.execute("UPDATE runs SET state = 'interrupted', reason = ?, finished = ? WHERE id = ? AND state = 'running'", ("runner lost; interrupted by recovery, no receipt is signed", ctx.store.clock(), run["id"]))
+    if _service_fence is not None and not _service_fence.confirm_run(run["id"], action["groups_reaped"], lease):
+        raise Failure("stale", "recovery-fence", "run recovery transition could not be confirmed; recovery is parked", action)
     return action
 
 
-def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
+def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds, *, _service_fence=None):
     if outcome not in ("landed", "not-applied"):
         raise invalid("--as: expected landed or not-applied")
     c = ctx.store.connection
@@ -804,7 +871,9 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
     lease = acquire(ctx, target_resource(row["gate"], b, row["target"]), owner, seconds)
     repository = Path(row["repository"])
     result = {"batch": b["name"], "promotion_id": promotion_id, "as": outcome, "target": row["target"], "old": row["old"], "new": row["new"]}
+    subject = {"kind": "promotion", "id": promotion_id}
     try:
+        _recovery_before_effect(_service_fence, subject, lease)
         observed = gitops.resolve(repository, row["target"])
         result["observed"] = observed
         contains = observed is not None and gitops.git(repository, "cat-file", "-e", row["new"] + "^{commit}", ok=(0, 1, 128)).returncode == 0 and gitops.is_ancestor(repository, row["new"], observed)
@@ -812,14 +881,20 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
             shape = contains and gitops.tree_of(repository, row["new"]) == row["tree"] and list(gitops.parents_of(repository, row["new"])) == json.loads(row["parents"])
             if not shape:
                 raise Failure("blocked", "resolution-refused", f"{row['target']} is {observed}, which does not contain the promoted commit {row['new']}; it cannot be recorded as landed", result)
+            _recovery_before_effect(_service_fence, subject, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 record = complete(ctx, tx, row, observed, "operator:landed")
+            if _service_fence is not None and (record is None or not _service_fence.confirm_promotion(promotion_id, "landed", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion resolution transition could not be confirmed; recovery is parked", result)
             result.update({"state": "landed", "promotion": record.to_dict() if record else None})
         else:
             if contains:
                 raise Failure("blocked", "resolution-refused", f"{row['target']} is {observed}, which contains the promoted commit {row['new']}; it cannot be recorded as not applied", result)
-            mark(ctx, lease, promotion_id, "not-applied", observed, "operator:not-applied")
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, promotion_id, "not-applied", observed, "operator:not-applied")
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(promotion_id, "not-applied", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion resolution transition could not be confirmed; recovery is parked", result)
             result["state"] = "not-applied"
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", str(exc), result) from exc
@@ -828,7 +903,7 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
     return "ok", result
 
 
-def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
+def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600, *, _service_fence=None):
     from .batches import reconcile_lane
     owner = owner or default_owner()
     c = ctx.store.connection
@@ -836,7 +911,7 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
     if (resolve is None) != (outcome is None):
         raise invalid("--resolve and --as must be given together")
     if resolve is not None:
-        return resolve_ambiguous(ctx, b, resolve, outcome, owner, seconds)
+        return resolve_ambiguous(ctx, b, resolve, outcome, owner, seconds, _service_fence=_service_fence)
     result = {"batch": batch, "actions": [], "skipped": [], "parked": []}
     authority = str(Path(b["authority"]))
     targets = {(authority, f"refs/heads/{b['staging']}", "staging"), (authority, f"refs/heads/{b['release']}", "release")}
@@ -849,8 +924,23 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             result["skipped"].append({"target": target, "reason": str(exc)})
             continue
         held = {}
+        action_sink = []
         try:
-            result["actions"].extend(reconcile_target(ctx, lease, repository, target))
+            _recovery_before_effect(_service_fence, {"kind": "target", "id": target, "gate": gate}, lease)
+            reconcile_target(
+                ctx, lease, repository, target, _service_fence=_service_fence,
+                _service_batch=b["name"] if _service_fence is not None else None,
+                _service_authority=b["authority"] if _service_fence is not None else None,
+                _action_sink=action_sink,
+            )
+            result["actions"].extend(action_sink)
+        except Failure as exc:
+            if exc.code != "recovery-fence":
+                raise
+            result["actions"].extend(action_sink)
+            if type(exc.data) is dict and exc.data.get("kind") == "promotion":
+                result["actions"].append(exc.data)
+            result["skipped"].append({"target": target, "reason": "fence-changed"})
         finally:
             release(ctx, lease, held)
     for lane in [row["name"] for row in c.execute("SELECT name FROM lanes WHERE batch = ? ORDER BY position", (batch,)).fetchall()]:
@@ -860,8 +950,18 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             result["skipped"].append({"lane": lane, "reason": str(exc)})
             continue
         held = {}
+        action_sink = []
         try:
-            result["actions"].extend(reconcile_lane(ctx, lease, b, lane, strict=False))
+            _recovery_before_effect(_service_fence, {"kind": "lane", "id": lane}, lease)
+            reconcile_lane(ctx, lease, b, lane, strict=False, _service_fence=_service_fence, _action_sink=action_sink)
+            result["actions"].extend(action_sink)
+        except Failure as exc:
+            if exc.code != "recovery-fence":
+                raise
+            result["actions"].extend(action_sink)
+            if type(exc.data) is dict and exc.data.get("kind") in {"promotion", "include"}:
+                result["actions"].append(exc.data)
+            result["skipped"].append({"lane": lane, "reason": "fence-changed"})
         finally:
             release(ctx, lease, held)
     mirror = Path(b["mirror"])
@@ -873,7 +973,18 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             continue
         held = {}
         try:
-            result["actions"].append(interrupt_run(ctx, run, mirror, json.loads(run["plan_record"])["environment"] == "guest"))
+            _recovery_before_effect(_service_fence, {"kind": "run", "id": run["id"]}, lease)
+            action = interrupt_run(ctx, run, mirror, json.loads(run["plan_record"])["environment"] == "guest", _service_fence=_service_fence, lease=lease)
+            if action.get("state") == "pending":
+                result["skipped"].append({"run_id": run["id"], "reason": action.get("reason", "cleanup-pending")})
+            else:
+                result["actions"].append(action)
+        except Failure as exc:
+            if exc.code != "recovery-fence":
+                raise
+            if type(exc.data) is dict and exc.data.get("kind") == "run":
+                result["actions"].append(exc.data)
+            result["skipped"].append({"run_id": run["id"], "reason": "fence-changed"})
         finally:
             release(ctx, lease, held)
     result["parked"] = [{"promotion_id": row["id"], "target": row["target"], "old": row["old"], "new": row["new"], "observed": row["observed"]} for row in c.execute("SELECT * FROM promotions WHERE batch = ? AND state = 'ambiguous' ORDER BY created", (batch,)).fetchall()]

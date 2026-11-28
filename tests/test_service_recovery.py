@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from fixtures import Fixture, policy_text
+from starlings import batches, promotion, runner, service_recovery, verifier
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
+from test_promotion import PromotionCase, gated_policy
+import test_verifier as tv
+
+
+def coordinator_context():
+    mode = ModeConfiguration.bootstrap({
+        "deploymentMode": "cooperative", "modeGeneration": "recovery-test",
+        "modeConfigurationDigest": "sha256:" + "d" * 64,
+    })
+    return AuthorityContext(mode, "recovery-coordinator", frozenset({"coordinator"}))
+
+
+class ServiceRecoveryFenceTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture(policy=policy_text())
+        self.addCleanup(self.fixture.close)
+        self.context = self.fixture.context()
+        self.addCleanup(self.context.close)
+        commit = self.fixture.head("dev")
+        verifier.trust(self.context, str(self.fixture.authority), commit, "review:recovery-test")
+        batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
+        self.service = AuthorityService(self.context, coordinator_context(), self.fixture.authority)
+
+    def request(self, *, batch="batch1", resource_type="promotion-batch", owner="test-owner", seconds=60):
+        args = {"resourceType": resource_type, "batch": batch, "owner": owner, "leaseSeconds": seconds}
+        if resource_type == "promotion":
+            args.update({"promotionId": "promotion-1", "outcome": "landed"})
+        return Request("recovery.reconcile" if resource_type == "promotion-batch" else "recovery.resolve", args)
+
+    def test_batch_fence_is_owned_bounded_and_validated(self):
+        request = self.request()
+        observed = service_recovery.fence(self.service, request)
+        self.assertTrue(observed.ok, observed.error)
+        self.assertEqual(set(observed.data), {"resourceVersion", "policyDigest", "journalDigest", "refDigest"})
+        request = Request(request.method, request.arguments, observed.data, "recover-batch-key-001")
+        self.assertIsNone(service_recovery.validate(self.service, request, require_key=True))
+        self.assertTrue(service_recovery.owner_fence(self.service, request))
+
+    def test_rejects_foreign_batch_and_resource_type_collision(self):
+        foreign = self.request(batch="missing-batch")
+        self.assertFalse(service_recovery.fence(self.service, foreign).ok)
+        window_shape = Request("recovery.reconcile", {
+            "resourceType": "release-window", "windowId": "window1",
+        })
+        self.assertFalse(service_recovery.validate(self.service, window_shape).ok)
+
+    def test_rejects_booleans_as_lease_seconds_and_malformed_record_ids(self):
+        invalid_seconds = self.request(seconds=True)
+        fence = service_recovery.fence(self.service, self.request())
+        self.assertFalse(service_recovery.validate(
+            self.service, Request(invalid_seconds.method, invalid_seconds.arguments, fence.data),
+        ).ok)
+        malformed = self.request(resource_type="promotion")
+        malformed.arguments["promotionId"] = "../promotion-1"
+        self.assertFalse(service_recovery.validate(
+            self.service, Request(malformed.method, malformed.arguments, {}),
+        ).ok)
+
+    def test_exact_expected_fence_mismatch_is_stale(self):
+        request = self.request()
+        fence = service_recovery.fence(self.service, request).data
+        changed = {**fence, "journalDigest": "0" * 64}
+        response = service_recovery.validate(
+            self.service, Request(request.method, request.arguments, changed, "recover-batch-key-002"),
+        )
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "stale_candidate")
+
+    def test_recovery_guard_advances_only_declared_owner_row_transition(self):
+        request = self.request()
+        accepted = service_recovery.fence(self.service, request)
+        request = Request(request.method, request.arguments, accepted.data, "recover-causal-key-001")
+        guard = service_recovery.owner_fence(self.service, request)
+        self.assertIsNotNone(guard)
+        lease = self.context.store.acquire("lane:batch1/ledger", "test-owner", 60)
+        self.addCleanup(lambda: self.context.store.release(lease))
+        subject = {"kind": "lane", "id": "ledger"}
+        self.assertTrue(guard.before_effect(subject, lease))
+        before = guard.expected["lane:ledger"]
+        after = {**before, "tip": "f" * 40}
+        with self.context.store.transaction() as connection:
+            connection.execute("UPDATE lanes SET tip=? WHERE batch=? AND name=?", ("f" * 40, "batch1", "ledger"))
+        transitions = {"lane:ledger": {"before": before, "after": after}}
+        self.assertTrue(guard.effect_succeeded(subject, lease, transitions))
+        self.assertTrue(guard.before_effect(subject, lease))
+
+    def test_recovery_guard_rejects_undeclared_or_foreign_drift(self):
+        request = self.request()
+        accepted = service_recovery.fence(self.service, request)
+        request = Request(request.method, request.arguments, accepted.data, "recover-causal-key-002")
+        guard = service_recovery.owner_fence(self.service, request)
+        lease = self.context.store.acquire("lane:batch1/ledger", "test-owner", 60)
+        self.addCleanup(lambda: self.context.store.release(lease))
+        subject = {"kind": "lane", "id": "ledger"}
+        with self.context.store.transaction() as connection:
+            connection.execute("UPDATE lanes SET tip=? WHERE batch=? AND name=?", ("f" * 40, "batch1", "ledger"))
+        self.assertFalse(guard.before_effect(subject, lease))
+        self.assertFalse(guard.effect_succeeded(subject, lease, {}))
+
+    def test_bounded_projection_omits_local_paths_and_private_fields(self):
+        value = {
+            "batch": "batch1",
+            "actions": [{"kind": "run", "run_id": "run-1", "job": "/private/job",
+                         "state": "interrupted", "groups_reaped": True}],
+            "skipped": [{"lane": "ledger", "reason": "/private/state/lease"}],
+            "parked": [{"promotion_id": "promotion-1", "target": "refs/heads/main",
+                        "observed": "a" * 40, "repository": "/private/authority.git"}],
+        }
+        projected = service_recovery.bounded_result("blocked", value)
+        self.assertLessEqual(len(str(projected).encode()), 65536)
+        self.assertNotIn("/private", str(projected))
+        self.assertEqual(projected["actions"][0]["groupsReaped"], True)
+        self.assertEqual(projected["parked"][0]["observedObjectId"], "a" * 40)
+
+
+class ServiceRecoveryOwnerTests(PromotionCase):
+    def _guarded_request(self, service, batch="b1"):
+        request = Request("recovery.reconcile", {
+            "resourceType": "promotion-batch", "batch": batch, "owner": "service-test", "leaseSeconds": 60,
+        })
+        accepted = service_recovery.fence(service, request)
+        self.assertTrue(accepted.ok, accepted.error)
+        request = Request(request.method, request.arguments, accepted.data, "service-recover-key-0001")
+        guard = service_recovery.owner_fence(service, request)
+        self.assertIsNotNone(guard)
+        return request, guard
+
+    def test_real_journal_recovery_runs_under_service_guard(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+
+        def crash(point, _info):
+            if point == "before-write":
+                raise KeyboardInterrupt("injected promotion crash")
+
+        with fixture.context(hook=crash) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        request, guard = self._guarded_request(service)
+        status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "ok")
+        self.assertEqual([(action["kind"], action["state"]) for action in result["actions"]], [("promotion", "not-applied")])
+        self.assertFalse(result["parked"])
+        self.assertTrue(service_recovery.fence(service, request).ok)
+
+    def test_landed_ref_is_confirmed_from_journal_and_observed_history(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+
+        def crash_after_ref_write(point, _info):
+            if point == "after-write":
+                raise KeyboardInterrupt("injected post-write crash")
+
+        with fixture.context(hook=crash_after_ref_write) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        _, guard = self._guarded_request(service)
+        status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "ok")
+        self.assertEqual([(action["kind"], action["state"]) for action in result["actions"]], [("promotion", "landed")])
+        self.assertEqual(fixture.head("main"), plan["candidate"]["commit"])
+
+    def test_task_promotion_recovery_advances_only_task_and_lane_rows(self):
+        fixture = self.make(gated_policy(task="full"))
+        self.ready(fixture)
+        self.assertEqual(fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))[0], "ok")
+        self.lane(fixture, "b1", "ledger", "ledger-task", {"ledger.txt": "updated total\n"})
+        pending = tv.ok(self, fixture.call("assemble", "b1", "ledger"), "pending")["pending"]
+        plan = tv.ok(self, tv.call(fixture, verifier.plan, "b1", "task", pending["candidate_id"]))
+        run = tv.ok(self, tv.call(fixture, runner.run, plan["plan_id"]))
+
+        def crash_after_ref_write(point, _info):
+            if point == "after-write":
+                raise KeyboardInterrupt("injected task-promotion crash")
+
+        with fixture.context(hook=crash_after_ref_write) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        _, guard = self._guarded_request(service)
+        status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "ok")
+        action = next(item for item in result["actions"] if item.get("kind") == "promotion")
+        self.assertEqual(action["state"], "landed")
+        task = context.store.connection.execute(
+            "SELECT state,included_commit FROM tasks WHERE batch='b1' AND name='ledger-task'",
+        ).fetchone()
+        self.assertEqual((task["state"], task["included_commit"]), ("included", pending["candidate"]["commit"]))
+
+    def test_staging_promotion_recovery_confirms_provenance_and_finalize_rows(self):
+        fixture = self.make(gated_policy(staging="full"))
+        self.ready(fixture)
+        self.assertEqual(fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))[0], "ok")
+        self.lane(fixture, "b1", "ledger", "ledger-task", {"ledger.txt": "updated total\n"})
+        tv.ok(self, fixture.call("assemble", "b1", "ledger"))
+        tv.ok(self, fixture.call("freeze", "b1", "ledger"))
+        staged = tv.ok(self, fixture.call("stage", "b1", ["ledger"]), "pending")
+        candidate = staged["candidates"][0]
+        plan = tv.ok(self, tv.call(fixture, verifier.plan, "b1", "staging", candidate["id"]))
+        run = tv.ok(self, tv.call(fixture, runner.run, plan["plan_id"]))
+
+        def crash_after_ref_write(point, _info):
+            if point == "after-write":
+                raise KeyboardInterrupt("injected staging-promotion crash")
+
+        with fixture.context(hook=crash_after_ref_write) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        _, guard = self._guarded_request(service)
+        status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "ok")
+        action = next(item for item in result["actions"] if item.get("kind") == "promotion")
+        self.assertEqual(action["state"], "landed")
+        staged_row = context.store.connection.execute("SELECT state FROM candidates WHERE id=?", (candidate["id"],)).fetchone()
+        self.assertEqual(staged_row["state"], "staged")
+        self.assertEqual(context.store.connection.execute(
+            "SELECT COUNT(*) FROM staged_candidate_provenance WHERE candidate_id=?", (candidate["id"],),
+        ).fetchone()[0], 1)
+
+    def test_injected_live_group_simulation_stays_pending(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+        process_job = fixture.root / "recovery-job-fixture"
+        process_job.mkdir()
+        with fixture.context() as owner_context:
+            with owner_context.store.transaction() as connection:
+                connection.execute("UPDATE runs SET state='running',receipt_id=NULL,finished=NULL WHERE id=?", (run["run_id"],))
+                connection.execute(
+                    "INSERT INTO run_processes(run_id,check_id,pgid,job,worktree) VALUES (?,?,?,?,?)",
+                    (run["run_id"], "injected", 12345, str(process_job), str(process_job)),
+                )
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        _, guard = self._guarded_request(service)
+        with patch("starlings.promotion.group_alive", return_value=True):
+            status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "blocked")
+        self.assertIn({"run_id": run["run_id"], "reason": "worker-still-live"}, result["skipped"])
+        row = context.store.connection.execute("SELECT state,receipt_id FROM runs WHERE id=?", (run["run_id"],)).fetchone()
+        self.assertEqual((row["state"], row["receipt_id"]), ("running", None))
+        self.assertEqual(context.store.connection.execute("SELECT COUNT(*) FROM run_processes WHERE run_id=?", (run["run_id"],)).fetchone()[0], 1)
+
+    def test_resolution_choice_is_checked_against_observed_history(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+
+        def crash(point, _info):
+            if point == "before-write":
+                raise KeyboardInterrupt("injected ambiguous promotion")
+
+        with fixture.context(hook=crash) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        unrelated = fixture.external_commit("main", "reports.txt", "report = unrelated\n")
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        _, guard = self._guarded_request(service)
+        status, result = promotion.recover(context, "b1", owner="service-test", seconds=60, _service_fence=guard)
+        self.assertEqual(status, "blocked")
+        promotion_id = result["parked"][0]["promotion_id"]
+
+        landed_args = {
+            "resourceType": "promotion", "batch": "b1", "promotionId": promotion_id,
+            "outcome": "landed", "owner": "service-test", "leaseSeconds": 60,
+        }
+        landed_request = Request("recovery.resolve", landed_args)
+        landed_fence = service_recovery.fence(service, landed_request)
+        self.assertTrue(landed_fence.ok, landed_fence.error)
+        landed_request = Request(landed_request.method, landed_args, landed_fence.data, "resolve-landed-key-001")
+        landed_guard = service_recovery.owner_fence(service, landed_request)
+        with self.assertRaisesRegex(batches.Failure, "does not contain the promoted commit"):
+            promotion.recover(context, "b1", resolve=promotion_id, outcome="landed", owner="service-test",
+                              seconds=60, _service_fence=landed_guard)
+        row = context.store.connection.execute("SELECT state,observed FROM promotions WHERE id=?", (promotion_id,)).fetchone()
+        self.assertEqual((row["state"], row["observed"]), ("ambiguous", unrelated))
+
+        not_applied_args = {**landed_args, "outcome": "not-applied"}
+        resolution = Request("recovery.resolve", not_applied_args)
+        resolution_fence = service_recovery.fence(service, resolution)
+        self.assertTrue(resolution_fence.ok, resolution_fence.error)
+        resolution = Request(resolution.method, not_applied_args, resolution_fence.data, "resolve-not-applied-key-1")
+        resolution_guard = service_recovery.owner_fence(service, resolution)
+        _, resolved = promotion.recover(context, "b1", resolve=promotion_id, outcome="not-applied",
+                                        owner="service-test", seconds=60, _service_fence=resolution_guard)
+        self.assertEqual((resolved["state"], resolved["observed"]), ("not-applied", unrelated))
+
+
+if __name__ == "__main__":
+    unittest.main()
