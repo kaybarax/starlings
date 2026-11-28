@@ -13,7 +13,7 @@ import re
 
 from . import audit, batches, gitops, runner, verifier
 from .errors import ApiError
-from .service_artifacts import ArtifactError, capture_service_result
+from .service_artifacts import ArtifactError, ArtifactRef, capture_service_result, read_service_result_page
 from .service import Response, _failure
 
 
@@ -525,6 +525,33 @@ def _artifact_failure(exc):
     # storage, and malformed-producer failures without exposing OS text.
     reason = exc.code if type(exc.code) is str and len(exc.code) <= 64 else "artifact_invalid_content"
     return _failure("parked_conflict", details={"reason": reason})
+
+
+def read_artifact(service, request):
+    """Read one immutable artifact page through the public client port."""
+    args = request.arguments
+    if (set(args) - {"reference", "cursor"} or "reference" not in args or request.expected
+            or ("cursor" in args and type(args["cursor"]) is not str)):
+        return _failure("invalid_request")
+    try:
+        reference = ArtifactRef.parse(args["reference"])
+    except ArtifactError:
+        return _failure("invalid_request")
+    try:
+        page = read_service_result_page(
+            service, reference, resource_id=reference.resource_id, kind=reference.kind,
+            cursor=args.get("cursor"),
+        )
+    except ArtifactError as exc:
+        if exc.code == "artifact_profile_denied":
+            return _failure("policy_denied")
+        if exc.code in {
+            "artifact_invalid_reference", "artifact_invalid_cursor", "artifact_stale_cursor",
+            "artifact_not_found", "artifact_authority_mismatch",
+        }:
+            return _failure("invalid_request")
+        return _artifact_failure(exc)
+    return Response(True, page.to_dict())
 
 
 def receipt_check_projection(status, data):

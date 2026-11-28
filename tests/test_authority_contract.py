@@ -260,6 +260,26 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(set(error["required"]), {"code", "message", "retryable", "remediation", "apiVersion", "schemaId"})
         self.assertEqual(set(error["properties"]["remediation"]["required"]), {"action"})
 
+    def test_result_artifact_read_is_closed_read_only_and_not_a_protected_mutation(self):
+        methods = [item["method"] for item in self.api["readOnlyMethods"]]
+        self.assertIn("artifact.read", methods)
+        self.assertNotIn("artifact.read", [row["method"] for row in self.matrix["operations"]])
+        variant = next(item for item in self.api["oneOf"]
+                       if item["properties"]["method"]["const"] == "artifact.read")
+        self.assertEqual(variant["properties"]["params"]["$ref"], "#/$defs/ArtifactReadQuery")
+        ref = self.api["$defs"]["ArtifactRef"]
+        self.assertFalse(ref["additionalProperties"])
+        self.assertEqual(set(ref["required"]), {
+            "schema", "profile", "kind", "resourceId", "authorityScope", "digest", "byteLength",
+        })
+        page = self.api["$defs"]["ArtifactPage"]
+        self.assertFalse(page["additionalProperties"])
+        self.assertEqual(page["properties"]["contentBase64"]["maxLength"], 43692)
+        response_data = self.api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]["oneOf"]
+        self.assertIn({"$ref": "#/$defs/ArtifactPage"}, response_data)
+        for name in ("Plan", "Run", "ReceiptCheck"):
+            self.assertEqual(self.api["$defs"][name]["properties"]["resultArtifact"]["$ref"], "#/$defs/ArtifactRef")
+
 
 if __name__ == "__main__":
     unittest.main()

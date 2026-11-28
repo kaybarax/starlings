@@ -71,7 +71,28 @@ read the same immutable result. Service authorization and resource ownership
 must still be established on every exposed read; the opaque reference and
 cursor alone grant no access.
 
-The page helper is implemented for owner integration but is not yet registered
-as a `ClientPort`/protected operation, and no thin CLI is routed through it.
-This contract and its fixture tests do not claim routed CLI compatibility or
-complete the MS1-30/API-33 gates.
+`artifact.read` is registered as a synchronous read-only `ClientPort` method,
+advertised by `authority.result_artifacts.v1`, and is not a protected or
+durable mutation. Its closed request contains the
+complete `reference` and an optional opaque `cursor`; the response contains the
+same reference, a byte `offset`, `contentBase64`, and a nullable `nextCursor`.
+The cursor is omitted on the first page. Reassemble decoded page bytes in
+offset order, then verify the reference's exact byte length and SHA-256 digest
+before parsing the canonical envelope. A cursor can be replayed for the same
+reference and authority, but cannot be transferred to another reference or
+authority.
+
+Malformed references/cursors, unknown profiles, missing artifacts, and
+resources outside the current authority return `invalid_request` without
+distinguishing those cases. An enforced authority refuses the legacy profile
+with `policy_denied` before artifact storage is opened. Storage and integrity
+failures use `parked_conflict` with a bounded reason. These
+reads do not create plans or runs. `receipt.check` still invokes the verifier
+on every call and only then captures that invocation's immutable result.
+
+The result reference is included on owner-produced plan creation, run start
+(including cached and failed outcomes), and receipt-check results. Durable
+operation replay returns the original terminal response and reference; it does
+not rerun the owner or replace the artifact. No thin CLI is routed through the
+method in this milestone, so this contract and its fixture tests do not claim
+routed CLI compatibility or complete the MS1-30/API-33 gates.

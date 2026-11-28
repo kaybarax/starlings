@@ -42,7 +42,7 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(
             result.data["supportedMethods"],
             [
-                "approval.create", "approval.revoke", "authority.discard", "authority.fence.get",
+                "approval.create", "approval.revoke", "artifact.read", "authority.discard", "authority.fence.get",
                 "authority.publish", "authority.sync", "candidate.stage", "capabilities.get",
                 "history.accept_out_of_band", "plan.create", "plan.get", "policy.trust",
                 "provenance.baseline.set", "quality.fence.get", "receipt.check", "receipt.get",
@@ -51,6 +51,7 @@ class AuthorityServiceTests(unittest.TestCase):
             ],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
+        self.assertIn("authority.result_artifacts.v1", result.data["capabilityIds"])
         self.assertNotIn("durable_operations", result.data["deferredFeatures"])
         self.assertNotIn("idempotency", result.data["deferredFeatures"])
         self.assertNotIn("audit_events", result.data["deferredFeatures"])
