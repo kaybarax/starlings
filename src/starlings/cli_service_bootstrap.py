@@ -60,30 +60,7 @@ def _private_file(path):
             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
 
 
-def _inspection_readonly_connection(database):
-    """Open without creating SQLite WAL/shm sidecars on a read path."""
-    wal = Path(str(database) + "-wal")
-    shm = Path(str(database) + "-shm")
-    if wal.exists():
-        # A live WAL database has already created its shared-memory index. If
-        # that index is absent, fail closed instead of letting SQLite create it.
-        if not shm.is_file() or shm.is_symlink():
-            _fail("read-only inspection cannot safely open a WAL without its existing shared-memory index")
-        query = "?mode=ro"
-    else:
-        # Immutable mode reads the checkpointed main database without opening
-        # WAL/shm sidecars, including SQLite databases whose header remembers WAL.
-        query = "?mode=ro&immutable=1"
-    connection = sqlite3.connect(
-        Path(database).resolve(strict=True).as_uri() + query,
-        uri=True, timeout=30, isolation_level=None,
-    )
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout = 30000")
-    return connection
-
-
-def _private_state(state_dir, *, readonly_connection_factory=migrations.readonly_connection):
+def _private_state_paths(state_dir):
     root = Path(state_dir)
     try:
         info = root.lstat()
@@ -104,10 +81,14 @@ def _private_state(state_dir, *, readonly_connection_factory=migrations.readonly
         if (not stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode)
                 or child.st_uid != os.geteuid() or stat.S_IMODE(child.st_mode) & 0o077):
             _fail()
-    # Validate through the migration framework's read-only path before Context
-    # can migrate or initialize the store.
+    return database
+
+
+def _private_state(state_dir):
+    """Validate existing state through the migration framework's read-only path."""
+    database = _private_state_paths(state_dir)
     try:
-        connection = readonly_connection_factory(database)
+        connection = migrations.readonly_connection(database)
         try:
             version = store_module._validate_database(connection)
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
@@ -301,19 +282,28 @@ def local_inspection_client(args):
     if state_dir is None:
         _fail("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
-    database, schema_version, ledger = _private_state(
-        state_dir, readonly_connection_factory=_inspection_readonly_connection,
-    )
-    if schema_version != SCHEMA_VERSION:
-        _fail("read-only inspection requires the current state schema; run the documented migration first")
-    mode, configured_authority = _configuration(state_dir, schema_version, ledger)
-    if configured_authority is None:
-        _fail("read-only inspection requires an explicit configured authority")
+    database = _private_state_paths(state_dir)
     connection = None
     try:
-        connection = _inspection_readonly_connection(database)
+        connection = migrations.readonly_connection(database)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only = ON")
+        # The first schema read establishes this transaction's WAL snapshot.
+        # Keep it open through schema validation, authority binding, resource
+        # lookup, and projection so concurrent commits cannot mix row versions.
+        connection.execute("BEGIN")
+        schema_version = store_module._validate_database(connection)
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if integrity is None or integrity[0] != "ok":
+            _fail("local Starlings state failed integrity validation")
+        ledger = ([(row["version"], row["name"]) for row in connection.execute(
+            "SELECT version,name FROM schema_migrations ORDER BY version",
+        )] if schema_version >= 7 else [])
+        if schema_version != SCHEMA_VERSION:
+            _fail("read-only inspection requires the current state schema; run the documented migration first")
+        mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+        if configured_authority is None:
+            _fail("read-only inspection requires an explicit configured authority")
         store = _ReadOnlyStore(connection)
         context = SimpleNamespace(store=store)
         authority_context = AuthorityContext(
@@ -328,4 +318,6 @@ def local_inspection_client(args):
         _fail("read-only local service startup failed closed; inspect the authority configuration and state")
     finally:
         if connection is not None:
+            if connection.in_transaction:
+                connection.rollback()
             connection.close()

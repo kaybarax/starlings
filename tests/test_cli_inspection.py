@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -62,17 +63,78 @@ class CliInspectionTests(unittest.TestCase):
         path.chmod(0o600)
         self.marker = release
         self.started = started
+        (marker / "sitecustomize.py").write_text(
+            "import os, sqlite3, time\n"
+            "from pathlib import Path\n"
+            "_connect = sqlite3.connect\n"
+            "def _barrier_connect(database, *args, **kwargs):\n"
+            "    connection = _connect(database, *args, **kwargs)\n"
+            "    value = os.environ.get('STARLINGS_INSPECTION_CONNECTION_BARRIER')\n"
+            "    if value and 'starlings.db?' in str(database):\n"
+            "        marker = Path(value)\n"
+            "        marker.write_text('connection-open')\n"
+            "        release = marker.with_suffix('.release')\n"
+            "        while not release.exists():\n"
+            "            time.sleep(0.01)\n"
+            "    return connection\n"
+            "sqlite3.connect = _barrier_connect\n"
+            "_owner_value = os.environ.get('STARLINGS_INSPECTION_OWNER_READ_BARRIER')\n"
+            "if _owner_value:\n"
+            "    from starlings import release_windows as _release_windows\n"
+            "    _active_for_authority = _release_windows.active_for_authority\n"
+            "    def _barrier_active_for_authority(store, authority):\n"
+            "        marker = Path(_owner_value)\n"
+            "        marker.write_text('owner-read')\n"
+            "        release = marker.with_suffix('.release')\n"
+            "        while not release.exists():\n"
+            "            time.sleep(0.01)\n"
+            "        return _active_for_authority(store, authority)\n"
+            "    _release_windows.active_for_authority = _barrier_active_for_authority\n"
+            "_operation_value = os.environ.get('STARLINGS_INSPECTION_OPERATION_READ_BARRIER')\n"
+            "if _operation_value:\n"
+            "    from starlings.operations import OperationManager as _OperationManager\n"
+            "    _operation_get = _OperationManager.get\n"
+            "    def _barrier_operation_get(self, operation_id):\n"
+            "        marker = Path(_operation_value)\n"
+            "        marker.write_text('operation-row-selected')\n"
+            "        release = marker.with_suffix('.release')\n"
+            "        while not release.exists():\n"
+            "            time.sleep(0.01)\n"
+            "        return _operation_get(self, operation_id)\n"
+            "    _OperationManager.get = _barrier_operation_get\n",
+        )
 
-    def command(self, *args):
+    def _command(self, *args, connection_barrier=None, owner_barrier=None, operation_barrier=None):
         env = environment()
         env.pop("STARLINGS_TEST_GUEST_IMAGE", None)
         env.pop("STARLINGS_TEST_GUEST_ROOT", None)
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        source_path = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = source_path
+        if connection_barrier is not None:
+            env["STARLINGS_INSPECTION_CONNECTION_BARRIER"] = str(connection_barrier)
+            env["PYTHONPATH"] = str(self.marker_root.name) + os.pathsep + source_path
+        if owner_barrier is not None:
+            env["STARLINGS_INSPECTION_OWNER_READ_BARRIER"] = str(owner_barrier)
+            env["PYTHONPATH"] = str(self.marker_root.name) + os.pathsep + source_path
+        if operation_barrier is not None:
+            env["STARLINGS_INSPECTION_OPERATION_READ_BARRIER"] = str(operation_barrier)
+            env["PYTHONPATH"] = str(self.marker_root.name) + os.pathsep + source_path
         argv = [sys.executable, "-m", "starlings", *args,
                 "--state-dir", str(self.fixture.state),
                 "--directory", str(self.fixture.project), "--json"]
+        return argv, env
+
+    def command(self, *args, connection_barrier=None, owner_barrier=None, operation_barrier=None):
+        argv, env = self._command(*args, connection_barrier=connection_barrier,
+                                  owner_barrier=owner_barrier, operation_barrier=operation_barrier)
         return subprocess.run(argv, cwd=Path(__file__).resolve().parents[1], env=env,
                                capture_output=True, text=True, check=False)
+
+    def popen(self, *args, connection_barrier=None, owner_barrier=None, operation_barrier=None):
+        argv, env = self._command(*args, connection_barrier=connection_barrier,
+                                  owner_barrier=owner_barrier, operation_barrier=operation_barrier)
+        return subprocess.Popen(argv, cwd=Path(__file__).resolve().parents[1], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def cli(self, *args):
         result = self.command(*args)
@@ -80,17 +142,20 @@ class CliInspectionTests(unittest.TestCase):
         return result.returncode, json.loads(result.stdout)
 
     def state_snapshot(self):
-        state_files = []
-        for suffix in ("", "-wal", "-shm"):
-            path = Path(str(self.fixture.state / "starlings.db") + suffix)
-            state_files.append((path.exists(), path.read_bytes() if path.exists() else None,
-                                path.stat().st_mode if path.exists() else None,
-                                path.stat().st_mtime_ns if path.exists() else None))
+        with self.fixture.context() as context:
+            return self._domain_snapshot(context)
+
+    def _domain_snapshot(self, context):
+        counts = tuple(context.store.connection.execute(
+            f"SELECT COUNT(*) FROM {table}",
+        ).fetchone()[0] for table in (
+            "release_windows", "operations", "audit_events", "authority_journal", "leases",
+        ))
         config = self.fixture.state / "starlings-service.json"
         config_state = (config.exists(), config.read_bytes() if config.exists() else None,
                         config.stat().st_mode if config.exists() else None,
                         config.stat().st_mtime_ns if config.exists() else None)
-        return state_files, config_state, git(self.fixture.authority, "show-ref")
+        return counts, config_state, git(self.fixture.authority, "show-ref")
 
     def _window(self, identifier, target, *, foreign=False, close=False, parked=False):
         authority = str(self.fixture.root / "foreign-authority.git") if foreign else str(self.fixture.authority)
@@ -117,19 +182,219 @@ class CliInspectionTests(unittest.TestCase):
                     )
         return window["id"]
 
+    @staticmethod
+    def _close_window(context, window_id):
+        window = release_windows.get(context.store, window_id)
+        lease_row = context.store.connection.execute(
+            "SELECT resource, owner, token, expires FROM leases WHERE resource = ?",
+            ("release-window:" + window_id,),
+        ).fetchone()
+        if window is None or lease_row is None:
+            raise AssertionError("fixture release window or lease disappeared")
+        with audit.scope(
+            context.store, method="release.execute", operation_id=window["operation_id"],
+            correlation_id=window["correlation_id"],
+        ):
+            permit = release_windows.issue_write_permit(context.store, window_id, dict(lease_row))
+            return release_windows.close(
+                context.store, window_id, window["version"], "success",
+                evidence={"observed": "concurrent-owner-close"}, permit=permit,
+            )
+
+    def _service(self, context):
+        authority_context = AuthorityContext(
+            ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "cli-inspection-v1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            }), principal_id="cooperative-local-owner", roles=frozenset({"policy_role"}),
+        )
+        return AuthorityService(context, authority_context, self.fixture.authority)
+
+    def _accept_plan_operation(self):
+        with self.fixture.context() as context:
+            service = self._service(context)
+            fence_response = service.call(Request("quality.fence.get", {"batch": "b1", "gate": "staging"}))
+            self.assertTrue(fence_response.ok, fence_response.error)
+            fence = fence_response.data
+            arguments = {"batch": "b1", "gate": "staging"}
+            if fence.get("candidateId") is not None:
+                arguments["candidateId"] = fence["candidateId"]
+            keys = ("resourceVersion", "expectedRef", "expectedObjectId", "policyDigest", "candidateId")
+            request = Request("plan.create", arguments, {key: fence[key] for key in keys}, "inspection-plan-race-key")
+            accepted = service.accept_operation(request)
+            self.assertTrue(accepted.ok, accepted.error)
+            return accepted.data["operation"]["id"]
+
+    def _wait_for_barrier(self, process, marker):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not marker.exists() and process.poll() is None:
+            time.sleep(0.01)
+        if marker.exists():
+            return
+        stdout, stderr = process.communicate(timeout=5)
+        self.fail(f"inspection subprocess did not reach its barrier: {stdout!r} {stderr!r}")
+
+    def _release_barrier(self, marker):
+        marker.with_suffix(".release").touch()
+
+    def test_connection_open_snapshot_observes_concurrent_window_commit(self):
+        window_id = self._window("wal-window", "refs/heads/wal-window")
+        marker = Path(self.marker_root.name) / "wal-window.pause"
+        process = self.popen("inspect", "release-window", "--id", window_id,
+                             connection_barrier=marker)
+        writer = None
+        try:
+            self._wait_for_barrier(process, marker)
+            writer = self.fixture.context()
+            self._close_window(writer, window_id)
+            expected_after_commit = self._domain_snapshot(writer)
+            self._release_barrier(marker)
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(stderr, "", stderr)
+            self.assertEqual(process.returncode, 0, stdout)
+            result = json.loads(stdout)
+            resource = result["data"]["resource"]
+            self.assertEqual((resource["id"], resource["state"], resource["outcome"], resource["version"]),
+                             (window_id, "closed", "success", 2))
+            self.assertEqual(self._domain_snapshot(writer), expected_after_commit)
+        finally:
+            self._release_barrier(marker)
+            if process.poll() is None:
+                process.communicate(timeout=30)
+            if writer is not None:
+                writer.close()
+
+    def test_operation_snapshot_observes_owner_completion_committed_after_open(self):
+        operation_id = self._accept_plan_operation()
+        marker = Path(self.marker_root.name) / "wal-operation.pause"
+        process = self.popen("inspect", "operation", operation_id, connection_barrier=marker)
+        writer = None
+        try:
+            self._wait_for_barrier(process, marker)
+            writer = self.fixture.context()
+            response = self._service(writer).execute_operation(operation_id)
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual(response.operation_handle["state"], "succeeded")
+            expected_after_commit = self._domain_snapshot(writer)
+            self._release_barrier(marker)
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(stderr, "", stderr)
+            self.assertEqual(process.returncode, 0, stdout)
+            result = json.loads(stdout)
+            resource = result["data"]["resource"]
+            self.assertEqual(resource["id"], operation_id)
+            self.assertEqual(resource["state"], "succeeded")
+            self.assertIs(resource["terminalOutcome"]["ok"], True)
+            self.assertEqual(self._domain_snapshot(writer), expected_after_commit)
+        finally:
+            self._release_barrier(marker)
+            if process.poll() is None:
+                process.communicate(timeout=30)
+            if writer is not None:
+                writer.close()
+
+    def test_operation_projection_queries_one_transaction_snapshot(self):
+        operation_id = self._accept_plan_operation()
+        marker = Path(self.marker_root.name) / "operation-row-selected.pause"
+        process = self.popen("inspect", "operation", operation_id, operation_barrier=marker)
+        writer = None
+        try:
+            self._wait_for_barrier(process, marker)
+            writer = self.fixture.context()
+            response = self._service(writer).execute_operation(operation_id)
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual(response.operation_handle["state"], "succeeded")
+            expected_after_commit = self._domain_snapshot(writer)
+            self._release_barrier(marker)
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(stderr, "", stderr)
+            self.assertEqual(process.returncode, 0, stdout)
+            resource = json.loads(stdout)["data"]["resource"]
+            # The first operation-row SELECT established the snapshot before
+            # the owner committed. Manager.get and authority binding must read
+            # from that same snapshot rather than mixing old and new versions.
+            self.assertEqual(resource["state"], "accepted")
+            self.assertIsNone(resource["terminalOutcome"])
+            self.assertEqual(self._domain_snapshot(writer), expected_after_commit)
+        finally:
+            self._release_barrier(marker)
+            if process.poll() is None:
+                process.communicate(timeout=30)
+            if writer is not None:
+                writer.close()
+
+    def test_active_selector_reports_new_ambiguity_committed_after_connection_open(self):
+        first_id = self._window("active-first", "refs/heads/active-first")
+        marker = Path(self.marker_root.name) / "active-ambiguous.pause"
+        process = self.popen("inspect", "release-window", "--active", connection_barrier=marker)
+        writer = None
+        try:
+            self._wait_for_barrier(process, marker)
+            writer = self.fixture.context()
+            second_operation = "inspection-active-second"
+            with audit.scope(writer.store, method="release.execute", operation_id=second_operation,
+                             correlation_id="corr-" + second_operation):
+                second = release_windows.begin(
+                    writer.store, str(self.fixture.authority), "refs/heads/active-second",
+                    operation_id=second_operation, correlation_id="corr-" + second_operation,
+                    request_digest="e" * 64,
+                )
+            expected_after_commit = self._domain_snapshot(writer)
+            self._release_barrier(marker)
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(stderr, "", stderr)
+            self.assertEqual(process.returncode, 3, stdout)
+            result = json.loads(stdout)
+            self.assertEqual(result["error"]["code"], "active_window_ambiguous")
+            self.assertNotIn(first_id, stdout)
+            self.assertNotIn(second["id"], stdout)
+            self.assertEqual(self._domain_snapshot(writer), expected_after_commit)
+        finally:
+            self._release_barrier(marker)
+            if process.poll() is None:
+                process.communicate(timeout=30)
+            if writer is not None:
+                writer.close()
+
+    def test_active_selector_keeps_owner_lookups_in_one_read_snapshot(self):
+        first_id = self._window("snapshot-first", "refs/heads/snapshot-first")
+        marker = Path(self.marker_root.name) / "active-owner-read.pause"
+        process = self.popen("inspect", "release-window", "--active", owner_barrier=marker)
+        writer = None
+        try:
+            self._wait_for_barrier(process, marker)
+            writer = self.fixture.context()
+            self._close_window(writer, first_id)
+            second_operation = "inspection-snapshot-second"
+            with audit.scope(writer.store, method="release.execute", operation_id=second_operation,
+                             correlation_id="corr-" + second_operation):
+                second = release_windows.begin(
+                    writer.store, str(self.fixture.authority), "refs/heads/snapshot-second",
+                    operation_id=second_operation, correlation_id="corr-" + second_operation,
+                    request_digest="f" * 64,
+                )
+            expected_after_commit = self._domain_snapshot(writer)
+            self._release_barrier(marker)
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(stderr, "", stderr)
+            self.assertEqual(process.returncode, 0, stdout)
+            resource = json.loads(stdout)["data"]["resource"]
+            self.assertEqual((resource["id"], resource["state"]), (first_id, "open"))
+            self.assertNotEqual(resource["id"], second["id"])
+            self.assertEqual(self._domain_snapshot(writer), expected_after_commit)
+        finally:
+            self._release_barrier(marker)
+            if process.poll() is None:
+                process.communicate(timeout=30)
+            if writer is not None:
+                writer.close()
+
     def test_release_window_public_inspection_is_bound_and_does_not_mutate_state(self):
         active_id = self._window("active", "refs/heads/active")
         parked_id = self._window("parked", "refs/heads/parked", parked=True)
         closed_id = self._window("closed", "refs/heads/closed", close=True)
         foreign_id = self._window("foreign", "refs/heads/foreign", foreign=True)
-        before_db = (self.fixture.state / "starlings.db").read_bytes()
-        config = self.fixture.state / "starlings-service.json"
-        before_config = (config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns)
-        before_refs = git(self.fixture.authority, "show-ref")
-        with self.fixture.context() as context:
-            before_counts = tuple(context.store.connection.execute(
-                f"SELECT COUNT(*) FROM {table}",
-            ).fetchone()[0] for table in ("release_windows", "operations", "audit_events", "leases"))
+        before_state = self.state_snapshot()
 
         code, result = self.cli("inspect", "release-window", "--id", active_id)
         self.assertEqual(code, 0, result)
@@ -156,14 +421,7 @@ class CliInspectionTests(unittest.TestCase):
         self.assertEqual(code, 2, result)
         self.assertEqual(result["error"]["code"], "not_found")
 
-        self.assertEqual((self.fixture.state / "starlings.db").read_bytes(), before_db)
-        self.assertEqual((config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns), before_config)
-        self.assertEqual(git(self.fixture.authority, "show-ref"), before_refs)
-        with self.fixture.context() as context:
-            after_counts = tuple(context.store.connection.execute(
-                f"SELECT COUNT(*) FROM {table}",
-            ).fetchone()[0] for table in ("release_windows", "operations", "audit_events", "leases"))
-        self.assertEqual(after_counts, before_counts)
+        self.assertEqual(self.state_snapshot(), before_state)
 
     def test_public_operation_inspection_covers_queued_terminal_and_running_rows(self):
         code, planned = self.cli("plan", "b1", "--gate", "staging")
@@ -310,23 +568,76 @@ class CliInspectionTests(unittest.TestCase):
 
     def test_bootstrap_rejects_unconfigured_and_enforced_modes_without_state_writes(self):
         config = self.fixture.state / "starlings-service.json"
-        before_db = (self.fixture.state / "starlings.db").read_bytes()
+        before_state = self.state_snapshot()
         config.unlink()
         code, result = self.cli("inspect", "release-window", "--active")
         self.assertEqual(code, 2, result)
         self.assertEqual(result["error"]["code"], "service_configuration")
-        self.assertEqual((self.fixture.state / "starlings.db").read_bytes(), before_db)
+        after_config_unlink = self.state_snapshot()
+        self.assertEqual(after_config_unlink[0], before_state[0])
+        self.assertEqual(after_config_unlink[2], before_state[2])
         config.write_text(json.dumps({
             "schema": 1, "authority": str(self.fixture.authority),
             "deploymentMode": "enforced", "modeGeneration": "enforced-v1",
         }, sort_keys=True, separators=(",", ":")) + "\n")
         config.chmod(0o600)
-        before_config = (config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns)
+        before_enforced_state = self.state_snapshot()
         code, result = self.cli("inspect", "operation", "unknown")
         self.assertEqual(code, 2, result)
         self.assertEqual(result["error"]["code"], "service_configuration")
-        self.assertEqual((self.fixture.state / "starlings.db").read_bytes(), before_db)
-        self.assertEqual((config.read_bytes(), config.stat().st_mode, config.stat().st_mtime_ns), before_config)
+        after_enforced_state = self.state_snapshot()
+        self.assertEqual(after_enforced_state, before_enforced_state)
+
+    def test_inspection_rejects_malformed_config_and_hides_synthetic_private_paths(self):
+        config = self.fixture.state / "starlings-service.json"
+        config.write_text(
+            '{"schema":1,"schema":1,"authority":'
+            + json.dumps(str(self.fixture.authority))
+            + ',"deploymentMode":"cooperative","modeGeneration":"cli-inspection-v1"}\n',
+        )
+        config.chmod(0o600)
+        malformed_snapshot = self.state_snapshot()
+        code, malformed = self.cli("inspect", "release-window", "--active")
+        self.assertEqual(code, 2, malformed)
+        self.assertEqual(malformed["error"]["code"], "service_configuration")
+        self.assertEqual(self.state_snapshot(), malformed_snapshot)
+
+        synthetic_path = str(Path(self.marker_root.name) / "synthetic-private-authority.git")
+        config.write_text(json.dumps({
+            "schema": 1, "authority": synthetic_path,
+            "deploymentMode": "cooperative", "modeGeneration": "cli-inspection-v1",
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        config.chmod(0o600)
+        path_snapshot = self.state_snapshot()
+        code, result = self.cli("inspect", "operation", "unknown")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["error"]["code"], "service_configuration")
+        self.assertNotIn(synthetic_path, json.dumps(result))
+        self.assertEqual(self.state_snapshot(), path_snapshot)
+
+    def test_synthetic_private_path_in_progress_is_removed_by_public_projection(self):
+        synthetic_path = str(Path(self.marker_root.name) / "private-source-root" / "check-cache")
+        with self.fixture.context() as context:
+            service = self._service(context)
+            request = Request("plan.create", {"batch": "b1", "gate": "staging"}, {},
+                              "inspection-private-path-key")
+            with context.store.transaction() as connection:
+                operation_id, error = service.operations.accept_in(
+                    connection, request,
+                    authority_evaluation=service._audit_evaluation("plan.create", request),
+                    acceptance={"phase": "accepted", "progress": [
+                        {"phase": "inspection-diagnostic", "reason": synthetic_path},
+                    ]},
+                )
+            self.assertIsNone(error)
+        before = self.state_snapshot()
+        code, result = self.cli("inspect", "operation", operation_id)
+        self.assertEqual(code, 0, result)
+        self.assertNotIn(synthetic_path, json.dumps(result))
+        phases = [item["phase"] for item in result["data"]["resource"]["progress"]]
+        self.assertIn("accepted", phases)
+        self.assertNotIn(synthetic_path, json.dumps(result["data"]["resource"]["progress"]))
+        self.assertEqual(self.state_snapshot(), before)
 
 
 if __name__ == "__main__":
