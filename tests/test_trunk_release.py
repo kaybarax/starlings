@@ -5,7 +5,7 @@ import unittest
 from fixtures import git
 from starlings import provenance, release, signer, verifier
 from starlings.batches import Failure
-from starlings.contracts import Receipt
+from starlings.contracts import ApprovalAuthorization, Receipt
 from starlings.policy import render
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 import test_trunk_candidates
@@ -266,6 +266,63 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("ambiguous", None))
 
+    def test_real_service_refuses_tampered_provider_intent_before_dispatch(self):
+        for tamper in ("missing", "malformed", "foreign-operation", "stale-state", "wrong-proof", "wrong-authority",
+                       "stale-time", "duplicate-key"):
+            with self.subTest(tamper=tamper):
+                self.setUp()
+                ctx, local = self.prepare()
+                service = self.make_trunk_service(ctx, local, f"trunk-dispatch-{tamper}")
+                expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+                self.assertTrue(expected.ok, expected.error)
+                old = expected.data["expectedUpstreamTargetObjectId"]
+                touched = []
+
+                def tamper_before_dispatch(point, facts):
+                    if point != "trunk-provider-before-dispatch":
+                        return
+                    with ctx.store.transaction() as tx:
+                        journal = tx.execute("SELECT * FROM authority_journal WHERE id=?", (facts["journal_id"],)).fetchone()
+                        self.assertEqual(journal["state"], "intent")
+                        touched.append(journal["id"])
+                        if tamper == "missing":
+                            tx.execute("DELETE FROM authority_journal WHERE id=?", (journal["id"],))
+                        elif tamper == "stale-state":
+                            tx.execute("UPDATE authority_journal SET state='complete' WHERE id=?", (journal["id"],))
+                        elif tamper == "stale-time":
+                            tx.execute("UPDATE authority_journal SET created=0,updated=0 WHERE id=?", (journal["id"],))
+                        else:
+                            details = json.loads(journal["details"])
+                            if tamper == "malformed":
+                                encoded = "[]"
+                            elif tamper == "duplicate-key":
+                                encoded = '{"operationId":"foreign-operation",' + journal["details"][1:]
+                            else:
+                                if tamper == "foreign-operation":
+                                    details["operationId"] = "foreign-operation"
+                                elif tamper == "wrong-authority":
+                                    details["authority"] += ".foreign"
+                                else:
+                                    proof = json.loads(bytes.fromhex(details["proofBytes"]))
+                                    proof["windowId"] = "foreign-window"
+                                    raw = json.dumps(proof, sort_keys=True, separators=(",", ":")).encode("ascii")
+                                    details["proofBytes"] = raw.hex()
+                                    details["proofSha256"] = hashlib.sha256(raw).hexdigest()
+                                encoded = json.dumps(details)
+                            tx.execute("UPDATE authority_journal SET details=? WHERE id=?", (encoded, journal["id"]))
+
+                ctx.hook = tamper_before_dispatch
+                response = service.submit(Request(
+                    "release.execute", {"releaseMode": "publish", "trunkBatch": "trunk-batch"},
+                    expected.data, f"trunk-dispatch-{tamper}",
+                ))
+                self.assertEqual(len(touched), 1)
+                self.assertFalse(response.ok)
+                self.assertEqual(git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"), old)
+                self.assertNotEqual(git(local, "rev-parse", "refs/heads/main"), old)
+                self.assertEqual(ctx.store.connection.execute("SELECT state FROM promotions").fetchone()[0], "intent")
+                self.assertEqual(ctx.store.connection.execute("SELECT state FROM release_windows").fetchone()[0], "ambiguous")
+
     def make_trunk_service(self, ctx, local, generation):
         mode = ModeConfiguration.bootstrap({
             "deploymentMode": "cooperative", "modeGeneration": generation,
@@ -338,6 +395,96 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
             "SELECT state,outcome FROM release_windows",
         ).fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("closed", "success"))
+
+    def test_real_service_noop_proof_is_durable_before_close_and_terminal_response(self):
+        for scope, local_bare in (("full", True), ("full", False), ("none", True)):
+            with self.subTest(scope=scope, local_bare=local_bare):
+                self.setUp()
+                ctx, local = self.prepare(no_op=True, local_bare=local_bare, scope=scope, approvals=1)
+                release_mode = "promote" if local_bare else "publish"
+                service = self.make_trunk_service(ctx, local, f"trunk-noop-proof-{scope}-{release_mode}")
+                expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+                self.assertTrue(expected.ok, expected.error)
+                observed = []
+
+                def observe_durable_proof(point, facts):
+                    if point != "release-trunk-noop-proof-recorded":
+                        return
+                    connection = ctx.store.connection
+                    self.assertFalse(connection.in_transaction)
+                    window = connection.execute("SELECT * FROM release_windows WHERE id=?", (facts["window_id"],)).fetchone()
+                    operation = connection.execute("SELECT * FROM operations WHERE id=?", (window["operation_id"],)).fetchone()
+                    self.assertEqual(window["state"], "open")
+                    self.assertIsNone(operation["terminal_json"])
+                    rows = connection.execute(
+                        "SELECT * FROM audit_events WHERE operation_id=? AND event='check-evidence'",
+                        (operation["id"],),
+                    ).fetchall()
+                    events = [json.loads(row["record"]) for row in rows]
+                    event, = (item for item in events if item.get("evidenceId") == facts["evidence_id"])
+                    self.assertEqual(event["method"], "release.execute")
+                    self.assertEqual(event["operationId"], operation["id"])
+                    self.assertEqual(event["outcome"], "passed")
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM promotions").fetchone()[0], 0)
+                    observed.append(event)
+
+                ctx.hook = observe_durable_proof
+                response = service.submit(Request(
+                    "release.execute",
+                    {"releaseMode": release_mode, "trunkBatch": "trunk-batch", "approvalReview": "Reviewed the frozen no-op"},
+                    expected.data, f"trunk-noop-proof-{scope}-{release_mode}",
+                ))
+                self.assertTrue(response.ok, response.error)
+                self.assertEqual(response.data["state"], "no-op")
+                self.assertEqual(git(local, "rev-parse", "refs/heads/main"), expected.data["expectedLocalTargetObjectId"])
+                if not local_bare:
+                    self.assertEqual(git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"),
+                                     expected.data["expectedUpstreamTargetObjectId"])
+                    self.assertEqual(ctx.store.connection.execute(
+                        "SELECT COUNT(*) FROM authority_journal WHERE operation='trunk-provider'",
+                    ).fetchone()[0], 0)
+                event, = observed
+                connection = ctx.store.connection
+                window = connection.execute("SELECT * FROM release_windows").fetchone()
+                plan = connection.execute("SELECT * FROM plans WHERE id=?", (response.data["planId"],)).fetchone()
+                frozen = release.release_windows.frozen_inputs(ctx.store, window["id"])["inputs"]["trunk"]
+                approval, = connection.execute("SELECT id FROM approvals WHERE plan_id=?", (plan["id"],)).fetchall()
+                if scope == "none":
+                    authorization, = connection.execute("SELECT * FROM approval_authorizations").fetchall()
+                    record = json.loads(authorization["record"])
+                    typed = ApprovalAuthorization(
+                        record["plan_id"], record["candidate_id"], record["target"], record["base"], record["commit"],
+                        record["policy_digest"], record["required"], tuple(tuple(item) for item in record["approvals"]),
+                        record["intent_at"],
+                    )
+                    self.assertEqual(record, typed.to_dict())
+                    proof_id = typed.id
+                    self.assertEqual(authorization["id"], proof_id)
+                    self.assertEqual(json.loads(authorization["approvals"]), [approval["id"]])
+                else:
+                    proof_id = response.data["receiptId"]
+                refs = [f"release-window:{window['id']}", "batch:trunk-batch", plan["id"],
+                        plan["candidate_id"], frozen["input_id"], frozen["candidate_id"], proof_id, approval["id"]]
+                self.assertEqual(event["resourceRefs"], refs)
+                encoded = json.dumps({"resourceRefs": refs, "outcome": "passed"}, sort_keys=True, separators=(",", ":")).encode("ascii")
+                self.assertEqual(event["evidenceId"], "trunk-noop:v1:" + hashlib.sha256(encoded).hexdigest())
+
+    def test_real_service_noop_without_required_approval_has_no_proof(self):
+        ctx, local = self.prepare(no_op=True, local_bare=True, scope="none", approvals=1)
+        service = self.make_trunk_service(ctx, local, "trunk-noop-missing-approval")
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        response = service.submit(Request(
+            "release.execute", {"releaseMode": "promote", "trunkBatch": "trunk-batch"},
+            expected.data, "trunk-noop-missing-approval",
+        ))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.details["ownerCode"], "approval-required")
+        connection = ctx.store.connection
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM approval_authorizations").fetchone()[0], 0)
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM audit_events WHERE event='check-evidence'").fetchone()[0], 0)
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM promotions").fetchone()[0], 0)
+        self.assertEqual(git(local, "rev-parse", "refs/heads/main"), expected.data["expectedLocalTargetObjectId"])
 
     def test_real_service_scope_none_approval_only_dry_run_uses_nullable_upstream_fence(self):
         ctx, local = self.prepare(no_op=True, local_bare=True, scope="none", approvals=1)

@@ -135,12 +135,18 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
     )
     if not approval_only and not (composed_release or trusted_approval):
         raise Failure("blocked", "approval-only-required", "trusted-principal grants require an authenticated approval.create authority evaluation")
-    lease = acquire(
-        ctx, target_resource(plan_row["gate"], b, plan_row["target"]),
-        owner or ("approval:" + secrets.token_hex(12)), seconds,
-        write_authority=b["authority"] if _release_permit is not None else None,
-        release_permit=_release_permit,
-    )
+    borrowed = composed_release and _trunk_is_plan(plan_row)
+    if borrowed:
+        if not trusted_approval:
+            raise Failure("blocked", "trusted-approval-required", "managed release approval requires its authenticated approval evaluation")
+        lease = _trunk_borrow_target_lease(ctx, b["authority"], plan_row["target"], _release_permit)
+    else:
+        lease = acquire(
+            ctx, target_resource(plan_row["gate"], b, plan_row["target"]),
+            owner or ("approval:" + secrets.token_hex(12)), seconds,
+            write_authority=b["authority"] if _release_permit is not None else None,
+            release_permit=_release_permit,
+        )
     result = {}
     try:
         with ctx.store.transaction() as c:
@@ -150,6 +156,14 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
                 plan_row["record"], plan_row["candidate"], plan_row["target"],
             ):
                 raise Failure("stale", "candidate-changed", "the approval plan or candidate changed before the grant was recorded")
+            if borrowed:
+                from . import trunk_candidates, verifier
+
+                release_windows.require_write_admission(ctx.store, b["authority"], _release_permit, connection=c)
+                model, candidate, _, _ = verifier.validate_stored_plan(current_plan, c)
+                binding = trunk_candidates.validate_plan_binding(c, current_plan, model, candidate)
+                if binding is None or binding["inputs"].window_id != _release_permit.window_id:
+                    raise Failure("stale", "release-window", "managed release approval belongs to a different window")
             plan_record = json.loads(current_plan["record"])
             current_composed_release = (
                 _release_permit is not None and current_plan["gate"] == "release"
@@ -185,10 +199,11 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
                     raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
                 result.update({**approval_view(row, now, False), "required": required, "identity_kind": "trusted-principal"})
             ctx.store.check(c, lease)
-    except LeaseLost as exc:
+    except (LeaseLost, release_windows.WindowConflict) as exc:
         raise Failure("stale", "lease-lost", str(exc)) from exc
     finally:
-        release(ctx, lease, result)
+        if not borrowed:
+            release(ctx, lease, result)
     return "ok", result
 
 
@@ -531,40 +546,138 @@ def _trunk_ci_approval_rows(connection, plan_row, required, now):
 
 def _trunk_owner_fence(ctx, plan_row, expected_candidate, permit, lease, expected_proof, promotion_id,
                        proof_kind, proof_id, service_fence=None, *, phase, **facts):
-    from . import trunk_proof
+    from . import upstream
 
+    if phase not in ("admission", "before-dispatch"):
+        return False
+    authority = str(plan_row["authority"])
+    target = plan_row["target"]
+    old, new = expected_candidate["base"], expected_candidate["commit"]
     try:
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
-            release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
-        if service_fence is not None:
-            service_fence(ctx, plan_row, expected_candidate, plan_row["target"])
-        inputs, output, _, _ = _trunk_current_binding(ctx, plan_row, expected_candidate, permit, require_publish=True)
+            release_windows.require_write_admission(ctx.store, authority, permit, connection=tx)
+        inputs, output, _, policy = _trunk_current_binding(ctx, plan_row, expected_candidate, permit, require_publish=True)
         expected = _trunk_proof_bytes(
             plan_row=plan_row, candidate=expected_candidate, inputs=inputs, output=output,
             promotion_id=promotion_id, operation_id=permit.operation_id,
             proof_kind=proof_kind, proof_id=proof_id,
         )
-        parsed = trunk_proof.parse_landing_proof(facts.get("proof"))
-        if expected_proof != expected or parsed.get("operationId") != permit.operation_id:
-            return False
-        current = current_trust(ctx.store.connection, plan_row["authority"])
-        if current is None or current["digest"] != json.loads(plan_row["record"])["policy_digest"]:
-            return False
-        if (facts.get("authority") != str(plan_row["authority"])
-                or facts.get("target_ref") != plan_row["target"]
-                or facts.get("old") != expected_candidate["base"]
-                or facts.get("candidate") != expected_candidate["commit"]
-                or facts.get("operation_id") != permit.operation_id):
+        current = current_trust(ctx.store.connection, authority)
+        if (current is None or current["digest"] != inputs.policy_digest
+                or facts.get("authority") != authority or facts.get("target_ref") != target
+                or facts.get("old") != old or facts.get("candidate") != new
+                or facts.get("operation_id") != permit.operation_id
+                or facts.get("release_permit") is not permit or facts.get("target_lease") != lease
+                or facts.get("proof") != expected or expected_proof != expected):
             return False
         provider_head = facts.get("provider_head")
-        if provider_head not in (expected_candidate["base"], expected_candidate["commit"]):
+        if provider_head not in (old, new) or (phase == "before-dispatch" and provider_head != old):
             return False
-        if phase == "before-dispatch" and provider_head != expected_candidate["base"]:
+        observed, problems = landed_problems(authority, target, new, expected_candidate["tree"], expected_candidate["parents"])
+        if observed != new or problems:
             return False
-        return gitops.resolve(Path(plan_row["authority"]), plan_row["target"]) == expected_candidate["commit"]
+        intent = ctx.store.connection.execute("SELECT * FROM promotions WHERE id=?", (promotion_id,)).fetchone()
+        if intent is None or (intent["state"], intent["plan_id"], intent["candidate_id"],
+                              intent["authority"], intent["repository"], intent["target"],
+                              intent["old"], intent["new"], intent["proof_kind"], intent["proof_id"]) != (
+            "intent", plan_row["id"], expected_candidate["id"], authority, authority, target,
+            old, new, proof_kind, proof_id,
+        ):
+            return False
+        if service_fence is not None:
+            service_fence(ctx, plan_row, expected_candidate, target, provider_phase=phase)
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+            release_windows.require_write_admission(ctx.store, authority, permit, connection=tx)
+            if tx.execute("SELECT * FROM promotions WHERE id=?", (promotion_id,)).fetchone() != intent:
+                return False
+            if phase == "admission":
+                return True
+
+            # The provider creates its intent after admission. Re-read the
+            # committed row after the dispatch hook and the dynamic service fence.
+            upstream._trunk_provider_check_journal_scope(ctx, Path(authority), target, permit.operation_id)
+            journal = upstream._trunk_provider_find_operation(ctx, permit.operation_id)
+            if journal is None:
+                return False
+            row, details = journal
+            provider = upstream.redact(policy["authority"]["upstream"])
+            return (
+                row["state"] == "intent" and intent["created"] <= row["created"] == row["updated"] <= ctx.store.clock()
+                and details == {
+                    **upstream._trunk_provider_intent(authority, target, old, new, permit.operation_id, expected),
+                    "correlationId": permit.audit_context.correlation_id,
+                    "providerUrl": provider,
+                    "refspec": f"{new}:{target}",
+                    "localPhase": {"store": authority, "targetRef": target, "old": old, "new": new, "confirmed": True},
+                    "providerPhase": {"store": provider, "targetRef": target, "old": old, "candidate": new},
+                }
+            )
     except (Failure, LeaseLost, release_windows.WindowConflict, ValueError, TypeError):
         return False
+
+
+def _record_trunk_noop(ctx, plan_row, candidate, inputs, output, model, policy,
+                       permit, lease, receipt, mirror, result):
+    from . import topology, upstream
+
+    authority, target = inputs.authority, inputs.target
+    base = candidate["base"]
+    with ctx.store.transaction() as tx:
+        ctx.store.check(tx, lease)
+        release_windows.require_write_admission(ctx.store, authority, permit, connection=tx)
+        current = current_trust(tx, authority)
+        if current is None or current["digest"] != inputs.policy_digest:
+            raise Failure("stale", "policy-changed", "the no-op trunk plan's policy is no longer trusted", result)
+        if gitops.resolve(Path(authority), target) != base or gitops.resolve(mirror, target) != base:
+            raise Failure("stale", "head-mismatch", "the trunk target moved from the frozen no-op base", result)
+        if policy["authority"]["mode"] == "mirror":
+            branch = topology.managed_topology(policy).target
+            if upstream.heads(Path(authority), policy) != {branch: base}:
+                raise Failure("stale", "head-mismatch", "the provider target moved from the frozen no-op base", result)
+        if receipt is not None:
+            proof_id = receipt["id"]
+            status, checked = assess(ctx, proof_id)
+            result["check"] = {key: checked.get(key) for key in ("status", "outcome", "reasons", "base", "policy_digest", "trusted_digest")}
+            if status != "valid":
+                raise Failure("invalid" if status == "invalid" else "failed" if status == "failed" else "stale",
+                              f"{status}-receipt", "the no-op trunk receipt does not pass the current gate", result)
+            now = ctx.store.clock()
+            selected = _trunk_ci_approval_rows(tx, plan_row, required_approvals(plan_row), now)
+            consumed = consumed_approvals(ctx, Receipt.from_dict(json.loads(receipt["record"])))
+            if dead_approvals(tx, plan_row["id"], consumed, now):
+                raise Failure("stale", "stale-receipt", "a consumed no-op approval is no longer live", result)
+            approval_ids = {row["id"] for row in selected} | {item["id"] for item in consumed}
+        else:
+            now = ctx.store.clock()
+            required = model.required_approvals
+            selected = _trunk_live_approval_rows(tx, plan_row, candidate, required, set(model.authors), now)
+            approval_ids = [row["id"] for row in selected]
+            authorization = ApprovalAuthorization(
+                plan_row["id"], candidate["id"], target, base, candidate["commit"], inputs.policy_digest,
+                required, tuple((row["id"], row["by_identity"], row["review"]) for row in selected), now,
+            )
+            proof_id = authorization.id
+            tx.execute(
+                "INSERT INTO approval_authorizations(id,plan_id,candidate_id,target,base,commit_sha,policy_digest,required,approvals,intent_at,record,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (proof_id, plan_row["id"], candidate["id"], target, base, candidate["commit"], inputs.policy_digest,
+                 required, json.dumps(approval_ids), now, json.dumps(authorization.to_dict(), sort_keys=True), now),
+            )
+            result["approvals"] = {"required": required, "eligible": approval_ids}
+        ctx.store.check(tx, lease)
+        release_windows.require_write_admission(ctx.store, authority, permit, connection=tx)
+        proof = {
+            "resourceRefs": [
+                f"release-window:{permit.window_id}", f"batch:{plan_row['batch']}", plan_row["id"],
+                candidate["id"], inputs.id, output.id, proof_id, *sorted(approval_ids),
+            ],
+            "outcome": "passed",
+        }
+        encoded = json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+        evidence_id = "trunk-noop:v1:" + hashlib.sha256(encoded).hexdigest()
+        audit.append(ctx.store, permit.audit_context, "check-evidence", connection=tx, evidenceId=evidence_id, **proof)
+    ctx.hook("release-trunk-noop-proof-recorded", {"window_id": permit.window_id, "evidence_id": evidence_id})
 
 
 def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
@@ -594,6 +707,7 @@ def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
         raise invalid("approval-only trunk plans do not accept a receipt ID")
     if model.kind != "approval-plan" and receipt_id is None:
         raise invalid("CI trunk promotion requires a receipt ID")
+    receipt = None
     if receipt_id is not None:
         receipt = c.execute("SELECT * FROM receipts WHERE id=?", (receipt_id,)).fetchone()
         if receipt is None or receipt["plan_id"] != plan_row["id"]:
@@ -614,21 +728,8 @@ def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
         observed_head = gitops.resolve(Path(repository), target)
         guard_protected_history(ctx, repository, str(plan_row["authority"]), target, "release", observed_head)
         if output.no_op:
-            current = current_trust(c, plan_row["authority"])
-            if current is None or current["digest"] != plan_record["policy_digest"]:
-                raise Failure("stale", "policy-changed", "the no-op trunk plan's policy is no longer trusted", result)
-            if (gitops.resolve(Path(repository), target) != candidate["base"]
-                    or gitops.resolve(mirror, target) != candidate["base"]):
-                raise Failure("stale", "head-mismatch", "the trunk target moved from the frozen no-op base", result)
-            if receipt_id is not None:
-                status, checked = assess(ctx, receipt_id)
-                result["check"] = {key: checked.get(key) for key in ("status", "outcome", "reasons", "base", "policy_digest", "trusted_digest")}
-                if status != "valid":
-                    raise Failure("invalid" if status == "invalid" else "failed" if status == "failed" else "stale", f"{status}-receipt", "the no-op trunk receipt does not pass the current gate", result)
-            else:
-                required = model.required_approvals
-                selected = _trunk_live_approval_rows(c, plan_row, candidate, required, set(model.authors), ctx.store.clock())
-                result["approvals"] = {"required": required, "eligible": [row["id"] for row in selected]}
+            _record_trunk_noop(ctx, plan_row, candidate, inputs, output, model, policy,
+                               release_permit, lease, receipt, mirror, result)
             result.update({"state": "no-op", "no_op": True, "written": False, "promotion": None})
             return "ok", result
 

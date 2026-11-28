@@ -713,13 +713,14 @@ def _trunk_promotion_guard(ctx, authority, target, policy, service_fence, permit
         return None
     state = {"notified": False}
 
-    def guard(_ctx, plan_row, candidate, observed_target):
+    def guard(_ctx, plan_row, candidate, observed_target, *, provider_phase=None):
         if (plan_row["id"] != plan_id or plan_row["authority"] != str(authority)
                 or plan_row["gate"] != "release" or observed_target != target
                 or candidate.get("target") != target):
             raise Failure("stale", "service-fence", "the accepted managed trunk plan changed")
-        pre_readback = gitops.resolve(authority, target)
-        _validate_trunk_release_inputs(ctx, permit.window_id, "provider" if pre_readback == candidate.get("commit") else "promote", authority, target)
+        _validate_trunk_release_inputs(
+            ctx, permit.window_id, "promote" if provider_phase is None else "provider", authority, target,
+        )
         active = audit.current()
         if active is None or active[0] is not ctx.store or active[1] is not permit.audit_context:
             raise Failure("stale", "service-fence", "the accepted trunk release operation is no longer current")
@@ -745,8 +746,8 @@ def _trunk_promotion_guard(ctx, authority, target, policy, service_fence, permit
         expected_local = service_fence.expected.get(
             "expectedLocalTargetObjectId", service_fence.expected.get("expectedLocalReleaseObjectId"),
         )
-        if observed == candidate.get("base"):
-            if expected_local != candidate.get("base"):
+        if provider_phase is None:
+            if observed != candidate.get("base") or expected_local != candidate.get("base"):
                 raise Failure("stale", "service-fence", "the accepted local trunk base changed before promotion intent")
             if service_fence is not None:
                 heads = upstream.heads(authority, policy) if policy["authority"]["mode"] == "mirror" else {topology.managed_topology(policy).target: None}
@@ -756,58 +757,6 @@ def _trunk_promotion_guard(ctx, authority, target, policy, service_fence, permit
             raise Failure("stale", "service-fence", "the managed trunk target is neither the frozen base nor this candidate")
         if expected_local not in (candidate.get("base"), candidate.get("commit")):
             raise Failure("stale", "service-fence", "the accepted service target has an unrelated local object ID")
-        intent = ctx.store.connection.execute(
-            "SELECT * FROM promotions WHERE plan_id=? AND repository=? AND target=? AND old=? AND new=? AND state='intent' ORDER BY created DESC LIMIT 1",
-            (plan_id, str(authority), target, candidate.get("base"), candidate.get("commit")),
-        ).fetchone()
-        if intent is None:
-            raise Failure("stale", "service-fence", "the observed trunk candidate has no exact pending promotion intent")
-        if (gitops.tree_of(authority, candidate["commit"]) != candidate.get("tree")
-                or tuple(gitops.parents_of(authority, candidate["commit"])) != tuple(candidate.get("parents", ()) )):
-            raise Failure("stale", "service-fence", "the observed trunk write does not match the frozen candidate object")
-        journals = ctx.store.connection.execute(
-            "SELECT details FROM authority_journal WHERE operation='trunk-provider' AND state IN ('intent','ambiguous','complete') ORDER BY created DESC",
-        ).fetchall()
-        matching = None
-        for row in journals:
-            try:
-                details = json.loads(row["details"])
-                if details.get("operationId") == permit.operation_id and details.get("targetRef") == target and details.get("expectedProviderOld") == candidate["base"] and details.get("candidate") == candidate["commit"]:
-                    matching = details
-                    break
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-        current_plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
-        model, stored_candidate, _, _ = verifier.validate_stored_plan(current_plan, ctx.store.connection)
-        trunk_binding = trunk_candidates.validate_plan_binding(ctx.store.connection, current_plan, model, stored_candidate)
-        if trunk_binding is None:
-            raise Failure("stale", "service-fence", "the pending trunk intent has no immutable candidate binding")
-        expected_proof = promotion._trunk_proof_bytes(
-            plan_row=current_plan, candidate=stored_candidate, inputs=trunk_binding["inputs"],
-            output=trunk_binding["output"], promotion_id=intent["id"],
-            operation_id=permit.operation_id, proof_kind=intent["proof_kind"], proof_id=intent["proof_id"],
-        )
-        if matching is not None:
-            proof_hex = matching.get("proofBytes")
-            if type(proof_hex) is not str:
-                raise Failure("stale", "service-fence", "the provider phase has no canonical frozen proof")
-            try:
-                proof_bytes = bytes.fromhex(proof_hex)
-                from . import trunk_proof
-                proof = trunk_proof.parse_landing_proof(proof_bytes)
-            except (ValueError, TypeError) as exc:
-                raise Failure("stale", "service-fence", "the provider phase proof is malformed") from exc
-            if (proof_bytes != expected_proof
-                    or hashlib.sha256(proof_bytes).hexdigest() != matching.get("proofSha256")
-                    or proof.get("operationId") != permit.operation_id or proof.get("windowId") != permit.window_id
-                    or proof.get("promotionId") != intent["id"] or proof.get("planId") != plan_id
-                    or proof.get("candidateId") != candidate.get("id") or proof.get("target") != target
-                    or proof.get("old") != candidate.get("base") or proof.get("new") != candidate.get("commit")
-                    or proof.get("inputId") != trunk_binding["inputs"].id
-                    or proof.get("trunkCandidateId") != trunk_binding["output"].id):
-                raise Failure("stale", "service-fence", "the provider proof is not bound to this exact release operation and candidate")
-        elif policy["authority"]["mode"] != "mirror":
-            raise Failure("stale", "service-fence", "a local-bare target changed outside the current release owner")
         if not state["notified"]:
             service_fence.local_write_succeeded(topology.managed_topology(policy).target, candidate["base"], candidate["commit"])
             state["notified"] = True
