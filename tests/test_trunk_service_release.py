@@ -41,7 +41,7 @@ class TrunkServiceFenceTests(unittest.TestCase):
             "deploymentMode": "cooperative", "modeGeneration": "trunk-service-test",
             "modeConfigurationDigest": "sha256:" + "b" * 64,
         })
-        authority_context = AuthorityContext(mode, roles=frozenset({"staging", "policy_role"}))
+        authority_context = AuthorityContext(mode, roles=frozenset({"staging", "policy_role", "worker"}))
         return mirror, context, AuthorityService(context, authority_context, mirror.authority)
 
     def test_trunk_fence_is_exact_single_target_and_cas_callback_has_no_aliases(self):
@@ -78,11 +78,43 @@ class TrunkServiceFenceTests(unittest.TestCase):
 
     def test_trunk_fence_fails_closed_when_batch_is_not_owned_by_configured_authority(self):
         _mirror, context, service = self.make()
+        expected = service_authority.fence(
+            service, Request("authority.fence.get", {"trunkBatch": "trunk-batch"}),
+        ).data
+        fence = service_authority._ServiceDispatchFence(
+            service, expected, trunk_batch="trunk-batch",
+        )
+        trusted = verifier.current_trust(context.store.connection, str(service.authority))
+        current_policy = verifier.trusted_policy(context, trusted["digest"])
+        local_heads = {"main": expected["expectedLocalTargetObjectId"]}
+        upstream_heads = {"main": expected["expectedUpstreamTargetObjectId"]}
+        fence(current_policy, local_heads, upstream_heads)
         context.store.connection.execute(
             "UPDATE batches SET authority=? WHERE name=?", ("/foreign/authority.git", "trunk-batch"),
         )
         response = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
         self.assertFalse(response.ok)
+        with self.assertRaises(upstream.Failure):
+            fence(current_policy, local_heads, upstream_heads)
+
+    def test_managed_batch_stage_and_enqueue_are_rejected_before_operation_or_queue_record(self):
+        _mirror, context, service = self.make()
+        before = context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0]
+        stage = service.submit(Request(
+            "candidate.stage", {"batch": "trunk-batch", "laneIds": ["ledger"]},
+            {"resourceVersion": 0, "expectedRef": "refs/heads/", "expectedObjectId": None},
+            "trunk-stage-rejected-key",
+        ))
+        enqueue = service.submit(Request(
+            "release.enqueue", {"batch": "trunk-batch", "laneId": "ledger", "assignmentId": "task"},
+            {"resourceVersion": 0, "expectedRef": "refs/heads/", "expectedObjectId": None},
+            "trunk-enqueue-rejected-key",
+        ))
+        self.assertFalse(stage.ok)
+        self.assertFalse(enqueue.ok)
+        self.assertEqual(stage.error.code, "unsupported")
+        self.assertEqual(enqueue.error.code, "unsupported")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
 
 
 if __name__ == "__main__":

@@ -116,7 +116,10 @@ class _ReleaseApprovalGrant:
             policy = verifier.trusted_policy(
                 ctx, self.fence.expected["policyDigest"],
             )
-            upstream._service_fence_check(self.fence, self.service.authority, policy)
+            observed = None if policy["authority"]["mode"] == "mirror" else {branch: None}
+            upstream._service_fence_check(
+                self.fence, self.service.authority, policy, observed,
+            )
             return
         release_branch = self.fence.expected["releaseRef"].removeprefix("refs/heads/")
         staging_branch = self.fence.expected["stagingRef"].removeprefix("refs/heads/")
@@ -219,7 +222,9 @@ def _bound_fence(service, request):
         "authorized_role", "authorized_policy", "not_enforced_cooperative",
     }:
         raise audit.AuditFailure("release service requires its recorded authority decision")
-    fence = service_authority._ServiceDispatchFence(service, request.expected)
+    fence = service_authority._ServiceDispatchFence(
+        service, request.expected, trunk_batch=request.arguments.get("trunkBatch"),
+    )
     import hashlib
 
     canonical = json.dumps(

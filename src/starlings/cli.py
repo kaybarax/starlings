@@ -84,6 +84,7 @@ def parser():
     release_cmd.add_argument("--by", help="approving identity for --approve (default: the policy [identity] name, else the login name)")
     release_cmd.add_argument("--timeout", type=int, help="per-check timeout in seconds; may only lower the trusted limit")
     release_cmd.add_argument("--authority", type=Path, help="absolute path to the local bare authority (default: authority.git in the state directory)")
+    release_cmd.add_argument("--batch", help="explicit registered trunk-only batch for managed trunk release")
     diagnose_cmd = commands.add_parser("diagnose", help="attribute a failed release gate to a task, lane or lane pair over frozen subsets; never produces a receipt")
     diagnose_cmd.add_argument("batch")
     diagnose_cmd.add_argument("--gate", required=True, choices=("release",))

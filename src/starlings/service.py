@@ -17,6 +17,7 @@ import secrets
 from typing import Mapping, Protocol
 
 from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
+from . import policy as policy_module
 from .errors import ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -876,6 +877,8 @@ class AuthorityService:
         row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
         if row is None or self.authority is None or row["authority"] != str(self.authority):
             return _failure("invalid_request")
+        if self._managed_queue_batch(row):
+            return _failure("unsupported", details={"reason": "managed_trunk_stage_requires_candidate_workflow"})
         target = f"refs/heads/{row['staging']}"
         if row["staging"] == row["release"] or any(
             self.context.store.connection.execute("SELECT 1 FROM lanes WHERE batch = ? AND name = ?", (batch, lane)).fetchone() is None
@@ -898,6 +901,8 @@ class AuthorityService:
         if any(type(value) is not str or not value for value in (batch, lane, assignment)):
             return _failure("invalid_request")
         row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
+        if row is not None and self.authority is not None and row["authority"] == str(self.authority) and self._managed_queue_batch(row):
+            return _failure("unsupported", details={"reason": "managed_trunk_enqueue_requires_window_workflow"})
         task = self.context.store.connection.execute("SELECT * FROM tasks WHERE batch = ? AND name = ?", (batch, assignment)).fetchone()
         if row is None or task is None or self.authority is None or row["authority"] != str(self.authority) or task["lane"] != lane or task["owner"] != self.authority_context.principal_id:
             return _failure("policy_denied", details={"reason": "assignment_not_owned_by_authenticated_worker"})
@@ -908,6 +913,15 @@ class AuthorityService:
         if check_head and not staging_queue.validate_expected(self.context.store, str(self.authority), target, request.expected):
             return _failure("stale_candidate")
         return None
+
+    @staticmethod
+    def _managed_queue_batch(row):
+        """Return true only for the explicit managed selector in stored policy."""
+        try:
+            managed = policy_module.managed_topology(json.loads(row["policy"]))
+        except (TypeError, ValueError, policy_module.PolicyError):
+            return False
+        return managed is not None
 
     def _validate_release_advance_request(self, request, *, check_head=True, require_key=False):
         if require_key and request.idempotency_key is None:

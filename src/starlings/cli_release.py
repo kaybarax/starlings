@@ -161,14 +161,32 @@ def _typed_owner_failure(payload):
     return batches.Failure(status, owner["code"], owner["message"], owner.get("data"))
 
 
+def _reject_unconfirmed_trunk_success(result):
+    """A terminal service success must not hide an unresolved provider phase."""
+    if type(result) is not dict:
+        raise batches.Failure("parked", "release_result_invalid", "The trunk release result could not be verified.")
+    unresolved = {"pending", "provider-pending", "ambiguous", "intent"}
+    if result.get("state") in unresolved or result.get("publication_state") in unresolved:
+        raise batches.Failure("parked", "release_outcome_unconfirmed", "The trunk release outcome remains pending and was not confirmed.")
+    provider = result.get("provider")
+    if type(provider) is dict and provider.get("provider_state") in unresolved | {"not-applied"}:
+        raise batches.Failure("parked", "release_outcome_unconfirmed", "The trunk provider outcome was not confirmed.")
+
+
 def execute(client, args, *, interrupt=None):
     """Submit one fenced release.execute request and project its full result."""
-    fence = cli_client._response_data(client.call(Request("authority.fence.get", {})))
+    batch = getattr(args, "batch", None)
+    fence_arguments = {"trunkBatch": batch} if batch is not None else {}
+    fence = cli_client._response_data(client.call(Request("authority.fence.get", fence_arguments)))
     arguments = {
         "releaseMode": "dry-run" if args.dry_run else "publish" if args.publish else "promote",
         "leaseSeconds": args.lease_seconds,
         "allowUnprotected": bool(args.allow_unprotected),
     }
+    if batch is not None:
+        if fence.get("topology") != "trunk-only":
+            raise batches.Failure("invalid", "trunk-batch-required", "--batch requires a registered trusted trunk-only batch.")
+        arguments["trunkBatch"] = batch
     if args.timeout is not None:
         arguments["timeoutSeconds"] = args.timeout
     if args.approve is not None:
@@ -213,6 +231,8 @@ def execute(client, args, *, interrupt=None):
         _typed_owner_failure(payload)
         status, result = payload["status"], payload["result"]
         if status == "ok" and result is not None:
+            if batch is not None:
+                _reject_unconfirmed_trunk_success(result)
             return status, result
         raise batches.Failure("parked", "release_result_invalid", "The release result could not be verified.")
 
