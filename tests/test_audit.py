@@ -111,6 +111,16 @@ class AuditFoundationTests(unittest.TestCase):
         with fixture.context() as ctx:
             _, plan = verifier.plan(ctx, "audit-batch", "staging", candidate_id)
 
+        service_configuration = {
+            "schema": 1,
+            "authority": str(fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "audit-cli-test-v1",
+        }
+        service_record = fixture.state / "starlings-service.json"
+        service_record.write_text(json.dumps(service_configuration, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
+
         output = io.StringIO()
         with patch("sys.stdout", output):
             code = main(["run", plan["plan_id"], "--state-dir", str(fixture.state), "--directory", str(fixture.project), "--json"])
@@ -118,14 +128,25 @@ class AuditFoundationTests(unittest.TestCase):
         response = json.loads(output.getvalue())
         receipt_id = response["data"]["receipt_id"]
         with fixture.context() as ctx:
+            operations = ctx.store.connection.execute(
+                "SELECT id, principal_id FROM operations WHERE method='run.start' ORDER BY created",
+            ).fetchall()
+            self.assertEqual(len(operations), 1)
+            self.assertEqual(operations[0]["principal_id"], "cooperative-local-owner")
+            run_operation_id = operations[0]["id"]
             audit_rows = ctx.store.connection.execute("SELECT correlation_id, operation_id, event, record FROM audit_events WHERE event IN ('intent', 'git', 'check-evidence', 'outcome') ORDER BY rowid").fetchall()
-            rows = [json.loads(row["record"]) for row in audit_rows if row["operation_id"].startswith("cli_")]
+            rows = [json.loads(row["record"]) for row in audit_rows if row["operation_id"] == run_operation_id]
+            self.assertTrue(rows)
             self.assertTrue(any(row["event"] == "git" and row["status"] == 0 for row in rows), rows)
             evidence_refs = [row for row in rows if row["event"] == "check-evidence"]
             self.assertTrue(evidence_refs)
             self.assertEqual({row["correlationId"] for row in rows}, {audit_rows[-1]["correlation_id"]})
             self.assertTrue(all("peerUid" not in row["authorityEvaluations"][0] for row in rows))
-            self.assertEqual(rows[0]["authorityEvaluations"][0]["result"], "not_enforced_cooperative")
+            evaluation = rows[0]["authorityEvaluations"][0]
+            self.assertEqual(evaluation["rule"], "run.start")
+            self.assertEqual(evaluation["requiredAuthority"], "policy_role")
+            self.assertEqual(evaluation["mode"], "cooperative")
+            self.assertEqual(evaluation["result"], "authorized_policy")
             checked = verifier.check(ctx, receipt_id)
             self.assertEqual(checked[0], "ok")
             self.assertEqual(checked[1]["receipt"]["evidence"][0], ctx.store.connection.execute("SELECT evidence_id FROM evidence WHERE run_id = (SELECT run_id FROM receipts WHERE id = ?) ORDER BY position LIMIT 1", (receipt_id,)).fetchone()[0])

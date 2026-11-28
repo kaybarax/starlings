@@ -206,6 +206,12 @@ class DemoCommandTests(unittest.TestCase):
             self.assertEqual(envelope["data"]["outcome"], "passed")
             self.assertRegex(envelope["data"]["main"], r"^[0-9a-f]{40}$")
             self.assertNotIn("working in", proc.stdout)
+            service_record = Path(envelope["data"]["state"]) / "starlings-service.json"
+            self.assertEqual(service_record.stat().st_mode & 0o777, 0o600)
+            config = json.loads(service_record.read_text(encoding="utf-8"))
+            self.assertEqual(config["authority"], envelope["data"]["authority"])
+            self.assertEqual(config["deploymentMode"], "cooperative")
+            self.assertEqual(config["modeGeneration"], "tool-owned-driver-v1")
 
     def test_demo_refuses_nonempty_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
