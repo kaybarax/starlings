@@ -1,0 +1,4 @@
+{
+  "command": "ruff check .",
+  "exitCode": 0
+}
