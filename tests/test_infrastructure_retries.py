@@ -55,6 +55,12 @@ class InfrastructureRetryTests(unittest.TestCase):
                 (run_id, subject),
             )]
 
+    def test_bounded_diagnostic_preserves_only_complete_utf8_within_byte_limit(self):
+        prefix = "a" * 4095
+        self.assertEqual(runner.bounded_diagnostic(prefix + "\u20ac"), prefix)
+        self.assertEqual(runner.bounded_diagnostic(prefix + "\u20ac", limit=4098), prefix + "\u20ac")
+        self.assertEqual(runner.bounded_diagnostic("\ud800", limit=1), "?")
+
     def test_local_receipt_requires_exact_durable_attempt_coverage(self):
         fixture = self.make_fixture({"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]})
         self.ready(fixture)

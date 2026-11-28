@@ -291,7 +291,8 @@ def bounded_diagnostic(value, limit=4096):
     """Return at most ``limit`` UTF-8 bytes of caller diagnostic text."""
     if not isinstance(value, str):
         value = str(value)
-    return value.encode("utf-8", "replace")[:limit].decode("utf-8", "replace")
+    # Encoding produces valid UTF-8, so only a partial trailing character can be dropped.
+    return value.encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
 
 
 def disk_usage(root):
