@@ -140,8 +140,19 @@ class PromotionCase(tv.VerifierCase):
             with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
                 promotion.promote(ctx, plan["plan_id"], None)
             self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
-            promotion.approve_principal(ctx, plan["plan_id"], "reviewer-independent", 86400, "review:stage")
+            _, eligible = promotion.approve_principal(ctx, plan["plan_id"], "reviewer-independent", 86400, "review:stage")
+            revoke_attempt = {}
+
+            def revoke_during_promotion(point, _info):
+                if point == "target-lease":
+                    try:
+                        revoke_attempt["result"] = ("ok", promotion.revoke(ctx, eligible["approval_id"]))
+                    except batches.Failure as exc:
+                        revoke_attempt["result"] = ("blocked", exc)
+
+            ctx.hook = revoke_during_promotion
             _, landed = promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual((revoke_attempt["result"][0], revoke_attempt["result"][1].code), ("blocked", "lease-held"))
             self.assertEqual(landed["state"], "landed")
             row = ctx.store.connection.execute("SELECT receipt_id,proof_kind,proof_id FROM promotions").fetchone()
             self.assertIsNone(row["receipt_id"])
