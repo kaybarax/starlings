@@ -1434,12 +1434,7 @@
               "$ref": "#/$defs/recovery"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
-              "required": [
-                "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
-              ]
+              "$ref": "#/$defs/RecoveryReconcileExpectedFence"
             },
             "delegationToken": {
               "type": "string",
@@ -1497,12 +1492,7 @@
               "$ref": "#/$defs/recovery"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
-              "required": [
-                "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
-              ]
+              "$ref": "#/$defs/RecoveryResolveExpectedFence"
             },
             "delegationToken": {
               "type": "string",
@@ -2965,6 +2955,41 @@
         },
         "params": {
           "$ref": "#/$defs/ResourceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "recovery.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/RecoveryFenceQuery"
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -4894,7 +4919,9 @@
     "promotion": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["planId"],
+      "required": [
+        "planId"
+      ],
       "properties": {
         "planId": {
           "type": "string",
@@ -4920,106 +4947,195 @@
     "PromotionFenceQuery": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["planId"],
+      "required": [
+        "planId"
+      ],
       "properties": {
-        "planId": {"type": "string", "minLength": 1},
-        "receiptId": {"type": "string", "minLength": 1}
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receiptId": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "PromotionExpectedFence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["resourceVersion", "expectedRef", "expectedObjectId", "policyDigest", "candidateId"],
+      "required": [
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId",
+        "policyDigest",
+        "candidateId"
+      ],
       "properties": {
-        "resourceVersion": {"type": "integer", "minimum": 1},
-        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
-        "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "policyDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "candidateId": {"type": "string", "minLength": 1}
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "PromotionFence": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "planId", "receiptId", "resourceVersion", "expectedRef",
-        "expectedObjectId", "policyDigest", "candidateId"
+        "planId",
+        "receiptId",
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId",
+        "policyDigest",
+        "candidateId"
       ],
       "properties": {
-        "planId": {"type": "string", "minLength": 1},
-        "receiptId": {"type": ["string", "null"], "minLength": 1},
-        "resourceVersion": {"type": "integer", "minimum": 1},
-        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
-        "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "policyDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "candidateId": {"type": "string", "minLength": 1}
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receiptId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "PromotionResult": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "planId", "promotionId", "promotionJournalRef", "state", "authorityResult", "resultArtifact"],
+      "required": [
+        "status",
+        "planId",
+        "promotionId",
+        "promotionJournalRef",
+        "state",
+        "authorityResult",
+        "resultArtifact"
+      ],
       "properties": {
-        "status": {"const": "ok"},
-        "planId": {"type": "string", "minLength": 1},
-        "receiptId": {"type": "string", "minLength": 1},
-        "promotionId": {"type": "string", "minLength": 1},
-        "promotionJournalRef": {"type": "string", "minLength": 1},
-        "state": {"const": "landed"},
-        "proofKind": {"enum": ["ci-receipt", "approval-authorization"]},
-        "qualityChecks": {"const": "not-executed"},
-        "targetRef": {"type": "string", "minLength": 1},
-        "gate": {"enum": ["task", "staging", "release"]},
-        "repeated": {"type": "boolean"},
-        "authorityResult": {"type": "string", "minLength": 1},
-        "resultArtifact": {"$ref": "#/$defs/ArtifactRef"},
+        "status": {
+          "const": "ok"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receiptId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "promotionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "promotionJournalRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "const": "landed"
+        },
+        "proofKind": {
+          "enum": [
+            "ci-receipt",
+            "approval-authorization"
+          ]
+        },
+        "qualityChecks": {
+          "const": "not-executed"
+        },
+        "targetRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging",
+            "release"
+          ]
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "authorityResult": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
         "landed": {
-          "type": "object", "additionalProperties": false,
-          "required": ["commit", "tree", "parents"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commit",
+            "tree",
+            "parents"
+          ],
           "properties": {
-            "commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-            "tree": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-            "parents": {"type": "array", "maxItems": 2, "items": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}}
+            "commit": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "tree": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "parents": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+              }
+            }
           }
         }
       }
     },
     "recovery": {
       "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "operationId",
-            "evidenceRef"
-          ],
-          "properties": {
-            "operationId": {
-              "type": "string",
-              "minLength": 1
-            },
-            "evidenceRef": {
-              "type": "string",
-              "minLength": 1
-            },
-            "resolution": {
-              "type": "string",
-              "minLength": 1
-            },
-            "expectedRef": {
-              "type": "string",
-              "minLength": 1
-            },
-            "expectedHead": {
-              "type": "string",
-              "minLength": 1
-            },
-            "reason": {
-              "type": "string",
-              "minLength": 1
-            }
-          }
-        },
         {
           "type": "object",
           "additionalProperties": false,
@@ -5052,6 +5168,76 @@
             "evidenceRef": {
               "type": "string",
               "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "batch"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "promotion-batch"
+            },
+            "batch": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "owner": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Optional operational lease label; it does not assert caller identity or grant authority."
+            },
+            "leaseSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "default": 600
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "batch",
+            "promotionId",
+            "outcome"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "promotion"
+            },
+            "batch": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "promotionId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "outcome": {
+              "enum": [
+                "landed",
+                "not-applied"
+              ]
+            },
+            "owner": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Optional operational lease label; it does not assert caller identity or grant authority."
+            },
+            "leaseSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "default": 600
             }
           }
         }
@@ -7449,6 +7635,163 @@
           "maxLength": 2048
         }
       }
+    },
+    "RecoveryBatchExpectedFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "policyDigest",
+        "journalDigest",
+        "refDigest"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "journalDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "refDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "RecoveryWindowExpectedFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "RecoveryReconcileExpectedFence": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RecoveryWindowExpectedFence"
+        },
+        {
+          "$ref": "#/$defs/RecoveryBatchExpectedFence"
+        }
+      ]
+    },
+    "RecoveryResolveExpectedFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "policyDigest",
+        "journalDigest",
+        "refDigest",
+        "promotionDigest",
+        "expectedRef",
+        "expectedObjectId"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "journalDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "refDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "promotionDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]{1,256}$"
+        },
+        "expectedObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "RecoveryFenceQuery": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "batch"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "promotion-batch"
+            },
+            "batch": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "batch",
+            "promotionId",
+            "outcome"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "promotion"
+            },
+            "batch": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "promotionId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "outcome": {
+              "enum": [
+                "landed",
+                "not-applied"
+              ]
+            }
+          }
+        }
+      ]
     }
   },
   "readOnlyMethods": [
@@ -7463,6 +7806,10 @@
     {
       "method": "audit.list",
       "paramsSchema": "AuditQuery"
+    },
+    {
+      "method": "authority.fence.get",
+      "paramsSchema": "AuthorityFenceQuery"
     },
     {
       "method": "authority.status",
@@ -7497,12 +7844,12 @@
       "paramsSchema": "PolicyQuery"
     },
     {
-      "method": "promotion.fence.get",
-      "paramsSchema": "PromotionFenceQuery"
-    },
-    {
       "method": "principal.get",
       "paramsSchema": "PrincipalQuery"
+    },
+    {
+      "method": "promotion.fence.get",
+      "paramsSchema": "PromotionFenceQuery"
     },
     {
       "method": "quality.fence.get",
@@ -7515,6 +7862,10 @@
     {
       "method": "receipt.get",
       "paramsSchema": "ResourceQuery"
+    },
+    {
+      "method": "recovery.fence.get",
+      "paramsSchema": "RecoveryFenceQuery"
     },
     {
       "method": "release.get",
@@ -7531,10 +7882,6 @@
     {
       "method": "run.get",
       "paramsSchema": "ResourceQuery"
-    },
-    {
-      "method": "authority.fence.get",
-      "paramsSchema": "AuthorityFenceQuery"
     }
   ]
 }

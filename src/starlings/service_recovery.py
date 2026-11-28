@@ -15,11 +15,17 @@ import json
 import re
 
 from . import gitops, verifier
+from . import audit, batches, promotion
+from .errors import ApiError
+from .service_artifacts import ArtifactError, capture_service_result
 from .service import Response, _failure
 
 
-_BATCH_FIELDS = {"resourceType", "batch", "owner", "leaseSeconds"}
-_RESOLVE_FIELDS = _BATCH_FIELDS | {"promotionId", "outcome"}
+_BATCH_REQUIRED = {"resourceType", "batch"}
+_RESOLVE_REQUIRED = _BATCH_REQUIRED | {"promotionId", "outcome"}
+_OPTIONAL_MUTATION_FIELDS = {"owner", "leaseSeconds"}
+_BATCH_FENCE_FIELDS = {"resourceType", "batch"}
+_RESOLVE_FENCE_FIELDS = {"resourceType", "batch", "promotionId", "outcome"}
 _BATCH_EXPECTED = {"resourceVersion", "policyDigest", "journalDigest", "refDigest"}
 _RESOLVE_EXPECTED = _BATCH_EXPECTED | {"promotionDigest", "expectedRef", "expectedObjectId"}
 _SAFE_REF = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,256}\Z")
@@ -56,22 +62,19 @@ def _owned_snapshot(service, batch_row):
     connection = service.context.store.connection
     batch = batch_row["name"]
     promotion_rows = [dict(row) for row in connection.execute(
-        "SELECT id,batch,gate,target,old,new,tree,parents,repository,state,observed,created "
-        "FROM promotions WHERE batch=? ORDER BY created,id", (batch,),
+        "SELECT * FROM promotions WHERE batch=? ORDER BY created,id", (batch,),
     )]
     lane_rows = [dict(row) for row in connection.execute(
-        "SELECT name,batch,tip,frozen,staged_candidate,position FROM lanes WHERE batch=? ORDER BY position,name", (batch,),
+        "SELECT * FROM lanes WHERE batch=? ORDER BY position,name", (batch,),
     )]
     intent_rows = [dict(row) for row in connection.execute(
-        "SELECT batch,lane,task,old,new,resolution,created "
-        "FROM include_intents WHERE batch=? ORDER BY created,lane", (batch,),
+        "SELECT * FROM include_intents WHERE batch=? ORDER BY created,lane", (batch,),
     )]
     task_rows = [dict(row) for row in connection.execute(
-        "SELECT batch,name,lane,seq,state,head,review,reason,park_kind,included_commit,included_position "
-        "FROM tasks WHERE batch=? ORDER BY lane,seq,name", (batch,),
+        "SELECT * FROM tasks WHERE batch=? ORDER BY lane,seq,name", (batch,),
     )]
     run_rows = [dict(row) for row in connection.execute(
-        "SELECT r.id,r.plan_id,r.state,r.started,r.finished,r.reason "
+        "SELECT r.* "
         "FROM runs r JOIN plans p ON p.id=r.plan_id WHERE p.batch=? ORDER BY r.started,r.id", (batch,),
     )]
     process_rows = [dict(row) for row in connection.execute(
@@ -82,8 +85,9 @@ def _owned_snapshot(service, batch_row):
     targets = {(f"refs/heads/{batch_row['staging']}", str(service.authority)),
                (f"refs/heads/{batch_row['release']}", str(service.authority))}
     for row in promotion_rows:
-        if row["state"] == "intent" and row["gate"] != "task":
-            if row["repository"] == str(service.authority):
+        if row["state"] in {"intent", "ambiguous"}:
+            expected_repository = batch_row["mirror"] if row["gate"] == "task" else str(service.authority)
+            if row["repository"] == expected_repository:
                 targets.add((row["target"], row["repository"]))
     refs = []
     for target, repository in sorted(targets):
@@ -98,6 +102,7 @@ def _owned_snapshot(service, batch_row):
                 observed = "unavailable"
         refs.append({"targetDigest": _hash(target), "observed": observed})
     snapshot = {
+        "batch": dict(batch_row),
         "promotions": promotion_rows, "lanes": lane_rows, "includeIntents": intent_rows,
         "tasks": task_rows, "runs": run_rows, "processes": process_rows,
     }
@@ -115,7 +120,10 @@ def _vector(service, batch_row):
     connection = service.context.store.connection
     batch = batch_row["name"]
     vector = {}
+    current_batch = connection.execute("SELECT * FROM batches WHERE name=?", (batch,)).fetchone()
+    vector[f"batch:{batch}"] = dict(current_batch) if current_batch is not None else None
     table_queries = (
+        ("plan", "SELECT * FROM plans WHERE batch=? ORDER BY id", (batch,)),
         ("promotion", "SELECT * FROM promotions WHERE batch=? ORDER BY id", (batch,)),
         ("lane", "SELECT * FROM lanes WHERE batch=? ORDER BY name", (batch,)),
         ("task", "SELECT * FROM tasks WHERE batch=? ORDER BY name", (batch,)),
@@ -128,6 +136,7 @@ def _vector(service, batch_row):
          "JOIN plans p ON p.id=r.plan_id WHERE p.batch=? ORDER BY rp.run_id,rp.check_id", (batch,)),
     )
     keys = {
+        "plan": lambda row: row["id"],
         "promotion": lambda row: row["id"], "lane": lambda row: row["name"],
         "task": lambda row: row["name"], "include": lambda row: row["lane"],
         "candidate": lambda row: row["id"], "taskCandidate": lambda row: row["id"],
@@ -140,24 +149,31 @@ def _vector(service, batch_row):
     # Include the authority-scoped provenance records touched by recovered
     # staging promotions. These remain private; the public surface sees hashes.
     authority = str(service.authority)
+    promotion_rows = [row for key, row in vector.items() if key.startswith("promotion:")]
+    promotion_targets = {row["target"] for row in promotion_rows}
+    promotion_candidates = {row["candidate_id"] for row in promotion_rows}
     for row in connection.execute(
         "SELECT * FROM provenance_active_baselines WHERE authority=? ORDER BY target_ref", (authority,),
     ):
-        vector[f"provenanceBaseline:{row['target_ref']}"] = dict(row)
+        if row["target_ref"] in promotion_targets:
+            vector[f"provenanceBaseline:{row['target_ref']}"] = dict(row)
     for row in connection.execute(
         "SELECT * FROM provenance_baselines WHERE authority=? ORDER BY record_id", (authority,),
     ):
-        vector[f"provenanceRecord:{row['record_id']}"] = dict(row)
+        if row["target_ref"] in promotion_targets:
+            vector[f"provenanceRecord:{row['record_id']}"] = dict(row)
     for row in connection.execute(
         "SELECT * FROM staged_candidate_provenance WHERE authority=? ORDER BY record_id", (authority,),
     ):
-        vector[f"provenanceCandidate:{row['record_id']}"] = dict(row)
+        if row["candidate_id"] in promotion_candidates:
+            vector[f"provenanceCandidate:{row['record_id']}"] = dict(row)
     for kind, table, key_column in (
         ("provenancePark", "provenance_parks", "park_id"),
         ("provenanceResolution", "provenance_park_resolutions", "record_id"),
     ):
         for row in connection.execute(f"SELECT * FROM {table} WHERE authority=? ORDER BY {key_column}", (authority,)):
-            vector[f"{kind}:{row[key_column]}"] = dict(row)
+            if row["target_ref"] in promotion_targets:
+                vector[f"{kind}:{row[key_column]}"] = dict(row)
 
     trusted = verifier.current_trust(connection, authority)
     vector["_trust"] = {
@@ -484,7 +500,8 @@ def fence(service, request):
         return _failure("invalid_request")
     args = request.arguments
     if (type(args) is not dict or args.get("resourceType") not in {"promotion-batch", "promotion"}
-            or set(args) != (_BATCH_FIELDS if args.get("resourceType") == "promotion-batch" else _RESOLVE_FIELDS)
+            or not _has_exact_shape(args, _BATCH_REQUIRED if args.get("resourceType") == "promotion-batch" else _RESOLVE_REQUIRED,
+                                    _BATCH_FENCE_FIELDS if args.get("resourceType") == "promotion-batch" else _RESOLVE_FENCE_FIELDS)
             or type(args.get("batch")) is not str or not _SAFE_ID.fullmatch(args["batch"])):
         return _failure("invalid_request")
     row = _batch(service, args["batch"])
@@ -534,13 +551,19 @@ def validate(service, request, *, require_key=False, check_fence=True):
     resolve = resource_type == "promotion"
     if resource_type not in {"promotion-batch", "promotion"}:
         return _failure("invalid_request")
-    if set(args) != (_RESOLVE_FIELDS if resolve else _BATCH_FIELDS):
+    if ((request.method == "recovery.reconcile" and resource_type != "promotion-batch")
+            or (request.method == "recovery.resolve" and resource_type != "promotion")
+            or request.method not in {"recovery.reconcile", "recovery.resolve"}):
+        return _failure("invalid_request")
+    if not _has_exact_shape(args, _RESOLVE_REQUIRED if resolve else _BATCH_REQUIRED):
         return _failure("invalid_request")
     if set(expected) != (_RESOLVE_EXPECTED if resolve else _BATCH_EXPECTED):
         return _failure("invalid_request")
     if (type(args.get("batch")) is not str or not _SAFE_ID.fullmatch(args["batch"])
-            or type(args.get("owner")) is not str or not args["owner"].strip() or len(args["owner"]) > 128
-            or type(args.get("leaseSeconds")) is not int or not 1 <= args["leaseSeconds"] <= 86400):
+            or ("owner" in args and (type(args["owner"]) is not str or not args["owner"].strip()
+                                     or len(args["owner"]) > 128))
+            or ("leaseSeconds" in args and (type(args["leaseSeconds"]) is not int
+                                           or not 1 <= args["leaseSeconds"] <= 86400))):
         return _failure("invalid_request")
     if require_key and (type(request.idempotency_key) is not str or not request.idempotency_key):
         return _failure("invalid_request")
@@ -569,6 +592,13 @@ def validate(service, request, *, require_key=False, check_fence=True):
     return None
 
 
+def _has_exact_shape(value, required, query_shape=None):
+    keys = set(value)
+    if keys == required or (query_shape is not None and keys == query_shape):
+        return True
+    return required <= keys and keys - required <= _OPTIONAL_MUTATION_FIELDS
+
+
 def owner_fence(service, request):
     """Create a private owner guard only for the exact accepted batch fence."""
     current = fence(service, request)
@@ -578,6 +608,100 @@ def owner_fence(service, request):
         return RecoveryGuard(service, request)
     except (KeyError, ValueError):
         return None
+
+
+_FAILURE_CODES = {
+    "invalid": "invalid_request", "stale": "stale_candidate", "blocked": "parked_conflict",
+    "pending": "parked_conflict", "failed": "failed_check", "conflict": "stale_candidate",
+    "parked": "parked_conflict",
+}
+
+
+def _owner_reference(service, result):
+    if type(result) is not dict:
+        return None
+    candidate = result.get("promotion_id")
+    if type(candidate) is str and len(candidate) <= 128:
+        row = service.context.store.connection.execute(
+            "SELECT id FROM promotions WHERE id=? AND batch=?", (candidate, result.get("batch")),
+        ).fetchone()
+        if row is not None:
+            return candidate
+    return result.get("batch") if type(result.get("batch")) is str else None
+
+
+def _capture(service, batch, status, result, *, error=None):
+    payload = {"status": status, "data": result}
+    if error is not None:
+        payload["error"] = error
+    return capture_service_result(service, kind="recovery.result", resource_id=batch, payload=payload)
+
+
+def _owner_failure(service, batch, exc):
+    data = exc.data if type(exc.data) is dict else {}
+    try:
+        artifact = _capture(service, batch, exc.status, data,
+                            error={"code": exc.code, "message": "owner_rejected_request"})
+    except ArtifactError as artifact_error:
+        reason = artifact_error.code[:64]
+        return Response(False, error=ApiError.create(
+            "parked_conflict", resource_ref=_owner_reference(service, data) or batch,
+            details={"reason": reason, "ownerStatus": exc.status, "ownerCode": exc.code},
+        ))
+    code = _FAILURE_CODES.get(exc.status, "parked_conflict")
+    details = {"ownerStatus": exc.status, "ownerCode": exc.code,
+               "resultArtifact": artifact.to_dict(), "result": bounded_result(exc.status, data)}
+    return Response(False, error=ApiError.create(
+        code, resource_ref=_owner_reference(service, data) or batch, details=details,
+    ))
+
+
+def dispatch(service, request, authority_result):
+    """Execute batch recovery only after the durable service operation is accepted."""
+    invalid = validate(service, request)
+    if invalid is not None:
+        return invalid
+    guard = owner_fence(service, request)
+    if guard is None:
+        return _failure("stale_candidate", resource_ref=request.arguments["batch"])
+    current = audit.current()
+    if (current is None or current[0] is not service.context.store
+            or current[1].method != request.method):
+        return _failure("parked_conflict", resource_ref=request.arguments["batch"])
+    args = request.arguments
+    owner = args.get("owner") or current[1].operation_id
+    try:
+        if request.method == "recovery.resolve":
+            status, result = promotion.recover(
+                service.context, args["batch"], resolve=args["promotionId"],
+                outcome=args["outcome"], owner=owner, seconds=args.get("leaseSeconds", 600),
+                _service_fence=guard,
+            )
+        else:
+            status, result = promotion.recover(
+                service.context, args["batch"], owner=owner, seconds=args.get("leaseSeconds", 600),
+                _service_fence=guard,
+            )
+    except batches.Failure as exc:
+        return _owner_failure(service, args["batch"], exc)
+    except audit.AuditFailure:
+        raise
+    try:
+        artifact = _capture(service, args["batch"], status, result)
+    except ArtifactError as exc:
+        reason = exc.code[:64]
+        return Response(False, error=ApiError.create(
+            "parked_conflict", resource_ref=_owner_reference(service, result) or args["batch"],
+            details={"reason": reason, "result": bounded_result(status, result)},
+        ))
+    return Response(True, {
+        **bounded_result(status, result), "authorityResult": authority_result,
+        "resultArtifact": artifact.to_dict(),
+        "promotionJournalRefs": [
+            item["promotionId"] for item in bounded_result(status, result).get("parked", [])
+            if type(item.get("promotionId")) is str
+        ],
+    })
 
 
 def bounded_result(status, value):

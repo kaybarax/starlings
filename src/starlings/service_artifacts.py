@@ -575,6 +575,10 @@ def _service_owns_resource(service, kind, resource_id):
             ).fetchone()
         elif kind == "receipt.check":
             row = connection.execute("SELECT authority FROM receipts WHERE id=?", (resource_id,)).fetchone()
+        elif kind == "recovery.result":
+            # Recovery results belong to the concrete batch that the typed
+            # recovery owner validated. Recheck that binding on every page.
+            row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
         else:
             return False
     except Exception:

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import unittest
 from unittest.mock import patch
+import base64
+import json
+import subprocess
 
 from fixtures import Fixture, policy_text
 from starlings import batches, promotion, runner, service_recovery, verifier
-from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
+from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from test_promotion import PromotionCase, gated_policy
 import test_verifier as tv
 
@@ -47,6 +50,15 @@ class ServiceRecoveryFenceTests(unittest.TestCase):
     def test_rejects_foreign_batch_and_resource_type_collision(self):
         foreign = self.request(batch="missing-batch")
         self.assertFalse(service_recovery.fence(self.service, foreign).ok)
+        self.context.store.connection.execute(
+            "UPDATE batches SET authority=? WHERE name=?", ("different-authority", "batch1"),
+        )
+        try:
+            self.assertFalse(service_recovery.fence(self.service, self.request()).ok)
+        finally:
+            self.context.store.connection.execute(
+                "UPDATE batches SET authority=? WHERE name=?", (str(self.fixture.authority), "batch1"),
+            )
         window_shape = Request("recovery.reconcile", {
             "resourceType": "release-window", "windowId": "window1",
         })
@@ -120,6 +132,45 @@ class ServiceRecoveryFenceTests(unittest.TestCase):
         self.assertEqual(projected["actions"][0]["groupsReaped"], True)
         self.assertEqual(projected["parked"][0]["observedObjectId"], "a" * 40)
 
+    def test_client_port_durably_recovers_and_pages_full_result_for_owned_batch(self):
+        client = InProcessClient(self.service)
+        fence = client.call(Request("recovery.fence.get", {
+            "resourceType": "promotion-batch", "batch": "batch1",
+        }))
+        self.assertTrue(fence.ok, fence.error)
+        request = Request("recovery.reconcile", {
+            "resourceType": "promotion-batch", "batch": "batch1",
+        }, fence.data, "recovery-port-key-0001")
+        accepted = client.accept_operation(request)
+        self.assertTrue(accepted.ok, accepted.error)
+        operation_id = accepted.data["operation"]["id"]
+        with patch("starlings.service_recovery.promotion.promote",
+                   side_effect=AssertionError("recovery must not re-execute promotion")):
+            executed = client.execute_operation(operation_id)
+        self.assertTrue(executed.ok, executed.error)
+        self.assertEqual(executed.data["status"], "ok")
+        artifact = executed.data["resultArtifact"]
+        self.assertEqual((artifact["kind"], artifact["resourceId"]), ("recovery.result", "batch1"))
+        replay = client.accept_operation(request)
+        self.assertTrue(replay.ok, replay.error)
+        self.assertEqual(replay.data["operation"]["id"], operation_id)
+        self.assertEqual(client.execute_operation(operation_id).data["resultArtifact"], artifact)
+
+        page = client.call(Request("artifact.read", {"reference": artifact}))
+        self.assertTrue(page.ok, page.error)
+        value = json.loads(base64.b64decode(page.data["contentBase64"]))
+        self.assertEqual(value["payload"]["data"]["batch"], "batch1")
+        wrong_owner = Request("artifact.read", {"reference": {**artifact, "resourceId": "another-batch"}})
+        self.assertFalse(client.call(wrong_owner).ok)
+        self.context.store.connection.execute(
+            "UPDATE batches SET authority=? WHERE name=?", ("different-authority", "batch1"),
+        )
+        try:
+            self.assertFalse(client.call(Request("artifact.read", {"reference": artifact})).ok)
+        finally:
+            self.context.store.connection.execute(
+                "UPDATE batches SET authority=? WHERE name=?", (str(self.fixture.authority), "batch1"),
+            )
 
 class ServiceRecoveryOwnerTests(PromotionCase):
     def _guarded_request(self, service, batch="b1"):
@@ -132,6 +183,104 @@ class ServiceRecoveryOwnerTests(PromotionCase):
         guard = service_recovery.owner_fence(service, request)
         self.assertIsNotNone(guard)
         return request, guard
+
+    def test_client_port_resolves_only_observed_not_applied_ambiguous_promotion(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+
+        def crash_before_write(point, _info):
+            if point == "before-write":
+                raise KeyboardInterrupt("injected pre-write interruption")
+
+        with fixture.context(hook=crash_before_write) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        unrelated = fixture.external_commit("main", "reports.txt", "report = unrelated\n")
+        with fixture.context() as legacy_context:
+            status, recovered = promotion.recover(legacy_context, "b1")
+        self.assertEqual(status, "blocked")
+        promotion_id = recovered["parked"][0]["promotion_id"]
+
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        client = InProcessClient(service)
+        args = {
+            "resourceType": "promotion", "batch": "b1", "promotionId": promotion_id,
+            "outcome": "not-applied", "owner": "resolve-owner", "leaseSeconds": 60,
+        }
+        fence = client.call(Request("recovery.fence.get", {
+            "resourceType": "promotion", "batch": "b1", "promotionId": promotion_id,
+            "outcome": "not-applied",
+        }))
+        self.assertTrue(fence.ok, fence.error)
+        self.assertEqual(fence.data["expectedObjectId"], unrelated)
+        request = Request("recovery.resolve", args, fence.data, "recovery-resolve-key-001")
+        accepted = client.accept_operation(request)
+        self.assertTrue(accepted.ok, accepted.error)
+        result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertTrue(result.ok, result.error)
+        replay = client.accept_operation(request)
+        self.assertTrue(replay.ok, replay.error)
+        self.assertEqual(replay.data["operation"]["id"], accepted.data["operation"]["id"])
+        self.assertEqual(result.data["status"], "ok")
+        artifact = result.data["resultArtifact"]
+        self.assertEqual((artifact["kind"], artifact["resourceId"]), ("recovery.result", "b1"))
+
+    def test_dead_host_process_recovery_is_recorded_without_receipt(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        self.staged(fixture)
+        plan, run = self.release(fixture)
+        worker = subprocess.Popen(["python3", "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            worker.terminate()
+            worker.wait(timeout=5)
+            job = fixture.root / "dead-run-job-fixture"
+            job.mkdir()
+            with fixture.context() as setup:
+                with setup.store.transaction() as connection:
+                    connection.execute(
+                        "UPDATE runs SET state='running',receipt_id=NULL,finished=NULL,reason=NULL WHERE id=?",
+                        (run["run_id"],),
+                    )
+                    connection.execute(
+                        "INSERT INTO run_processes(run_id,check_id,pgid,job,worktree) VALUES (?,?,?,?,?)",
+                        (run["run_id"], "dead-child", worker.pid, str(job), str(job)),
+                    )
+            context = fixture.context()
+            self.addCleanup(context.close)
+            service = AuthorityService(context, coordinator_context(), fixture.authority)
+            client = InProcessClient(service)
+            fence = client.call(Request("recovery.fence.get", {
+                "resourceType": "promotion-batch", "batch": "b1",
+            }))
+            self.assertTrue(fence.ok, fence.error)
+            request = Request("recovery.reconcile", {
+                "resourceType": "promotion-batch", "batch": "b1",
+                "owner": "dead-run-owner", "leaseSeconds": 60,
+            }, fence.data, "recovery-dead-run-key-001")
+            accepted = client.accept_operation(request)
+            self.assertTrue(accepted.ok, accepted.error)
+            result = client.execute_operation(accepted.data["operation"]["id"])
+            self.assertTrue(result.ok, result.error)
+            run_action = next(item for item in result.data["actions"] if item["kind"] == "run")
+            self.assertTrue(run_action["groupsReaped"])
+            self.assertFalse(job.exists())
+            state = context.store.connection.execute(
+                "SELECT state,receipt_id FROM runs WHERE id=?", (run["run_id"],),
+            ).fetchone()
+            self.assertEqual((state["state"], state["receipt_id"]), ("interrupted", None))
+            self.assertEqual(context.store.connection.execute(
+                "SELECT COUNT(*) FROM run_processes WHERE run_id=?", (run["run_id"],),
+            ).fetchone()[0], 0)
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
 
     def test_real_journal_recovery_runs_under_service_guard(self):
         fixture = self.make(gated_policy())

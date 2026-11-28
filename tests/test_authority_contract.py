@@ -52,6 +52,18 @@ class AuthorityContractTests(unittest.TestCase):
                 "provenance.baseline.set", "history.accept_out_of_band", "delegation.mint",
             }:
                 expected = params["properties"]["expected"]
+                if row["method"] == "recovery.reconcile":
+                    expected_schema = self.api["$defs"][expected["$ref"].split("/")[-1]]
+                    variants = [set(self.api["$defs"][item["$ref"].split("/")[-1]]["required"])
+                                for item in expected_schema["oneOf"]]
+                    self.assertIn({"resourceVersion", "policyDigest", "journalDigest", "refDigest"}, variants)
+                    self.assertIn({"resourceVersion", "expectedRef", "expectedObjectId"}, variants)
+                    continue
+                if row["method"] == "recovery.resolve":
+                    required = set(self.api["$defs"][expected["$ref"].split("/")[-1]]["required"])
+                    self.assertTrue({"resourceVersion", "policyDigest", "journalDigest", "refDigest",
+                                     "promotionDigest", "expectedRef", "expectedObjectId"}.issubset(required))
+                    continue
                 required = set(expected["required"])
                 if row["method"] == "history.accept_out_of_band":
                     self.assertTrue({
