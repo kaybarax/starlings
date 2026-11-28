@@ -52,14 +52,17 @@ uses sorted object keys, compact separators, `ensure_ascii=true`, and no
 non-finite numbers. The port treats that caller-supplied digest as opaque. The caller must compare the
 echoed candidate ID, candidate fingerprint,
 binding fingerprint, base, head, and plan fingerprint against its invocation
-context. Echoing a digest does not authenticate the port or its output. This
-contract reserves that linkage for exact-context checks. MS1-24 applies these
-checks to `describe` and `plan`; enforcement for `run` evidence is assigned to
-later milestone work.
+context. Echoing a digest does not authenticate the port or its output. A
+configured schema-2 `[port]` plan stores the validated head plan and its exact
+candidate, binding, base and head context in a Starlings plan record schema 3.
+At run time Starlings supplies that stored plan fingerprint and validates the
+complete response against the stored context; it does not regenerate a plan
+from candidate output.
 
-For the current version 1 contract, the code-owned `port_contract` record has
-`schema: 1`, protocol and response schema identifiers, verb argument lists,
-the applicable JSON and response limits, invocation rules, exit meanings and
+The code-owned `port_contract` record has its own schema version, independent
+of the version-1 adapter response schema. It records protocol and response
+schema identifiers, verb argument lists, the applicable JSON and response
+limits, invocation rules, exit meanings, the schema-3 run-linkage rule, and
 the binding-fingerprint canonicalization rule. It also includes
 `schema_sha256`, the SHA-256 digest of the shipped
 `starlings/schemas/check-adapter-v1.json` after parsing and canonicalizing that
@@ -150,11 +153,10 @@ schema-1 opaque `[checks]` argv binding has no port inventory and therefore
 remains weakening-detection `unsupported`; Starlings never converts that status
 to passed or manufactures a `test-weakening` result. Policy schema 2 may
 declare an explicit version-1 port binding with `[port] schema = 1` and an
-`argv` array (see [policy.md](policy.md)). That binding gives later runtime
-work a fixed port entry point. Planning now invokes `describe` and `plan` for
-the exact base/head pair under both trusted checkout versions. It reports the
-comparison additively; it does not invoke `run`, change static `[checks]`
-selection, or create a quality pass. Schema-2 policies without `[port]` retain
+`argv` array (see [policy.md](policy.md)). Planning invokes `describe` and
+`plan` for the exact base/head pair under both trusted checkout versions. It
+reports the comparison additively and does not change static `[checks]`
+selection. Schema-2 policies without `[port]` retain
 the opaque binding behavior and unsupported status. Policy inspection reports
 the declared states (`unsupported` for opaque bindings; `not-run` for a
 configured binding) without invoking the port.
@@ -258,6 +260,36 @@ can start uses an empty `checks` array and a `reason`; it must not invent a
 per-check result. A run cannot turn an empty selection into a successful
 check; the adapter must report unsupported or the caller must decide the
 appropriate no-check outcome.
+
+For a configured `[port]`, a Starlings plan record schema 3 pins the complete
+validated head `check-port-plan`, the declared count IDs and the protected
+binding fingerprint. `runner.run` executes both the configured port's `run`
+verb and every selected trusted policy `[checks]` argv. A port response cannot
+replace or erase a policy check. The run passes only when all policy checks
+and the exact bound port run pass. No-check plans remain approval-only and do
+not synthesize port success.
+
+The port runs in the plan's declared environment. Native runs use the existing
+bounded process-group supervisor. Guest runs use the configured pinned image,
+no network, `--pull never`, and the same bounded supervisor and cleanup rules.
+A configured check-port run with the GitHub executor is currently unsupported
+because version 1 has no hosted run transport; Starlings fails closed and
+never runs it locally as a substitute for hosted checks.
+
+After a response passes strict parsing and exact-context validation, Starlings
+creates private accepted-response and observed-exit records outside the
+candidate checkout. The retained stdout bytes and exit record are included in
+an existing planned check's evidence manifest before its content ID is
+finalized. The signed receipt therefore covers both files through the ordinary
+Evidence chain. Receipt checking, historical evidence checking, and receipt
+reuse reparse those bytes and validate the bound context again. Nested
+`evidence` remains arbitrary bounded JSON data; Starlings never treats command
+or path-looking strings as instructions.
+
+Old configured-port schema-2 Starlings plans do not carry a stored head plan
+and cannot claim run linkage. Fresh runs reject them as stale and require
+replanning. Historical verification reports their recorded evidence without
+asserting that a check-port run was linked.
 
 Each `checks[].id` must name a selected group from the exact supplied plan.
 Passed evidence includes one result for every selected group. A failed run may

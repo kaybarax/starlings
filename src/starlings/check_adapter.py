@@ -29,7 +29,7 @@ _CANDIDATE = re.compile(r"candidate:[0-9a-f]{64}\Z")
 # response must update this record (normally by incrementing schema). It is
 # intentionally independent of candidate inventory and candidate content.
 PORT_CONTRACT = {
-    "schema": 1,
+    "schema": 2,
     "protocol": "starlings-check-port",
     "protocol_schema": 1,
     "responses": [
@@ -56,6 +56,14 @@ PORT_CONTRACT = {
     },
     "invocation": {"stdin": "empty", "shell": False, "stdout": "one UTF-8 JSON object and one newline", "stderr": "diagnostics only"},
     "binding_fingerprint": {"members": ["binding", "port_contract"], "canonical_json": "sorted keys, compact separators, ensure_ascii=true, finite values"},
+    "run_linkage": {
+        "schema": 1,
+        "starlings_plan_schema": 3,
+        "context": ["candidate_id", "candidate_fingerprint", "binding_fingerprint", "base", "head", "plan_fingerprint"],
+        "legacy_policy_checks_required": True,
+        "evidence": "accepted response bytes and observed exit are bound through existing Evidence and signed Receipt records",
+        "nested_evidence": "bounded JSON data; never executed",
+    },
 }
 
 

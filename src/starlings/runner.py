@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,12 @@ import sys
 import tempfile
 import time
 
-from . import __version__, audit, gitops, signer
+from . import __version__, audit, gitops, signer, check_adapter
 from .batches import Failure, default_owner, invalid
 from .contracts import Evidence, Receipt
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
-from .verifier import assess, current_trust, file_digest, test_weakening_eligibility
+from .verifier import assess, current_trust, file_digest, safe_file, test_weakening_eligibility, validate_stored_plan
 
 GRACE = 2.0
 POLL = 0.05
@@ -62,7 +63,7 @@ def reap_group(process, grace):
     return not group_alive(pgid)
 
 
-def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE, interrupt=None):
+def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE, interrupt=None, cancel_check=None, on_start=None):
     """Run a cooperative project-port process with bounded output and reaping.
 
     Pipes are drained with nonblocking selector I/O so an over-producing child
@@ -111,12 +112,14 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
             start_new_session=True,
             close_fds=True,
         )
+        if on_start is not None:
+            on_start(process)
         selector = selectors.DefaultSelector()
         for stream, name in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
         while process.poll() is None:
-            if interrupt is not None and interrupt.is_set():
+            if (interrupt is not None and interrupt.is_set()) or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 break
             remaining = deadline - time.monotonic()
@@ -332,6 +335,8 @@ class Run:
         self.mirror = Path(ctx.store.connection.execute("SELECT mirror FROM batches WHERE name = ?", (plan_row["batch"],)).fetchone()["mirror"])
         self.last_poll = 0.0
         self.cancel_reason = None
+        self.port_artifacts = None
+        self.port_unreaped = False
 
     def cancelled(self):
         if self.cancel_reason:
@@ -367,6 +372,141 @@ class Run:
 
     def release(self, leases):
         return release_process_leases(self.ctx, leases)
+
+    def bind_port_artifacts(self, manifest):
+        """Add authority-created accepted port bytes to the next Evidence ID."""
+        if self.port_artifacts is None:
+            return manifest
+        for relative in self.port_artifacts:
+            path = safe_file(self.ctx.root, relative)
+            if path is None:
+                raise Failure("failed", "check-port-evidence", "accepted check-port evidence disappeared or became a symlink before receipt issue")
+            manifest[relative] = file_digest(path)
+        self.port_artifacts = None
+        return manifest
+
+    def execute_port(self):
+        """Execute and validate the exact stored head-plan check-port run."""
+        context = self.record["check_port_run"]
+        head_plan = context["head_plan"]
+        args = [
+            "run", "--base", context["base"], "--head", context["head"],
+            "--candidate-id", context["candidate_id"],
+            "--candidate-fingerprint", context["candidate_fingerprint"],
+            "--binding-fingerprint", context["binding_fingerprint"],
+            "--plan-fingerprint", head_plan["plan_fingerprint"],
+        ]
+        worktree = private_dir(self.ctx.root, "worktrees", "runs", self.run_id) / ("port-" + secrets.token_hex(8))
+        job = Path(tempfile.mkdtemp(prefix="starlings-port-job-"))
+        log_dir = private_dir(self.ctx.root, "logs", self.run_id)
+        stdout_path, stderr_path = log_dir / "check-port.stdout", log_dir / "check-port.stderr"
+        metadata_path = log_dir / "check-port.accepted.json"
+        name = f"starlings-{self.run_id.removeprefix('run-')}-check-port"
+        leases = None
+        process = None
+        reaped = True
+        worktree_added = False
+        process_key = "@check-port-run"
+        try:
+            try:
+                gitops.git(self.mirror, "worktree", "add", "--quiet", "--detach", str(worktree), context["head"])
+                worktree_added = True
+            except (OSError, gitops.GitError) as exc:
+                return {"status": "infrastructure_failure", "reason": f"could not prepare the exact check-port head checkout: {exc}"}
+            groups = process_resource_groups(self.policy, self.record["checks"], self.guest)
+            seconds = min(86400, self.timeout + int(self.grace) + 300)
+            waited = False
+            while leases is None:
+                leases = self.ctx.store.acquire_set(groups, self.run_id, seconds)
+                if leases is not None:
+                    self.ctx.hook("admitted", {"run": self.run_id, "check": process_key, "resources": [lease["resource"] for lease in leases]})
+                    break
+                if not waited:
+                    waited = True
+                    self.ctx.hook("admission-wait", {"run": self.run_id, "check": process_key})
+                if self.cancelled():
+                    return {"status": "cancelled", "reason": self.cancel_reason}
+                time.sleep(POLL)
+            argv = [*self.policy["port"]["argv"], *args]
+            if self.guest:
+                if "," in str(worktree):
+                    return {"status": "guest-unavailable", "reason": "check-port checkout path cannot be bind-mounted"}
+                memory = max(6, self.limits["memory_mib"] // max(1, self.limits["max_guests"]))
+                argv = [
+                    docker_binary() or "docker", "run", "--rm", "--pull", "never",
+                    "--network", "none", "--cpus", "1", "--memory", f"{memory}m",
+                    "--mount", f"type=bind,source={worktree},target=/work", "-w", "/work",
+                    "--name", name, self.policy["guest"]["image"], *argv,
+                ]
+                env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "STARLINGS_"))}
+            else:
+                env = candidate_environment(job, self.policy.get("environment") or {})
+            def started(child):
+                self.record_process(process_key, child, job, worktree)
+                self.ctx.hook("process-started", {"run": self.run_id, "check": process_key, "pid": child.pid, "worktree": str(worktree)})
+            process = supervise_port(
+                argv, worktree, env, self.timeout, output_limit=check_adapter.MAX_BYTES,
+                grace=self.grace, interrupt=self.interrupt, cancel_check=self.cancelled,
+                on_start=started,
+            )
+            reaped = process["process_group_reaped"]
+            if self.guest:
+                if process["timed_out"] or process["cancelled"] or process["exit_code"] is None:
+                    removed = stop_container(name)
+                else:
+                    removed = container_gone(name)
+                reaped = reaped and removed
+            if not reaped:
+                self.port_unreaped = True
+                return {"status": "unreaped", "reason": "check-port process group cleanup could not be confirmed"}
+            with self.ctx.store.transaction() as c:
+                c.execute("DELETE FROM run_processes WHERE run_id = ? AND check_id = ?", (self.run_id, process_key))
+            if process["cancelled"]:
+                self.cancelled()
+                return {"status": "cancelled", "reason": self.cancel_reason or "cancelled"}
+            if process["timed_out"]:
+                return {"status": "infrastructure_failure", "reason": "check-port run timed out"}
+            if process["start_error"] is not None or process["supervisor_error"] is not None or process["exit_code"] is None:
+                return {"status": "infrastructure_failure", "reason": process["start_error"] or process["supervisor_error"] or "check-port process did not exit"}
+            if process["output_limit_reached"]:
+                return {"status": "protocol_error", "reason": "check-port stdout or stderr exceeded the 1 MiB stream bound"}
+            if process["exit_code"] == 3:
+                return {"status": "protocol_error", "reason": "check-port run exited with protocol-error status 3"}
+            try:
+                evidence = check_adapter.parse_response(process["stdout"])
+                check_adapter.validate_run_exit(process["exit_code"], evidence, head_plan, context["count_ids"])
+            except check_adapter.ContractError as exc:
+                return {"status": "protocol_error", "reason": f"check-port run response was rejected: {exc}"}
+            for path, content in ((stdout_path, process["stdout"]), (stderr_path, process["stderr"])):
+                with os.fdopen(create_private(path), "wb") as stream:
+                    stream.write(content)
+            metadata = {
+                "schema": 1,
+                "kind": "starlings-check-port-accepted-run",
+                "exit_code": process["exit_code"],
+                "stdout_sha256": hashlib.sha256(process["stdout"]).hexdigest(),
+            }
+            with os.fdopen(create_private(metadata_path), "w", encoding="ascii") as stream:
+                stream.write(json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+            self.port_artifacts = {
+                f"logs/{self.run_id}/check-port.stdout": None,
+                f"logs/{self.run_id}/check-port.accepted.json": None,
+            }
+            return {"status": evidence["status"], "reason": evidence.get("reason"), "stdout_sha256": metadata["stdout_sha256"], "checks": len(evidence["checks"])}
+        finally:
+            if process is not None and reaped:
+                with self.ctx.store.transaction() as c:
+                    c.execute("DELETE FROM run_processes WHERE run_id = ? AND check_id = ?", (self.run_id, process_key))
+            if leases is not None and reaped:
+                self.release(leases)
+            if worktree_added and reaped:
+                try:
+                    gitops.git(self.mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
+                except (OSError, gitops.GitError):
+                    pass
+                shutil.rmtree(worktree, ignore_errors=True)
+            if reaped:
+                shutil.rmtree(job, ignore_errors=True)
 
     def values(self):
         return {"base": self.candidate.get("base") or self.candidate["commit"], "head": self.candidate["commit"]}
@@ -468,6 +608,7 @@ class Run:
             if missing and status == "passed":
                 status = "missing-artifact"
         manifest = {path: file_digest(self.ctx.root / path) for path in sorted(files)}
+        manifest = self.bind_port_artifacts(manifest)
         evidence = Evidence(self.record["id"], check, max(-255, min(255, code)), request_digest(manifest))
         metrics["missing_artifacts"] = missing
         removal = gitops.git(self.mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
@@ -527,6 +668,7 @@ class Run:
             if missing and status == "passed":
                 status = "missing-artifact"
         manifest = {path: file_digest(self.ctx.root / path) for path in sorted(files)}
+        manifest = self.bind_port_artifacts(manifest)
         evidence = Evidence(self.record["id"], check, max(-255, min(255, code)), request_digest(manifest))
         metrics.update({"duration_seconds": data.get("duration_seconds"), "conclusion": data.get("conclusion"), "missing_artifacts": missing, "host_event": {key: completion[key] for key in ("seq", "run_id", "attempt", "head_sha", "conclusion") if completion and key in completion}})
         self.record_evidence(check, position, evidence, status, manifest, metrics, True)
@@ -567,6 +709,14 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     record, policy = json.loads(plan_row["record"]), json.loads(plan_row["policy"])
     if record.get("kind") == "approval-plan":
         raise Failure("blocked", "no-ci-plan", "this plan authorizes through recorded approvals only and has no CI checks or quality receipt")
+    try:
+        plan_model, candidate_record, policy, context_valid = validate_stored_plan(plan_row)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Failure("invalid", "invalid", f"stored plan record is invalid: {exc}") from exc
+    if policy.get("port") is not None and plan_model.schema != 3:
+        raise Failure("stale", "stale-plan", f"plan {plan_id} predates bound check-port run evidence; replan before running")
+    if policy.get("port") is not None and not context_valid:
+        raise Failure("invalid", "invalid", "stored check-port run context is not bound to the trusted candidate and policy")
     limit = policy["limits"]["timeout_seconds"]
     if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= limit):
         raise invalid(f"--timeout may only lower the trusted limit: expected 1..{limit}")
@@ -574,6 +724,12 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     trusted = current_trust(c, plan_row["authority"])
     if trusted is None or trusted["digest"] != record["policy_digest"]:
         raise Failure("stale", "stale-plan", f"plan {plan_id} was made under policy {record['policy_digest']}, which is no longer the trusted policy; plan again")
+    if policy.get("port") is not None and record.get("executor") == "github":
+        raise Failure(
+            "blocked", "unsupported",
+            "the configured check-port run has no hosted-executor transport in version 1; hosted policy checks remain required and will not be substituted with local execution",
+            {"plan_id": plan_id, "executor": "github", "check_port_run": "unsupported"},
+        )
     weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row)
     if not weakening_ok:
         if weakening["status"] == "incomplete":
@@ -622,7 +778,17 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         results, leaked = [], []
         result = {"plan_id": plan_id, "run_id": run_id, "reused": False, "gate": record["gate"], "selection": record["selection"], "environment": record["environment"], "checks": results, "logs": str(ctx.root / "logs" / run_id), "artifacts": str(ctx.root / "artifacts" / run_id), "admission": "wait", "guest_docker_version": guest_version}
         try:
+            port_result = job.execute_port() if record.get("schema") == 3 else None
+            if port_result is not None:
+                result["check_port"] = {key: value for key, value in port_result.items() if key != "response"}
+                if port_result["status"] == "unreaped":
+                    leaked.append("@check-port-run")
+            # A port child that could not be confirmed dead may still be
+            # mutating the checkout.  Do not start trusted policy checks
+            # against that same worktree; the run will fail without a receipt.
             for position, check in enumerate(record["checks"]):
+                if job.port_unreaped:
+                    break
                 if job.cancelled():
                     break
                 leases, waited = job.admit(check)
@@ -658,8 +824,14 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         if leaked:
             finish(ctx, run_id, "failed", "process group not reaped")
             raise Failure("failed", "unreaped", f"process groups for {', '.join(leaked)} could not be confirmed empty; their slot leases are left to expire and no receipt was signed", result)
-        candidate = json.loads(plan_row["candidate"])
-        outcome = "passed" if all(item["status"] == "passed" for item in results) else "failed"
+        if port_result is not None and port_result["status"] == "protocol_error":
+            finish(ctx, run_id, "failed", "check-port protocol error")
+            raise Failure("failed", "check-port-protocol", f"{port_result['reason']}; no receipt was signed", result)
+        if port_result is not None and port_result["status"] in ("infrastructure_failure", "guest-unavailable"):
+            finish(ctx, run_id, "failed", "check-port infrastructure failure")
+            raise Failure("failed", "check-port-infrastructure", f"{port_result['reason']}; no receipt was signed", result)
+        candidate = candidate_record
+        outcome = "passed" if all(item["status"] == "passed" for item in results) and (port_result is None or port_result["status"] == "passed") else "failed"
         receipt = Receipt(candidate["id"], plan_id, candidate["target"], candidate["base"], candidate["commit"], candidate["tree"], record["policy_digest"], outcome, tuple(item["evidence_id"] for item in results), tuple((path, value) for item in results for path, value in item["files"].items()), {"version": __version__, "fingerprint": signer.fingerprint(ctx.root)}, record["executor"], record["environment"], toolchain(image), ctx.store.clock())
         signature = signer.sign(ctx.root, receipt.payload())
         directory = private_dir(ctx.root, "evidence", run_id)

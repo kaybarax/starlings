@@ -20,7 +20,8 @@ import secrets
 from copy import deepcopy
 
 from . import gitops
-from .contracts import Assembly, Candidate, Record, digest, nonempty, reference
+from .contracts import Assembly, Candidate, Record, digest, nonempty, plan_from_dict, reference
+from . import check_adapter
 
 
 _BRANCH = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
@@ -796,7 +797,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     if len(rows) != 1:
         raise ValueError("release transition has no unique landed release promotion")
     row = rows[0]
-    from .contracts import Approval, ApprovalOnlyPromotion, ApprovalPlan, Plan, Promotion, Receipt
+    from .contracts import Approval, ApprovalOnlyPromotion, ApprovalPlan, Promotion, Receipt
     from .verifier import assess, stored_approval_plan, trusted_policy
 
     parents = tuple(json.loads(row["parents"]))
@@ -871,12 +872,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     if plan_record.get("kind") == "approval-plan":
         plan_model = stored_approval_plan(plan)
     else:
-        plan_model = Plan(
-            plan_record["candidate_id"], plan_record["policy_digest"],
-            plan_record["gate"], tuple(plan_record["checks"]),
-            plan_record["executor"], plan_record["environment"],
-            plan_record["selection"], plan_record["inputs_digest"],
-        )
+        plan_model = plan_from_dict(plan_record)
     if plan_model.to_dict() != plan_record or plan_model.id != plan["id"]:
         raise ValueError("release plan content ID or canonical record is invalid")
     if (plan_model.candidate_id != candidate.id or plan_model.gate != "release"
@@ -886,6 +882,8 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
         raise ValueError("release policy was not the trusted policy when promotion intent was journalled")
     if trusted_policy(ctx, plan_model.policy_digest) != policy:
         raise ValueError("release plan policy differs from the retained policy trusted at intent")
+    if plan_model.schema == 3 and (policy.get("port") is None or plan_model.check_port_run["binding_fingerprint"] != check_adapter.binding_fingerprint(policy["port"])):
+        raise ValueError("schema-3 release plan check-port context differs from its trusted binding")
     required_approvals = policy["gates"]["release"].get("approvals", 0)
     approval_ids = tuple(json.loads(row["approvals"]))
     if promotion.approvals != approval_ids or len(set(approval_ids)) != len(approval_ids) or len(approval_ids) < required_approvals:
