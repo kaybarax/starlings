@@ -15,7 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
-from . import cli_client, cli_governance, cli_queue_window
+from . import cli_client, cli_governance, cli_queue_window, cli_release
 from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -339,6 +339,8 @@ def perform(args, json_output=False):
         return cli_client.perform(args)
     if args.command in ("stage", "approve", "revoke") or (args.command == "policy" and args.action == "trust"):
         return cli_governance.perform(args)
+    if args.command == "release":
+        return cli_release.perform(args)
     if args.command in ("promote", "recover"):
         if args.command == "recover" and args.window is not None:
             if args.batch is not None or args.resolve is not None or args.outcome is not None:

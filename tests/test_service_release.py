@@ -71,6 +71,8 @@ class ServiceReleaseFoundationTests(unittest.TestCase):
             ({"releaseMode": "dry-run", "leaseSeconds": True}, request.expected),
             ({"releaseMode": "dry-run", "timeoutSeconds": 0}, request.expected),
             ({"releaseMode": "dry-run", "allowUnprotected": 1}, request.expected),
+            ({"releaseMode": "dry-run", "ownerLabel": ""}, request.expected),
+            ({"releaseMode": "dry-run", "ownerLabel": "x" * 129}, request.expected),
             ({"releaseMode": "dry-run"}, {key: value for key, value in request.expected.items() if key != "provenanceDigest"}),
         ):
             malformed = Request(request.method, arguments, expected, request.idempotency_key)
@@ -168,6 +170,7 @@ class ServiceReleaseFoundationTests(unittest.TestCase):
         payload = json.loads(base64.b64decode(page.data["contentBase64"], validate=True))
         self.assertEqual(payload["payload"]["method"], "release.execute")
         self.assertEqual(payload["payload"]["operationId"], response.operation_handle["id"])
+        self.assertIsNone(payload["payload"]["ownerError"])
         self.assertIn("release_inputs", payload["payload"]["result"])
         peer = AuthorityService(
             context, _authority_context(principal="same-authority-peer"), mirror.authority,
@@ -213,9 +216,17 @@ class ServiceReleaseFoundationTests(unittest.TestCase):
     def test_failed_check_is_not_promoted_and_approval_requires_policy_role(self):
         _mirror, context, service = self.make(checks={"unit": ["python3", "-c", "raise SystemExit(9)"]})
         request = self.request(service, mode="promote", key="release-fail-key-0001")
-        failed = self.execute(service, request)
+        failed = service.submit(request)
         self.assertFalse(failed.ok)
         self.assertEqual(failed.error.code, "failed_check")
+        reference = failed.error.details["resultArtifact"]
+        page = service.call(Request("artifact.read", {"reference": reference}))
+        self.assertTrue(page.ok, page.error)
+        failure_artifact = json.loads(base64.b64decode(page.data["contentBase64"], validate=True))["payload"]
+        self.assertEqual(failure_artifact["ownerError"]["status"], "failed")
+        self.assertEqual(failure_artifact["ownerError"]["code"], "checks-failed")
+        self.assertIn("release stopped at run [checks-failed]", failure_artifact["ownerError"]["message"])
+        self.assertEqual(failure_artifact["error"]["code"], "failed_check")
         self.assertEqual(context.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
 
         approval = self.request(service, mode="dry-run", key="release-approval-key-01", approvalReview="review:release")

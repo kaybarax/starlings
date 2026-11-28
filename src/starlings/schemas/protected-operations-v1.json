@@ -225,6 +225,9 @@
       "authority": "staging",
       "rationale": "The composed release operation invokes the shared staged-candidate, check, promotion and optional mirror-publication services; the wrapper adds no authority rules.",
       "requestSchema": "release_execute",
+      "traceArguments": {
+        "ownerLabel": "Optional bounded CLI trace label; the durable operation ID remains the target lease owner and authenticated principal is fixed by the AuthorityContext."
+      },
       "conditionalAuthorities": {
         "allowUnprotected": {
           "authority": "uid-0",
