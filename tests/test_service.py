@@ -48,7 +48,7 @@ class AuthorityServiceTests(unittest.TestCase):
                 "promotion.fence.get", "promotion.promote",
                 "provenance.baseline.set", "quality.fence.get", "receipt.check", "receipt.get",
                 "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
-                "release.advance", "release.enqueue", "resource.list",
+                "release.advance", "release.enqueue", "release.execute", "resource.list",
                 "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.revoke",
             ],
         )
