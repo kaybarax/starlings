@@ -120,14 +120,14 @@ class FakeHost:
         self._save()
         return {"event": event, "routed": routed}
 
-    def submit_job(self, repo, name, workflow, revision, head_sha, event, payload):
+    def submit_job(self, repo, name, workflow, revision, head_sha, event, payload, *, admission=None):
         self.store = self._load()
         registered = self.store["workflows"].get(workflow)
         if registered is None:
             raise Failure("blocked", "unrouted", f"fake host has no registered workflow {workflow!r}; nothing was submitted")
         from . import host as adapters_host
-        adapters_host.validate_managed_submission(registered, event, head_sha, payload)
-        managed = registered.get("managed_candidate") is not None
+        mode = adapters_host.validate_submission_admission(registered, event, head_sha, payload, admission)
+        managed = mode == "managed"
         if (event.get("base") not in registered["branches"]
                 or (not managed and any(source not in registered["sources"] for source in event.get("source", [])))):
             raise Failure("blocked", "unrouted", f"submission to {workflow!r} is not routed: base {event.get('base')!r} with source {event.get('source')!r} is outside the registered branches {registered['branches']} and sources {registered['sources']}")

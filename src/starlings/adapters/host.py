@@ -8,7 +8,7 @@ Every adapter implements the same small surface:
 - ``configure(workflow, routing)`` — register the project caller
   workflow and its allowed trigger bases and sources (idempotent).
 - ``submit_job(repo, name, workflow, revision, head_sha, event,
-  payload)`` — accept one planned check for an exact commit and return
+  payload, admission=...)`` — accept one planned check for an exact commit and return
   the binding fields ``adapter``, ``host``, ``repo``, ``event``,
   ``run_id``, ``attempt``, ``workflow``, ``revision``, ``head_sha``.
 - ``completion(submission)`` — the latest ``workflow_run`` completion
@@ -24,9 +24,14 @@ implementation. The real adapter (``adapters.github``) submits real
 workflow dispatches through the ``gh`` CLI; it is implemented but
 unqualified — no passing hosted gate has been recorded, so real event
 delivery, protections and runner parity remain unproven.
+
+Managed hosted runs pass an immutable ``HostAdmission`` from the validated
+runner plan separately from mutable registration and event data. The adapter
+checks all three before recording a fake run or uploading a real candidate.
 """
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import shutil
@@ -37,6 +42,28 @@ from .. import topology
 from ..policy import valid_branch_name
 
 BINDING_FIELDS = ("adapter", "host", "repo", "event", "run_id", "attempt", "workflow", "revision", "head_sha")
+MANAGED_ROUTE_FIELDS = ("plan_id", "candidate_id", "target_ref", "candidate_base", "head_sha", "source")
+
+
+@dataclass(frozen=True)
+class HostAdmission:
+    """Immutable invocation mode passed from the validated runner to a host."""
+
+    mode: str
+    route: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self):
+        if self.mode not in ("legacy", "managed") or type(self.route) is not tuple:
+            raise ValueError("host admission must use a supported mode and immutable route")
+        if any(type(item) is not tuple or len(item) != 2 or any(type(value) is not str for value in item) for item in self.route):
+            raise ValueError("host admission route must contain immutable string pairs")
+        if len({key for key, _ in self.route}) != len(self.route):
+            raise ValueError("host admission route fields must be unique")
+        if self.mode == "legacy" and self.route:
+            raise ValueError("legacy host admission cannot carry a managed route")
+
+    def to_dict(self):
+        return {"mode": self.mode, "route": dict(self.route)}
 
 
 def binding(ctx, policy):
@@ -150,21 +177,46 @@ def managed_candidate_route(policy, gate, candidate, plan):
     }
 
 
-MANAGED_ROUTE_FIELDS = ("plan_id", "candidate_id", "target_ref", "candidate_base", "head_sha", "source")
+def invocation_admission(policy, gate, candidate, plan):
+    """Freeze managed/legacy intent from the validated runner inputs."""
+    if _managed(policy) is None:
+        return HostAdmission("legacy")
+    route = managed_candidate_route(policy, gate, candidate, plan)
+    return HostAdmission("managed", tuple((key, route[key]) for key in MANAGED_ROUTE_FIELDS))
 
 
-def validate_managed_submission(registered, event, head_sha, payload):
-    """Fail closed when managed source, candidate, target, or plan binding drifts."""
+def validate_submission_admission(registered, event, head_sha, payload, admission=None):
+    """Validate trusted invocation mode and the exact managed route before side effects.
+
+    A missing context retains direct legacy adapter-call compatibility only when
+    neither registration nor event carries managed intent. The trusted runner
+    always passes an immutable HostAdmission, so losing either registration or
+    event metadata during a known managed invocation is rejected.
+    """
     if type(registered) is not dict or type(event) is not dict or type(payload) is not dict:
         raise Failure("blocked", "unrouted", "host submission routing context is malformed")
     route = registered.get("managed_candidate")
     event_has_managed = any(key in event for key in MANAGED_ROUTE_FIELDS if key != "source")
+    if admission is None:
+        if route is not None or event_has_managed:
+            raise Failure("blocked", "unrouted", "managed host submission is missing its trusted runner admission context")
+        return "legacy"
+    if type(admission) is not HostAdmission:
+        raise Failure("blocked", "unrouted", "host submission admission context is not the immutable runner value")
+    context = admission.to_dict()
+    if context["mode"] == "legacy":
+        if context["route"] or route is not None or event_has_managed:
+            raise Failure("blocked", "unrouted", "legacy admission cannot authorize a managed host registration or event")
+        return "legacy"
+    if context["mode"] != "managed" or set(context["route"]) != set(MANAGED_ROUTE_FIELDS):
+        raise Failure("blocked", "unrouted", "host submission admission mode or route is malformed")
+    trusted_route = context["route"]
     if route is None:
-        if event_has_managed:
-            raise Failure("blocked", "unrouted", "managed candidate event has no matching managed registration")
-        return
+        raise Failure("blocked", "unrouted", "managed host registration lost its candidate binding")
     if type(route) is not dict or set(route) != set(MANAGED_ROUTE_FIELDS):
         raise Failure("blocked", "unrouted", "managed host registration has an invalid candidate binding")
+    if route != trusted_route:
+        raise Failure("blocked", "unrouted", "managed host registration differs from the trusted runner admission")
     target = route.get("target_ref")
     target_branch = target.removeprefix("refs/heads/") if type(target) is str else ""
     if (re.fullmatch(r"plan:[0-9a-f]{64}", str(route.get("plan_id"))) is None
@@ -185,6 +237,7 @@ def validate_managed_submission(registered, event, head_sha, payload):
         raise Failure("blocked", "unrouted", "managed host event source differs from the exact candidate commit")
     if head_sha != route["head_sha"] or payload.get("candidate_id") != route["candidate_id"] or payload.get("plan_id") != route["plan_id"]:
         raise Failure("blocked", "unrouted", "managed host submission head, candidate, or plan differs from its registration")
+    return "managed"
 
 
 def candidate_lanes(c, plan_row):

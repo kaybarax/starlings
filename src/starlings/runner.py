@@ -333,7 +333,7 @@ def collect(ctx, run_id, check, worktree, required):
 
 
 class Run:
-    def __init__(self, ctx, plan_row, run_id, owner, timeout, grace, interrupt, run_lease=None):
+    def __init__(self, ctx, plan_row, run_id, owner, timeout, grace, interrupt, run_lease=None, admission=None):
         self.ctx, self.plan_row, self.run_id, self.owner = ctx, plan_row, run_id, owner
         self.record = json.loads(plan_row["record"])
         self.policy = json.loads(plan_row["policy"])
@@ -352,6 +352,7 @@ class Run:
             if self.retry_policy is not None else None
         )
         self.run_lease = run_lease
+        self.host_admission = admission
         self.active_leases = None
         self.process_lease_lost = False
 
@@ -915,10 +916,19 @@ class Run:
         return files
 
     def execute_hosted(self, check, position, binding, event):
+        if self.host_admission is None:
+            raise Failure("blocked", "unrouted", "hosted execution is missing its validated runner admission context")
         config = self.policy["github"]
         required = list(self.policy.get("artifacts", {}).get(check, []))
         attempt_start = self.begin_attempt(check, 1) if self.retry_policy is not None else None
-        submission = binding.submit_job(self.candidate["repository"], check, config["workflow"], config["reusable_workflow"], self.candidate["commit"], event, {"argv": expand(self.policy["checks"][check], self.values()), "artifacts": required, "timeout": self.timeout, "objects": str(self.mirror), "run_id": self.run_id, "plan_id": self.plan_row["id"], "candidate_id": self.candidate["id"]})
+        submission = binding.submit_job(
+            self.candidate["repository"], check, config["workflow"], config["reusable_workflow"],
+            self.candidate["commit"], event,
+            {"argv": expand(self.policy["checks"][check], self.values()), "artifacts": required,
+             "timeout": self.timeout, "objects": str(self.mirror), "run_id": self.run_id,
+             "plan_id": self.plan_row["id"], "candidate_id": self.candidate["id"]},
+            admission=self.host_admission,
+        )
         metrics = {"environment": "native", "executor": "github", "timeout_seconds": self.timeout, "hosted": True, "host": submission}
         self.ctx.hook("host-submitted", {"run": self.run_id, "check": check, "host_run": submission["run_id"], "attempt": submission["attempt"]})
         deadline, completion = time.monotonic() + self.timeout, None
@@ -1063,7 +1073,7 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
                 raise Failure("failed", "guest-unavailable", f"guest environment is unavailable: {detail}; there is no fallback to native execution", {"plan_id": plan_id, "image": image})
             guest_version = detail
         hosted = record["executor"] == "github"
-        binding = event = None
+        binding = event = admission = None
         if hosted:
             from .adapters import host as adapters_host
             binding = adapters_host.binding(ctx, policy)
@@ -1072,13 +1082,14 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
             if record["environment"] != "native":
                 raise Failure("invalid", "invalid", f"plan {plan_id} names a github gate with environment {record['environment']!r}; github gates require environment native")
             binding.probe()
+            admission = adapters_host.invocation_admission(policy, record["gate"], candidate_record, plan_model)
             adapters_host.configure(ctx, binding, policy, plan_row["batch"], candidate_record, plan_model)
             event = adapters_host.submission_event(policy, plan_row["batch"], record["gate"], adapters_host.candidate_lanes(c, plan_row), candidate_record, plan_model)
         run_id = "run-" + secrets.token_hex(16)
         with ctx.store.transaction() as tx:
             tx.execute("INSERT INTO runs(id, plan_id, owner, state, started) VALUES (?, ?, ?, 'running', ?)", (run_id, plan_id, owner, ctx.store.clock()))
         ctx.hook("run-started", {"run": run_id, "plan": plan_id})
-        job = Run(ctx, plan_row, run_id, owner, timeout, grace, interrupt, lease)
+        job = Run(ctx, plan_row, run_id, owner, timeout, grace, interrupt, lease, admission)
         results, leaked = [], []
         result = {"plan_id": plan_id, "run_id": run_id, "reused": False, "gate": record["gate"], "selection": record["selection"], "environment": record["environment"], "checks": results, "logs": str(ctx.root / "logs" / run_id), "artifacts": str(ctx.root / "artifacts" / run_id), "admission": "wait", "guest_docker_version": guest_version}
         try:

@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fixtures import Mirror
 from starlings import audit, runner, signer, trunk_candidates, verifier
 from starlings.adapters import host, templates
 from starlings.adapters.fake_github import FakeHost
+from starlings.adapters.github import GitHubHost
 from starlings.batches import Failure
 from starlings.contracts import Candidate
 from starlings.policy import parse, preset, render
@@ -69,6 +71,14 @@ class ManagedHostRoutingTests(unittest.TestCase):
         self.assertEqual(event["source"], "starlings/candidates/" + "3" * 40)
         self.assertEqual(event["target_ref"], candidate["target"])
 
+    def test_managed_routing_preserves_policy_valid_plus_and_unicode_targets(self):
+        for branch in ("release+blue/preview", "发布/预览"):
+            with self.subTest(branch=branch):
+                candidate, plan = context("refs/heads/" + branch)
+                route = host.registration(policy(target=branch), "b1", ["api"], candidate, plan)
+                self.assertEqual(route["branches"], [branch])
+                self.assertEqual(route["managed_candidate"]["target_ref"], "refs/heads/" + branch)
+
     def test_missing_or_inconsistent_candidate_context_fails_closed(self):
         value = policy()
         candidate, plan = context()
@@ -83,11 +93,21 @@ class ManagedHostRoutingTests(unittest.TestCase):
         value = policy()
         route = host.registration(value, "b1", ["api"], candidate, plan)
         event = host.submission_event(value, "b1", "release", ["api"], candidate, plan)
+        admission = host.invocation_admission(value, "release", candidate, plan)
         with tempfile.TemporaryDirectory() as temporary:
             fake = FakeHost(Path(temporary))
             fake.configure(WORKFLOW, route)
             payload = {"candidate_id": candidate["id"], "plan_id": plan.id, "argv": ["true"]}
-            fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, candidate["commit"], event, payload)
+            with self.assertRaises(Failure):
+                fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, candidate["commit"], event, payload)
+            with self.assertRaises(Failure):
+                fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, candidate["commit"], event, payload, admission=host.HostAdmission("legacy"))
+            fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, candidate["commit"], event, payload, admission=admission)
+            self.assertEqual(len(fake.store["runs"]), 1)
+            same_candidate_new_plan = SimpleNamespace(id="plan:" + "5" * 64, candidate_id=candidate["id"], gate="release")
+            stale_admission = host.invocation_admission(value, "release", candidate, same_candidate_new_plan)
+            with self.assertRaises(Failure):
+                fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, candidate["commit"], event, payload, admission=stale_admission)
             self.assertEqual(len(fake.store["runs"]), 1)
             mutations = [
                 (dict(event, source="starlings/candidates/" + "5" * 40), candidate["commit"], payload),
@@ -101,8 +121,32 @@ class ManagedHostRoutingTests(unittest.TestCase):
             for forged, head, body in mutations:
                 with self.subTest(event=forged, head=head):
                     with self.assertRaises(Failure):
-                        fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, head, forged, body)
+                        fake.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40, head, forged, body, admission=admission)
                     self.assertEqual(len(fake.store["runs"]), 1)
+
+    def test_real_adapter_rejects_lost_managed_route_before_candidate_upload(self):
+        candidate, plan = context()
+        value = policy()
+        route = host.registration(value, "b1", ["api"], candidate, plan)
+        event = host.submission_event(value, "b1", "release", ["api"], candidate, plan)
+        admission = host.invocation_admission(value, "release", candidate, plan)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            objects = root / "objects"
+            objects.mkdir()
+            state = root / "state"
+            state.mkdir()
+            real = GitHubHost({"host": "github.test", "workflow": WORKFLOW}, state)
+            real.configure(WORKFLOW, route)
+            real.configure(WORKFLOW, {"branches": route["branches"], "sources": route["sources"]})
+            stripped_event = {key: value for key, value in event.items() if key not in host.MANAGED_ROUTE_FIELDS}
+            stripped_event["source"] = [event["source"]]
+            payload = {"objects": str(objects), "candidate_id": candidate["id"], "plan_id": plan.id}
+            with patch.object(real, "_ensure_candidate_ref") as upload:
+                with self.assertRaises(Failure):
+                    real.submit_job("repo", "check", WORKFLOW, "check.yml@" + "a" * 40,
+                                    candidate["commit"], stripped_event, payload, admission=admission)
+            upload.assert_not_called()
 
     def test_templates_fall_back_to_only_managed_target_without_hosted_gates(self):
         rendered = templates.render(policy(target="release/preview", hosted=False))
@@ -155,6 +199,60 @@ class ManagedHostRoutingTests(unittest.TestCase):
         self.assertEqual(route["managed_candidate"]["candidate_id"], result["receipt"]["candidate_id"])
         self.assertEqual(route["managed_candidate"]["plan_id"], planned["plan_id"])
         self.assertEqual(route["managed_candidate"]["target_ref"], "refs/heads/main")
+
+    def test_runner_rejects_registration_and_event_loss_before_fake_recording(self):
+        from test_trunk_candidates import TrunkCandidateFlowTests
+
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        base_policy = parse(mirror.policy)
+        base_policy["identity"] = {"name": "Fixture Starlings", "email": "starlings@example.invalid"}
+        base_policy["fully_verified_release"] = False
+        base_policy["checks"] = {"check": ["python3", "-c", "print('ok')"]}
+        base_policy["gates"]["release"].update({"checks": ["check"], "executor": "github", "environment": "native"})
+        base_policy["github"] = {
+            "adapter": "fake", "host": "fake.test", "workflow": WORKFLOW,
+            "reusable_workflow": "example/check.yml@" + "a" * 40,
+        }
+        mirror.policy = render(base_policy)
+        mirror.project.joinpath("starlings.toml").write_text(mirror.policy)
+
+        helpers = SimpleNamespace(mirror=mirror, base=mirror.head("main"), addCleanup=self.addCleanup)
+        ctx = TrunkCandidateFlowTests._context(helpers, (("lane-a", mirror.head("main")),))
+        self.addCleanup(ctx.close)
+        signer.init(ctx.root)
+        created_hosts = []
+        original_submit = FakeHost.submit_job
+
+        def strip_route(adapter, repo, name, workflow, revision, head_sha, event, payload, **kwargs):
+            source = event["source"]
+            existing = adapter.store["workflows"][workflow]
+            adapter.configure(workflow, {"branches": list(existing["branches"]), "sources": [source]})
+            stripped_event = {key: value for key, value in event.items() if key not in host.MANAGED_ROUTE_FIELDS}
+            stripped_event["source"] = [source]
+            created_hosts.append(adapter)
+            return original_submit(adapter, repo, name, workflow, revision, head_sha, stripped_event, payload, **kwargs)
+
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, _ = TrunkCandidateFlowTests._window(helpers, ctx)
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            _, planned = verifier.plan(ctx, "trunk-batch", "release", release_permit=permit)
+            with patch.object(FakeHost, "submit_job", strip_route):
+                caught = None
+                result = None
+                try:
+                    result = runner.run(ctx, planned["plan_id"])
+                except Failure as exc:
+                    caught = exc
+
+        if caught is None:
+            self.fail(f"stripped managed route was accepted and signed by fake host: {result}")
+        self.assertEqual(caught.code, "unrouted")
+        self.assertEqual(len(created_hosts), 1)
+        observed = FakeHost(ctx.root)
+        self.assertEqual(observed.store["runs"], {})
+        self.assertEqual(observed.store["workflows"][WORKFLOW]["sources"], ["starlings/candidates/" + planned["candidate"]["commit"]])
 
 
 if __name__ == "__main__":
