@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import test_verifier as tv
 from fixtures import EXCLUDED, Fixture, git
-from starlings import batches, promotion, runner, signer, store, verifier
+from starlings import batches, gitops, promotion, runner, signer, store, verifier
 from starlings.cli import main
 from starlings.contracts import Approval, Candidate, Promotion
 from starlings.policy import PolicyError, parse, preset, render, validate
@@ -122,14 +122,24 @@ class PromotionCase(tv.VerifierCase):
         plan = tv.ok(self, tv.call(f, verifier.plan, "b1", "staging"))
         self.assertEqual(plan["plan"]["kind"], "approval-plan")
         self.assertEqual(plan["checks"], [])
-        with f.context() as ctx:
+        clock = Clock(1000)
+        with f.context(clock=clock) as ctx:
             with self.assertRaisesRegex(batches.Failure, "recorded approvals only"):
                 runner.run(ctx, plan["plan_id"])
             self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 0)
+            target_before = gitops.resolve(f.authority, plan["target"])
+            promotion.approve_principal(ctx, plan["plan_id"], "reviewer-expired", 60, "expired-review")
+            clock.advance(61)
             promotion.approve(ctx, plan["plan_id"], "reviewer-label", 86400, "legacy-label")
             promotion.approve_principal(ctx, plan["plan_id"], "worker-task-one", 86400, "self-review")
             with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
                 promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
+            revoked = promotion.approve_principal(ctx, plan["plan_id"], "reviewer-revoked", 86400, "revoked-review")[1]
+            promotion.revoke(ctx, revoked["approval_id"])
+            with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
+                promotion.promote(ctx, plan["plan_id"], None)
+            self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
             promotion.approve_principal(ctx, plan["plan_id"], "reviewer-independent", 86400, "review:stage")
             _, landed = promotion.promote(ctx, plan["plan_id"], None)
             self.assertEqual(landed["state"], "landed")
