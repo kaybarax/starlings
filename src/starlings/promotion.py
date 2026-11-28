@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -281,6 +282,85 @@ def landed_problems(repository, target, new, tree, parents):
     return observed, problems
 
 
+def _trunk_provider_journal_evidence(ctx, promotion_row):
+    """Classify durable provider evidence without treating local history as completion."""
+    rows = ctx.store.connection.execute(
+        "SELECT * FROM authority_journal WHERE operation='trunk-provider' ORDER BY created,id",
+    ).fetchall()
+    match = None
+    for journal_row in rows:
+        try:
+            details = json.loads(journal_row["details"])
+        except (ValueError, TypeError):
+            continue
+        if type(details) is not dict:
+            continue
+        if details.get("authority") == promotion_row["authority"] and details.get("targetRef") == promotion_row["target"]:
+            if details.get("candidate") == promotion_row["new"] and details.get("expectedProviderOld") == promotion_row["old"]:
+                try:
+                    frozen_proof = json.loads(bytes.fromhex(details.get("proofBytes", "")))
+                except (ValueError, TypeError, UnicodeDecodeError):
+                    return "ambiguous"
+                if type(frozen_proof) is not dict:
+                    return "ambiguous"
+                if frozen_proof.get("promotionId") == promotion_row["id"]:
+                    if match is not None:
+                        return "ambiguous"
+                    match = (journal_row, details)
+    if match is None:
+        return "pending"
+    journal_row, details = match
+    if journal_row["state"] == "ambiguous":
+        return "ambiguous"
+    if not (journal_row["state"] == "complete" and details.get("providerState") == "landed"
+            and details.get("providerObserved") == promotion_row["new"]
+            and details.get("providerReadback") == "exact-candidate"):
+        return "pending"
+    try:
+        from . import trunk_candidates, trunk_proof, upstream, verifier
+
+        proof = bytes.fromhex(details["proofBytes"])
+        payload = trunk_proof.parse_landing_proof(proof)
+        plan_row = load_plan(ctx.store.connection, promotion_row["plan_id"])
+        candidate = json.loads(plan_row["candidate"])
+        model, stored_candidate, _, _ = verifier.validate_stored_plan(plan_row, ctx.store.connection)
+        binding = trunk_candidates.validate_plan_binding(ctx.store.connection, plan_row, model, stored_candidate)
+        inputs, output = binding["inputs"], binding["output"]
+        upstream_url = json.loads(plan_row["policy"])["authority"]["upstream"]
+        provider_store = upstream.redact(upstream_url)
+        expected = {
+            "authority": promotion_row["authority"], "repository": promotion_row["repository"],
+            "target": promotion_row["target"], "old": promotion_row["old"], "new": promotion_row["new"],
+            "tree": promotion_row["tree"], "parents": json.loads(promotion_row["parents"]),
+            "promotionId": promotion_row["id"], "planId": promotion_row["plan_id"],
+            "candidateId": promotion_row["candidate_id"], "inputId": inputs.id,
+            "inputDigest": inputs.id.split(":", 1)[1], "trunkCandidateId": output.id,
+            "trunkCandidateDigest": output.id.split(":", 1)[1],
+            "policyDigest": json.loads(plan_row["record"])["policy_digest"],
+            "proofKind": promotion_row["proof_kind"], "proofId": promotion_row["proof_id"],
+            "windowId": inputs.window_id, "operationId": details.get("operationId"),
+        }
+        if any(payload.get(key) != value for key, value in expected.items()):
+            return "ambiguous"
+        if (details.get("proofSha256") != hashlib.sha256(proof).hexdigest()
+                or details.get("refspec") != f"{promotion_row['new']}:{promotion_row['target']}"
+                or details.get("providerUrl") != provider_store
+                or details.get("localPhase") != {
+                    "store": promotion_row["authority"], "targetRef": promotion_row["target"],
+                    "old": promotion_row["old"], "new": promotion_row["new"], "confirmed": True,
+                }
+                or details.get("providerPhase") != {
+                    "store": provider_store, "targetRef": promotion_row["target"],
+                    "old": promotion_row["old"], "candidate": promotion_row["new"],
+                }):
+            return "ambiguous"
+        if candidate.get("commit") != promotion_row["new"]:
+            return "ambiguous"
+    except (KeyError, TypeError, ValueError):
+        return "ambiguous"
+    return "landed"
+
+
 def complete(ctx, tx, row, observed, resolution=None):
     landed_at = ctx.store.clock()
     verify_weakening_intent_proof(tx, row)
@@ -312,6 +392,401 @@ def complete(ctx, tx, row, observed, resolution=None):
         if candidate["resolution"]:
             tx.execute("INSERT OR IGNORE INTO resolutions(batch, lane, task, head, review, lane_parent, ref) VALUES (?, ?, ?, ?, ?, ?, ?)", (batch, candidate["lane"], candidate["task"], *json.loads(candidate["resolution"])))
     return record
+
+
+def _trunk_policy(policy):
+    from . import topology
+
+    managed = topology.managed_topology(policy)
+    return managed if managed is not None and managed.topology == "trunk-only" else None
+
+
+def _trunk_is_plan(plan_row):
+    return plan_row["gate"] == "release" and _trunk_policy(json.loads(plan_row["policy"])) is not None
+
+
+def _trunk_current_binding(ctx, plan_row, candidate, permit, *, require_publish=False):
+    """Validate the immutable plan binding and live release fences for trunk landing."""
+    from . import trunk_candidates, verifier
+
+    if permit is None or getattr(permit, "store", None) is not ctx.store:
+        raise Failure("blocked", "release-permit", "trunk landing requires the current composed release permit")
+    try:
+        model, stored_candidate, policy, _ = verifier.validate_stored_plan(plan_row, ctx.store.connection)
+        binding = trunk_candidates.validate_plan_binding(ctx.store.connection, plan_row, model, stored_candidate)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Failure("invalid", "invalid-trunk-binding", f"the stored trunk plan binding is invalid: {exc}") from exc
+    if stored_candidate != candidate:
+        raise Failure("invalid", "invalid-trunk-binding", "the plan candidate column differs from its stored trunk binding")
+    inputs, output = binding["inputs"], binding["output"]
+    if (inputs.authority, inputs.target, inputs.policy_digest, inputs.window_id) != (
+        plan_row["authority"], plan_row["target"], json.loads(plan_row["record"])["policy_digest"], permit.window_id,
+    ):
+        raise Failure("stale", "trunk-binding-changed", "the immutable trunk input is not bound to this authority, target, policy, and release window")
+    frozen = release_windows.frozen_inputs(ctx.store, permit.window_id)
+    if frozen is None:
+        raise Failure("stale", "release-inputs-missing", "trunk landing requires frozen release inputs")
+    values = frozen["inputs"]
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if (hashlib.sha256(encoded.encode("utf-8")).hexdigest() != frozen["digest"]
+            or values.get("plan", {}).get("id") != plan_row["id"]
+            or values.get("plan", {}).get("record") != json.loads(plan_row["record"])
+            or values.get("plan", {}).get("policy") != json.loads(plan_row["policy"])
+            or values.get("candidate") != candidate
+            or values.get("policy", {}).get("digest") != json.loads(plan_row["record"])["policy_digest"]):
+        raise Failure("stale", "release-inputs-changed", "the frozen release inputs do not bind this exact trunk plan, candidate, and trusted policy")
+    live_approval_records = []
+    for row in ctx.store.connection.execute("SELECT * FROM approvals WHERE plan_id=? ORDER BY id", (plan_row["id"],)).fetchall():
+        live_approval_records.append({
+            "approval_id": row["id"], "candidate_id": row["candidate_id"], "by": row["by_identity"],
+            "review": row["review"], "granted_at": row["granted_at"], "expires_at": row["expires_at"],
+            "revoked_at": row["revoked_at"], "record": json.loads(row["record"]),
+        })
+    if values.get("approvals") != live_approval_records:
+        raise Failure("stale", "release-inputs-changed", "the current trunk approval records differ from the frozen release inputs")
+    if require_publish and values.get("mode") != "publish":
+        raise Failure("blocked", "publish-mode-required", "mirror trunk promotion requires frozen release mode 'publish'")
+    active = audit.current()
+    context = active[1] if active is not None and active[0] is ctx.store else None
+    if (context is None or context is not permit.audit_context or context.method != "release.execute"
+            or context.operation_id != permit.operation_id or permit.authority != plan_row["authority"]):
+        raise Failure("blocked", "release-permit", "trunk landing requires its current release operation audit context")
+    try:
+        with ctx.store.transaction() as tx:
+            release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
+            window = tx.execute("SELECT * FROM release_windows WHERE id=?", (permit.window_id,)).fetchone()
+            if (window is None or window["state"] != "open" or window["version"] != permit.window_version
+                    or window["target"] != plan_row["target"] or window["operation_id"] != permit.operation_id):
+                raise Failure("stale", "release-window", "the bound release window is no longer open for this exact trunk target")
+            tx.execute("SELECT 1")
+    except release_windows.WindowConflict as exc:
+        raise Failure("stale", "release-window", str(exc)) from exc
+    return inputs, output, model, policy
+
+
+def _trunk_proof_bytes(*, plan_row, candidate, inputs, output, promotion_id, operation_id, proof_kind, proof_id):
+    from . import trunk_proof
+
+    return trunk_proof.encode_landing_proof(
+        authority=str(plan_row["authority"]), repository=str(Path(plan_row["authority"])),
+        target=plan_row["target"], old=candidate["base"], new=candidate["commit"],
+        tree=candidate["tree"], parents=tuple(candidate["parents"]), window_id=inputs.window_id,
+        operation_id=operation_id, promotion_id=promotion_id, plan_id=plan_row["id"],
+        candidate_id=candidate["id"], input_id=inputs.id, input_digest=inputs.id.split(":", 1)[1],
+        trunk_candidate_id=output.id, trunk_candidate_digest=output.id.split(":", 1)[1],
+        policy_digest=json.loads(plan_row["record"])["policy_digest"], proof_kind=proof_kind, proof_id=proof_id,
+    )
+
+
+def _trunk_borrow_target_lease(ctx, authority, target, permit):
+    resource = f"target:{authority}:{target}"
+    active = audit.current()
+    context = active[1] if active is not None and active[0] is ctx.store else None
+    if context is None or context is not permit.audit_context:
+        raise Failure("blocked", "target-lease", "trunk landing requires the release operation's active audit context")
+    row = ctx.store.connection.execute(
+        "SELECT owner,token,expires FROM leases WHERE resource=?", (resource,),
+    ).fetchone()
+    lease = {"resource": resource, "owner": permit.operation_id, "token": None,
+             "expires": None, "taken_over": False, "_release_permit": permit}
+    if row is None or row["owner"] != permit.operation_id or row["expires"] <= ctx.store.clock():
+        raise Failure("stale", "target-lease", "trunk landing requires the live exact target lease held by the release operation")
+    lease["token"], lease["expires"] = row["token"], row["expires"]
+    try:
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+            release_windows.require_write_admission(ctx.store, authority, permit, connection=tx)
+    except (LeaseLost, release_windows.WindowConflict) as exc:
+        raise Failure("stale", "target-lease", str(exc)) from exc
+    return lease
+
+
+def _trunk_live_approval_rows(connection, plan_row, candidate, required, authors, now):
+    rows = connection.execute(
+        "SELECT * FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' "
+        "AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+        (plan_row["id"], candidate["id"], now),
+    ).fetchall()
+    eligible, principals = [], set()
+    for row in rows:
+        if row["by_identity"] not in authors and row["by_identity"] not in principals:
+            eligible.append(row)
+            principals.add(row["by_identity"])
+    if len(eligible) < required:
+        raise Failure("blocked", "approval-required", f"the trunk release gate requires {required} live independent approval(s); {len(eligible)} found; nothing was written")
+    return eligible[:required]
+
+
+def _trunk_ci_approval_rows(connection, plan_row, required, now):
+    rows = live_approvals(connection, plan_row["id"], now)
+    unique, identities = [], set()
+    for row in rows:
+        if row["candidate_id"] == plan_row["candidate_id"] and row["by_identity"] not in identities:
+            unique.append(row)
+            identities.add(row["by_identity"])
+    if len(unique) < required:
+        raise Failure("blocked", "approval-required", f"the trunk release gate requires {required} live independent approval(s); {len(unique)} found; nothing was written")
+    return unique[:required]
+
+
+def _trunk_owner_fence(ctx, plan_row, expected_candidate, permit, lease, expected_proof, promotion_id,
+                       proof_kind, proof_id, service_fence=None, *, phase, **facts):
+    from . import trunk_proof
+
+    try:
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+            release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
+        if service_fence is not None:
+            service_fence(ctx, plan_row, expected_candidate, plan_row["target"])
+        inputs, output, _, _ = _trunk_current_binding(ctx, plan_row, expected_candidate, permit, require_publish=True)
+        expected = _trunk_proof_bytes(
+            plan_row=plan_row, candidate=expected_candidate, inputs=inputs, output=output,
+            promotion_id=promotion_id, operation_id=permit.operation_id,
+            proof_kind=proof_kind, proof_id=proof_id,
+        )
+        parsed = trunk_proof.parse_landing_proof(facts.get("proof"))
+        if expected_proof != expected or parsed.get("operationId") != permit.operation_id:
+            return False
+        current = current_trust(ctx.store.connection, plan_row["authority"])
+        if current is None or current["digest"] != json.loads(plan_row["record"])["policy_digest"]:
+            return False
+        if (facts.get("authority") != str(plan_row["authority"])
+                or facts.get("target_ref") != plan_row["target"]
+                or facts.get("old") != expected_candidate["base"]
+                or facts.get("candidate") != expected_candidate["commit"]
+                or facts.get("operation_id") != permit.operation_id):
+            return False
+        provider_head = facts.get("provider_head")
+        if provider_head not in (expected_candidate["base"], expected_candidate["commit"]):
+            return False
+        if phase == "before-dispatch" and provider_head != expected_candidate["base"]:
+            return False
+        return gitops.resolve(Path(plan_row["authority"]), plan_row["target"]) == expected_candidate["commit"]
+    except (Failure, LeaseLost, release_windows.WindowConflict, ValueError, TypeError):
+        return False
+
+
+def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
+                   release_permit, service_fence=None, *, provider=False):
+    """Land one frozen trunk candidate through local CAS and optional provider CAS."""
+    from . import topology, upstream
+
+    c = ctx.store.connection
+    if release_permit is None:
+        raise Failure("blocked", "release-permit", "trunk landing is available only inside the composed release operation")
+    if plan_row["gate"] != "release":
+        raise Failure("invalid", "trunk-gate", "managed trunk candidate can only use the release gate")
+    plan_record = json.loads(plan_row["record"])
+    candidate = json.loads(plan_row["candidate"])
+    inputs, output, model, policy = _trunk_current_binding(ctx, plan_row, candidate, release_permit)
+    managed = topology.managed_topology(policy)
+    if managed is None or managed.topology != "trunk-only" or managed.target not in (plan_row["target"], plan_row["target"].removeprefix("refs/heads/")):
+        raise Failure("stale", "trunk-target", "the current trusted policy no longer selects this exact managed trunk target")
+    repository = str(Path(load_batch(c, plan_row["batch"])["authority"]))
+    mirror = Path(load_batch(c, plan_row["batch"])["mirror"])
+    mode = policy["authority"]["mode"]
+    if mode == "mirror" and not provider:
+        raise Failure("blocked", "publish-mode-required", "mirror trunk landing requires explicit frozen publish mode")
+    if mode != "mirror" and provider:
+        raise Failure("blocked", "provider-mode", "provider landing is valid only for a trusted mirror authority")
+    if receipt_id is not None and model.kind == "approval-plan":
+        raise invalid("approval-only trunk plans do not accept a receipt ID")
+    if model.kind != "approval-plan" and receipt_id is None:
+        raise invalid("CI trunk promotion requires a receipt ID")
+    if receipt_id is not None:
+        receipt = c.execute("SELECT * FROM receipts WHERE id=?", (receipt_id,)).fetchone()
+        if receipt is None or receipt["plan_id"] != plan_row["id"]:
+            raise invalid("receipt does not belong to this trunk release plan")
+    target = plan_row["target"]
+    resource = target_resource("release", load_batch(c, plan_row["batch"]), target)
+    lease = _trunk_borrow_target_lease(ctx, str(plan_row["authority"]), target, release_permit)
+    result = {"plan_id": plan_row["id"], "batch": plan_row["batch"], "gate": "release", "target": target,
+              "repository": repository, "trunk_candidate_id": output.id, "trunk_inputs_id": inputs.id,
+              "lease_borrowed": resource, "provider_mode": mode == "mirror"}
+    try:
+        _check_service_fence(ctx, service_fence, plan_row, candidate, target, lease=lease, result=result)
+        try:
+            provenance.assert_unparked(ctx.store, str(plan_row["authority"]), target)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target}) from exc
+        ensure_unparked(c, repository, target)
+        observed_head = gitops.resolve(Path(repository), target)
+        guard_protected_history(ctx, repository, str(plan_row["authority"]), target, "release", observed_head)
+        if output.no_op:
+            current = current_trust(c, plan_row["authority"])
+            if current is None or current["digest"] != plan_record["policy_digest"]:
+                raise Failure("stale", "policy-changed", "the no-op trunk plan's policy is no longer trusted", result)
+            if (gitops.resolve(Path(repository), target) != candidate["base"]
+                    or gitops.resolve(mirror, target) != candidate["base"]):
+                raise Failure("stale", "head-mismatch", "the trunk target moved from the frozen no-op base", result)
+            if receipt_id is not None:
+                status, checked = assess(ctx, receipt_id)
+                result["check"] = {key: checked.get(key) for key in ("status", "outcome", "reasons", "base", "policy_digest", "trusted_digest")}
+                if status != "valid":
+                    raise Failure("invalid" if status == "invalid" else "failed" if status == "failed" else "stale", f"{status}-receipt", "the no-op trunk receipt does not pass the current gate", result)
+            else:
+                required = model.required_approvals
+                selected = _trunk_live_approval_rows(c, plan_row, candidate, required, set(model.authors), ctx.store.clock())
+                result["approvals"] = {"required": required, "eligible": [row["id"] for row in selected]}
+            result.update({"state": "no-op", "no_op": True, "written": False, "promotion": None})
+            return "ok", result
+
+        if receipt_id is not None:
+            status, checked = assess(ctx, receipt_id)
+            result["check"] = {key: checked.get(key) for key in ("status", "outcome", "reasons", "authority_head", "base", "policy_digest", "trusted_digest")}
+            if status == "invalid":
+                raise Failure("invalid", "invalid-receipt", "receipt is invalid: " + "; ".join(checked["reasons"]) + "; nothing was written", result)
+            if status == "failed":
+                raise Failure("failed", "receipt-failed", "a failed trunk receipt can never promote; nothing was written", result)
+            if status != "valid":
+                raise Failure("stale", "stale-receipt", "receipt is stale: " + "; ".join(checked["reasons"]) + "; nothing was written", result)
+            required = required_approvals(plan_row)
+            selected_live = _trunk_ci_approval_rows(c, plan_row, required, ctx.store.clock())
+            approvals = [row["id"] for row in selected_live]
+            consumed = consumed_approvals(ctx, Receipt.from_dict(json.loads(receipt["record"])))
+            gone = dead_approvals(c, plan_row["id"], consumed, ctx.store.clock())
+            if gone:
+                raise Failure("stale", "stale-receipt", "a consumed approval is no longer live; nothing was written", result)
+            proof_kind, proof_id = "ci-receipt", receipt_id
+        else:
+            required = model.required_approvals
+            selected = _trunk_live_approval_rows(c, plan_row, candidate, required, set(model.authors), ctx.store.clock())
+            approvals = [row["id"] for row in selected]
+            proof_kind = "approval-authorization"
+            intent_at = ctx.store.clock()
+            auth = ApprovalAuthorization(
+                plan_row["id"], candidate["id"], target, candidate["base"], candidate["commit"],
+                plan_record["policy_digest"], required,
+                tuple((row["id"], row["by_identity"], row["review"]) for row in selected), intent_at,
+            )
+            proof_id = auth.id
+        current = current_trust(c, plan_row["authority"])
+        if current is None or current["digest"] != plan_record["policy_digest"]:
+            raise Failure("stale", "policy-changed", "the trunk plan's policy is no longer trusted; nothing was written", result)
+        current_target = gitops.resolve(Path(repository), target)
+        if current_target != candidate["base"] or gitops.resolve(mirror, target) != candidate["base"]:
+            raise Failure("stale", "head-mismatch", "the exact trunk target moved from the frozen base; nothing was written", result)
+        actual = gitops.resolve(mirror, candidate["commit"])
+        if (actual != candidate["commit"] or gitops.tree_of(mirror, actual) != candidate["tree"]
+                or tuple(gitops.parents_of(mirror, actual)) != tuple(candidate["parents"])
+                or tuple(candidate["parents"])[0] != candidate["base"]):
+            raise Failure("invalid", "candidate-mismatch", "the candidate object does not match its immutable trunk input and plan; nothing was written", result)
+        existing = c.execute(
+            "SELECT * FROM promotions WHERE plan_id=? AND target=? AND old=? AND new=? "
+            "AND state IN ('intent','ambiguous','landed') ORDER BY created DESC LIMIT 1",
+            (plan_row["id"], target, candidate["base"], candidate["commit"]),
+        ).fetchone()
+        if existing is not None and existing["state"] == "landed":
+            return "ok", landed_view(existing, True)
+        if existing is not None and existing["state"] == "ambiguous":
+            raise Failure("blocked", "ambiguous-landing", f"trunk promotion {existing['id']} is parked for recovery", {"promotion_id": existing["id"]})
+        promotion_id = existing["id"] if existing is not None else "promotion-" + secrets.token_hex(16)
+        intent_created = intent_at if model.kind == "approval-plan" else ctx.store.clock()
+        frozen = release_windows.frozen_inputs(ctx.store, release_permit.window_id)
+        if mode == "mirror" and (frozen is None or frozen["inputs"].get("mode") != "publish"):
+            raise Failure("blocked", "publish-mode-required", "mirror trunk promotion requires frozen release mode 'publish'")
+        proof = None
+        if mode == "mirror":
+            proof = _trunk_proof_bytes(
+                plan_row=plan_row, candidate=candidate, inputs=inputs, output=output,
+                promotion_id=promotion_id, operation_id=release_permit.operation_id,
+                proof_kind=proof_kind, proof_id=proof_id,
+            )
+        info = {"plan": plan_row["id"], "target": target, "repository": repository,
+                "old": candidate["base"], "new": candidate["commit"], "promotion": promotion_id}
+        if existing is None:
+            with ctx.store.transaction() as tx:
+                ctx.store.check(tx, lease)
+                release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), release_permit, connection=tx)
+                current_trust_row = current_trust(tx, plan_row["authority"])
+                current_plan_row = tx.execute("SELECT record,candidate,target FROM plans WHERE id=?", (plan_row["id"],)).fetchone()
+                if current_trust_row is None or current_trust_row["digest"] != plan_record["policy_digest"]:
+                    raise Failure("stale", "policy-changed", "the trusted trunk policy changed before promotion intent; nothing was written", result)
+                if (current_plan_row is None or current_plan_row["record"] != plan_row["record"]
+                        or current_plan_row["candidate"] != plan_row["candidate"]
+                        or current_plan_row["target"] != target):
+                    raise Failure("stale", "candidate-changed", "the immutable trunk plan changed before promotion intent; nothing was written", result)
+                intent_now = ctx.store.clock()
+                current_selected = (
+                    _trunk_live_approval_rows(tx, plan_row, candidate, required, set(model.authors), intent_now)
+                    if model.kind == "approval-plan"
+                    else _trunk_ci_approval_rows(tx, plan_row, required, intent_now)
+                )
+                if [row["id"] for row in current_selected] != approvals:
+                    raise Failure("stale", "approval-changed", "the independent live approval set changed before trunk promotion intent; nothing was written", result)
+                if tx.execute("SELECT 1 FROM promotions WHERE repository=? AND target=? AND state IN ('intent','ambiguous')", (repository, target)).fetchone():
+                    raise Failure("blocked", "ambiguous-landing", f"{target} has an unresolved promotion; run recovery", result)
+                if model.kind == "approval-plan":
+                    tx.execute(
+                        "INSERT INTO approval_authorizations(id,plan_id,candidate_id,target,base,commit_sha,policy_digest,required,approvals,intent_at,record,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (auth.id, auth.plan_id, auth.candidate_id, target, candidate["base"], candidate["commit"], auth.policy_digest,
+                         required, json.dumps(approvals), intent_at, json.dumps(auth.to_dict(), sort_keys=True), intent_at),
+                    )
+                tx.execute(
+                    "INSERT INTO promotions(id,batch,gate,plan_id,receipt_id,proof_kind,proof_id,candidate_id,approvals,authority,repository,target,old,new,tree,parents,sources,state,created) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'intent',?)",
+                    (promotion_id, plan_row["batch"], "release", plan_row["id"], receipt_id, proof_kind, proof_id,
+                     candidate["id"], json.dumps(approvals), plan_row["authority"], repository, target,
+                     candidate["base"], candidate["commit"], candidate["tree"], json.dumps(candidate["parents"]),
+                     json.dumps({"trunk_input_id": inputs.id, "trunk_candidate_id": output.id}, sort_keys=True), intent_created),
+                )
+        result.update({"promotion_id": promotion_id, "proof_kind": proof_kind, "proof_id": proof_id})
+        if existing is None:
+            ctx.hook("before-write", info)
+            if output.candidate_ref is None:
+                raise Failure("invalid", "candidate-ref-missing", "non-no-op trunk candidate has no candidate ref")
+            gitops.fetch(Path(repository), mirror, output.candidate_ref)
+            with ctx.store.transaction() as tx:
+                ctx.store.check(tx, lease)
+                release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), release_permit, connection=tx)
+            applied, detail = gitops.ref_transaction(
+                Path(repository), [], [(target, candidate["commit"], candidate["base"])],
+                f"starlings: trunk promote {plan_row['id']} {proof_id}",
+                hooks=enforcement.hook_guard(c, repository, allow_unprotected),
+            )
+            if not applied:
+                observed = gitops.resolve(Path(repository), target)
+                mark(ctx, None, promotion_id, "not-applied", observed)
+                result.update({"state": "not-applied", "observed": observed})
+                raise Failure("stale", "stale", f"the trunk compare-and-swap was refused ({detail or 'expected-old mismatch'}); no trunk write was applied", result)
+            ctx.hook("after-write", info)
+        observed, problems = landed_problems(repository, target, candidate["commit"], candidate["tree"], candidate["parents"])
+        if problems:
+            mark(ctx, None, promotion_id, "ambiguous", observed)
+            result.update({"state": "ambiguous", "reasons": problems})
+            raise Failure("failed", "ambiguous-landing", "; ".join(problems), result)
+        if mode == "mirror":
+            provider_state, provider_result = upstream.land_trunk_provider(
+                ctx, target_ref=target, old=candidate["base"], candidate=candidate["commit"], proof=proof,
+                release_permit=release_permit, target_lease=lease,
+                owner_fence=lambda phase, **facts: _trunk_owner_fence(
+                    ctx, plan_row, candidate, release_permit, lease, proof, promotion_id,
+                    proof_kind, proof_id, service_fence, phase=phase, **facts,
+                ),
+            )
+            result["provider"] = provider_result
+            if provider_state != "landed":
+                if provider_state == "ambiguous":
+                    mark(ctx, lease, promotion_id, "ambiguous", observed)
+                    result["state"] = "ambiguous"
+                else:
+                    result["state"] = "intent"
+                raise Failure("failed" if provider_state == "ambiguous" else "blocked", "provider-landing-" + provider_state,
+                              "local trunk CAS is confirmed but provider landing is not confirmed; promotion remains pending", result)
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+            release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), release_permit, connection=tx)
+            row = tx.execute("SELECT * FROM promotions WHERE id=?", (promotion_id,)).fetchone()
+            record = complete(ctx, tx, row, observed)
+            state = tx.execute("SELECT state FROM promotions WHERE id=?", (promotion_id,)).fetchone()["state"]
+        if record is None:
+            raise Failure("stale", "lease-lost", "promotion was reconciled by another coordinator", {**result, "state": state})
+        result.update({"state": "landed", "landed": {"commit": candidate["commit"], "tree": candidate["tree"], "parents": candidate["parents"]},
+                       "promotion": record.to_dict(), "repeated": existing is not None})
+        return "ok", result
+    except LeaseLost as exc:
+        raise Failure("stale", "lease-lost", f"{exc}; trunk promotion stopped", result) from exc
 
 
 def mark(ctx, lease, promotion_id, state, observed, resolution=None):
@@ -404,6 +879,36 @@ def reconcile_target(ctx, lease, repository, target, *, _service_fence=None, _se
         observed, problems = landed_problems(repository, target, row["new"], row["tree"], json.loads(row["parents"]))
         action = {"kind": "promotion", "promotion_id": row["id"], "plan_id": row["plan_id"], "receipt_id": row["receipt_id"], "target": target, "old": row["old"], "new": row["new"], "observed": observed, "recovered": True}
         if observed == row["new"] and not problems:
+            plan_row = ctx.store.connection.execute("SELECT policy FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+            trunk_policy = _trunk_policy(json.loads(plan_row["policy"])) if plan_row is not None else None
+            if trunk_policy is not None and json.loads(plan_row["policy"]).get("authority", {}).get("mode") == "mirror":
+                provider_evidence = _trunk_provider_journal_evidence(ctx, row)
+                if provider_evidence == "landed":
+                    _recovery_before_effect(_service_fence, subject, lease)
+                    with ctx.store.transaction() as tx:
+                        ctx.store.check(tx, lease)
+                        record = complete(ctx, tx, row, observed)
+                    if _service_fence is not None:
+                        if record is None or not _service_fence.confirm_promotion(row["id"], "landed", observed, lease):
+                            raise Failure("stale", "recovery-fence", "provider-confirmed trunk promotion could not be recorded; recovery is parked", action)
+                    action.update({"state": "landed", "provider_confirmed": True, "promotion": record.to_dict() if record else None})
+                elif provider_evidence == "ambiguous":
+                    _recovery_before_effect(_service_fence, subject, lease)
+                    changed = mark(ctx, lease, row["id"], "ambiguous", observed)
+                    if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(row["id"], "ambiguous", observed, lease)):
+                        raise Failure("stale", "recovery-fence", "ambiguous provider outcome could not be recorded; recovery is parked", action)
+                    action.update({"state": "ambiguous", "provider_confirmed": False})
+                else:
+                    # Local target history is only in-flight evidence until provider confirmation.
+                    action.update({"state": "provider-pending", "provider_confirmation_required": True})
+                    actions.append(action)
+                    if _action_sink is not None:
+                        _action_sink.append(action)
+                    continue
+                actions.append(action)
+                if _action_sink is not None:
+                    _action_sink.append(action)
+                continue
             _recovery_before_effect(_service_fence, subject, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
@@ -674,11 +1179,16 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
 
 
 def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
-            *, _release_permit=None, _service_fence=None):
+            *, _release_permit=None, _service_fence=None, _trunk_provider=False):
     owner = owner or default_owner()
     c = ctx.store.connection
     plan_row = load_plan(c, plan_id)
     plan_record = json.loads(plan_row["record"])
+    if _trunk_is_plan(plan_row):
+        return _promote_trunk(
+            ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
+            _release_permit, _service_fence, provider=_trunk_provider,
+        )
     if plan_record.get("kind") == "approval-plan":
         if receipt_id is not None:
             raise invalid("approval-only plans do not accept a receipt ID")
@@ -1080,6 +1590,11 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds, *, _service
         raise invalid(f"unknown promotion {promotion_id!r} in batch {b['name']!r}")
     if row["state"] != "ambiguous":
         raise invalid(f"promotion {promotion_id} is {row['state']}, not ambiguous")
+    plan = ctx.store.connection.execute("SELECT policy FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+    if plan is not None:
+        plan_policy = json.loads(plan["policy"])
+        if _trunk_policy(plan_policy) is not None and plan_policy.get("authority", {}).get("mode") == "mirror":
+            raise Failure("blocked", "provider-reconciliation-required", "an ambiguous mirror trunk promotion cannot be resolved from local history; inspect the provider journal and exact remote ref")
     lease = acquire(ctx, target_resource(row["gate"], b, row["target"]), owner, seconds)
     repository = Path(row["repository"])
     result = {"batch": b["name"], "promotion_id": promotion_id, "as": outcome, "target": row["target"], "old": row["old"], "new": row["new"]}
