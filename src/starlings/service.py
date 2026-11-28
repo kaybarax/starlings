@@ -13,9 +13,11 @@ import contextvars
 from importlib.resources import files
 import json
 import hashlib
+import math
 from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
+from datetime import datetime
 
 from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
 from . import policy as policy_module
@@ -839,9 +841,9 @@ class AuthorityService:
     def _classify_trunk_noop_window(self, window, inputs, plan_row, model, candidate,
                                     trunk_inputs, output, policy, promotions, local_head,
                                     input_digest, evidence_ref):
-        """Require the exact completed release artifact and its configured gate proof."""
+        """Require a same-operation durable gate proof for the frozen no-op."""
         try:
-            from . import service_artifacts
+            from . import service_artifacts, service_authority
             if (promotions or not output.no_op or candidate.get("commit") != candidate.get("base")
                     or local_head != candidate.get("base")
                     or gitops.ref_value(self.authority, window["target"]) != candidate.get("base")):
@@ -859,104 +861,210 @@ class AuthorityService:
             else:
                 return None
 
-            # The durable service operation is the correlation edge from its
-            # frozen window to the complete owner result and gate evidence.
+            # The no-op gate proof is appended only after gate validation and
+            # before window close. The operation row binds it to the accepted
+            # release request even if a crash prevented a terminal response.
             operation = self.context.store.connection.execute(
-                "SELECT method,request_json,state,terminal_json FROM operations WHERE id=?",
+                "SELECT method,principal_id,request_digest,request_json,state,terminal_json FROM operations WHERE id=?",
                 (window["operation_id"],),
             ).fetchone()
             if (operation is None or operation["method"] != "release.execute"
-                    or operation["state"] != "succeeded" or not operation["terminal_json"]):
+                    or operation["principal_id"] != self.authority_context.principal_id):
                 return None
             request = json.loads(operation["request_json"])
             request_args = request.get("arguments")
-            terminal = json.loads(operation["terminal_json"])
-            data = terminal.get("data") if type(terminal) is dict else None
-            artifact_ref = data.get("resultArtifact") if type(data) is dict else None
-            if (terminal.get("ok") is not True or type(request_args) is not dict
+            if (type(request_args) is not dict
                     or request_args.get("trunkBatch") != plan_row["batch"]
-                    or request_args.get("releaseMode", "promote") != inputs.get("mode")
-                    or type(artifact_ref) is not dict or data.get("state") != "no-op"
-                    or data.get("batch") != plan_row["batch"]
-                    or data.get("planId") != plan_row["id"]
-                    or data.get("releaseWindowId") != window["id"]
-                    or data.get("inputDigest") != input_digest):
+                    or request_args.get("releaseMode", "promote") != inputs.get("mode")):
                 return None
-            cursor = None
-            content = bytearray()
-            while True:
-                page = service_artifacts.read_service_result_page(
-                    self, artifact_ref, resource_id=window["operation_id"],
-                    kind="release.result", cursor=cursor,
-                )
-                if page.offset != len(content):
+            operation_digest = hashlib.sha256(json.dumps(
+                {"method": request.get("method"), "arguments": request_args,
+                 "expected": request.get("expected")},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+            ).encode("ascii")).hexdigest()
+            expected_fence = service_authority.fence(self, Request(
+                "authority.fence.get", {"trunkBatch": plan_row["batch"]},
+            ))
+            if (operation_digest != operation["request_digest"] or not expected_fence.ok
+                    or request.get("expected") != expected_fence.data
+                    or request.get("expected", {}).get("targetRef") != window["target"]
+                    or request.get("expected", {}).get("expectedLocalTargetObjectId") != candidate.get("base")):
+                return None
+            service_request_digest = hashlib.sha256(json.dumps(
+                {"arguments": request_args, "expected": request["expected"],
+                 "principalId": operation["principal_id"]},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+            ).encode("ascii")).hexdigest()
+            digest_input = {
+                "authority": str(self.authority), "target": window["target"],
+                "mode": inputs["mode"], "seconds": request_args.get("leaseSeconds", 600),
+                "serviceFenceDigest": hashlib.sha256(json.dumps(
+                    request["expected"], sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("ascii")).hexdigest(),
+                "serviceRequestDigest": service_request_digest,
+            }
+            expected_window_digest = hashlib.sha256(json.dumps(
+                digest_input, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+            if expected_window_digest != window["request_digest"]:
+                return None
+            evidence_rows = self.context.store.connection.execute(
+                "SELECT id,correlation_id,operation_id,record,created FROM audit_events "
+                "WHERE operation_id=? AND event='check-evidence' ORDER BY created,id",
+                (window["operation_id"],),
+            ).fetchall()
+            matching = []
+            for row in evidence_rows:
+                record = json.loads(row["record"])
+                if (type(record.get("evidenceId")) is str
+                        and record["evidenceId"].startswith("trunk-noop:v1:")):
+                    matching.append((row, record))
+            if len(matching) != 1:
+                return None
+            event_row, proof = matching[0]
+            refs = proof.get("resourceRefs")
+            base_refs = [
+                "release-window:" + window["id"], "batch:" + plan_row["batch"],
+                plan_row["id"], candidate["id"], trunk_inputs.id, output.id,
+            ]
+            if (type(refs) is not list or len(refs) < len(base_refs) + 1
+                    or refs[:len(base_refs)] != base_refs or proof.get("outcome") != "passed"
+                    or event_row["correlation_id"] != window["correlation_id"]
+                    or proof.get("operationId") != window["operation_id"]
+                    or proof.get("correlationId") != window["correlation_id"]
+                    or proof.get("method") != "release.execute"):
+                return None
+            try:
+                event_created = event_row["created"]
+                timestamp_text = proof["timestamp"]
+                event_timestamp = datetime.fromisoformat(
+                    timestamp_text[:-1] + "+00:00" if timestamp_text.endswith("Z") else timestamp_text,
+                ).timestamp()
+                frozen_at = release_windows.frozen_inputs(
+                    self.context.store, window["id"],
+                )["frozen"]
+                bounds = (event_created, event_timestamp, window["opened"], frozen_at, self.context.store.clock())
+                if (any(type(value) not in (int, float) or not math.isfinite(value) for value in bounds)
+                        or event_created < max(window["opened"], frozen_at)
+                        or event_timestamp < max(window["opened"], frozen_at)
+                        or event_created > self.context.store.clock()
+                        or event_timestamp > self.context.store.clock()):
                     return None
-                content.extend(base64.b64decode(page.content_base64, validate=True))
-                cursor = page.next_cursor
-                if cursor is None:
-                    break
-            reference = page.reference
-            if (len(content) != reference.byte_length
-                    or hashlib.sha256(content).hexdigest() != reference.digest):
-                return None
-            envelope = json.loads(content)
-            payload = envelope.get("payload") if type(envelope) is dict else None
-            result = payload.get("result") if type(payload) is dict else None
-            release_inputs = result.get("release_inputs") if type(result) is dict else None
-            if (type(payload) is not dict or payload.get("schema") != "starlings.release-result.v1"
-                    or payload.get("operationId") != window["operation_id"]
-                    or payload.get("method") != "release.execute" or payload.get("status") != "ok"
-                    or payload.get("error") is not None or payload.get("ownerError") is not None
-                    or type(result) is not dict or result.get("state") != "no-op"
-                    or result.get("no_op") is not True or result.get("written") is not False
-                    or result.get("promotion") is not None
-                    or result.get("batch") != plan_row["batch"]
-                    or result.get("plan_id") != plan_row["id"]
-                    or result.get("commit") != candidate.get("base")
-                    or type(release_inputs) is not dict
-                    or release_inputs.get("digest") != input_digest
-                    or release_inputs.get("candidate_id") != output.id
-                    or release_inputs.get("plan_id") != plan_row["id"]
-                    or result.get("release_window", {}).get("id") != window["id"]):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 return None
 
-            gate = None
-            receipt_id = result.get("receipt_id")
-            if type(receipt_id) is str and receipt_id:
+            gate_id = refs[len(base_refs)]
+            approval_refs = refs[len(base_refs) + 1:]
+            if len(set(refs)) != len(refs):
+                return None
+            digest_body = json.dumps(
+                {"resourceRefs": refs, "outcome": "passed"},
+                sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")
+            if proof.get("evidenceId") != "trunk-noop:v1:" + hashlib.sha256(digest_body).hexdigest():
+                return None
+
+            if type(gate_id) is str and gate_id.startswith("receipt:"):
+                receipt_id = gate_id
                 status, checked = promotion.assess(self.context, receipt_id, target=window["target"])
                 if (status != "valid" or checked.get("plan_id") != plan_row["id"]
                         or checked.get("candidate_id") != candidate.get("id")
                         or checked.get("target") != window["target"]
                         or checked.get("base") != candidate.get("base")
                         or checked.get("policy_digest") != inputs["policy"]["digest"]
-                        or checked.get("outcome") != "passed"):
+                        or checked.get("outcome") != "passed"
+                        or len(checked.get("consumed_approvals", [])) < promotion.required_approvals(plan_row)
+                        ):
                     return None
+                selected = promotion._trunk_ci_approval_rows(
+                    self.context.store.connection, plan_row,
+                    promotion.required_approvals(plan_row), self.context.store.clock(),
+                )
+                expected_approval_refs = sorted({row["id"] for row in selected} | {
+                    item["id"] for item in checked.get("consumed_approvals", [])
+                })
+                if expected_approval_refs != approval_refs:
+                    return None
+                receipt = checked.get("receipt")
+                gate_time = receipt.get("issued_at") if type(receipt) is dict else None
                 gate = {"kind": "ci-receipt", "receiptId": receipt_id}
-            else:
-                # Approval-only no-ops reconcile only when a canonical
-                # authorization record already binds this precise frozen
-                # candidate and selected live approvals. Merely having live
-                # approval rows is not an operation-correlated authorization.
+            elif type(gate_id) is str and gate_id.startswith("approval-authorization:"):
+                auth_id = gate_id
                 auth_rows = self.context.store.connection.execute(
-                    "SELECT * FROM approval_authorizations WHERE plan_id=? AND candidate_id=? "
+                    "SELECT * FROM approval_authorizations WHERE id=? AND plan_id=? AND candidate_id=? "
                     "AND target=? AND base=? AND commit_sha=? AND policy_digest=? ORDER BY created",
-                    (plan_row["id"], candidate["id"], window["target"], candidate["base"],
-                     candidate["commit"], inputs["policy"]["digest"]),
+                    (auth_id, plan_row["id"], candidate["id"], window["target"],
+                     candidate["base"], candidate["commit"], inputs["policy"]["digest"]),
                 ).fetchall()
                 if len(auth_rows) != 1:
                     return None
                 auth = auth_rows[0]
                 from .contracts import ApprovalAuthorization
                 stored_auth = json.loads(auth["record"])
-                typed_auth = ApprovalAuthorization.from_dict(stored_auth)
+                auth_fields = {
+                    key: value for key, value in stored_auth.items()
+                    if key not in {"schema", "kind", "id"}
+                }
+                auth_fields["approvals"] = tuple(
+                    tuple(item) if type(item) is list else item
+                    for item in auth_fields.get("approvals", ())
+                )
+                typed_auth = ApprovalAuthorization(**auth_fields)
                 if (stored_auth != typed_auth.to_dict()
                         or auth["id"] != typed_auth.id
                         or json.loads(auth["approvals"]) != [item[0] for item in typed_auth.approvals]
-                        or result.get("approvals", {}).get("eligible") != [item[0] for item in typed_auth.approvals]):
+                        or approval_refs != sorted(item[0] for item in typed_auth.approvals)
+                        or typed_auth.required != promotion.required_approvals(plan_row)
+                        or proof.get("evidenceId") != "trunk-noop:v1:" + hashlib.sha256(digest_body).hexdigest()):
                     return None
+                gate_time = typed_auth.intent_at
                 gate = {"kind": "approval-authorization", "authorizationId": auth["id"]}
+            else:
+                return None
+            if (type(gate_time) not in (int, float) or not math.isfinite(gate_time)
+                    or event_created < gate_time or event_timestamp < gate_time):
+                return None
+
+            # If the operation reached a successful terminal response, retain
+            # the full owner artifact as a corroborating result. Recovery after
+            # an interrupted terminal write relies on the audit proof above.
+            if operation["state"] == "succeeded":
+                terminal = json.loads(operation["terminal_json"] or "null")
+                data = terminal.get("data") if type(terminal) is dict else None
+                artifact_ref = data.get("resultArtifact") if type(data) is dict else None
+                if (terminal.get("ok") is not True or type(artifact_ref) is not dict
+                        or data.get("state") != "no-op" or data.get("batch") != plan_row["batch"]
+                        or data.get("planId") != plan_row["id"]
+                        or data.get("releaseWindowId") != window["id"]
+                        or data.get("inputDigest") != input_digest):
+                    return None
+                cursor, content = None, bytearray()
+                while True:
+                    page = service_artifacts.read_service_result_page(
+                        self, artifact_ref, resource_id=window["operation_id"],
+                        kind="release.result", cursor=cursor,
+                    )
+                    if page.offset != len(content):
+                        return None
+                    content.extend(base64.b64decode(page.content_base64, validate=True))
+                    cursor = page.next_cursor
+                    if cursor is None:
+                        break
+                if len(content) != page.reference.byte_length or hashlib.sha256(content).hexdigest() != page.reference.digest:
+                    return None
+                envelope = json.loads(content)
+                payload = envelope.get("payload") if type(envelope) is dict else None
+                result = payload.get("result") if type(payload) is dict else None
+                if (type(payload) is not dict or payload.get("operationId") != window["operation_id"]
+                        or payload.get("method") != "release.execute" or payload.get("status") != "ok"
+                        or type(result) is not dict or result.get("state") != "no-op"
+                        or result.get("no_op") is not True or result.get("written") is not False
+                        or result.get("plan_id") != plan_row["id"]
+                        or result.get("commit") != candidate.get("base")
+                        or result.get("release_inputs", {}).get("digest") != input_digest):
+                    return None
             return {
-                "resolution": "landed", "basis": "same-operation-trunk-noop-and-gate-proof",
+                "resolution": "landed", "basis": "same-operation-durable-trunk-noop-gate-proof",
                 "target": window["target"], "observed": candidate["base"], "noOp": True,
                 "trunkCandidateId": output.id, "inputDigest": input_digest,
                 "evidenceRef": evidence_ref, "gateProof": gate,
