@@ -23,6 +23,10 @@ _FENCE_KEYS = {
     "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
     "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest",
 }
+_TRUNK_FENCE_KEYS = {
+    "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
+    "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
+}
 
 
 def _policy_digest(policy):
@@ -157,10 +161,15 @@ def validate(service, request, *, require_key=False, check_fence=True):
     if service.authority is None:
         return _failure("unsupported")
     args, expected = request.arguments, request.expected
-    allowed = {"owner", "leaseSeconds"}
+    allowed = {"owner", "leaseSeconds", "trunkBatch"}
     if request.method == "authority.discard":
         allowed.add("force")
-    if set(args) - allowed or set(expected) != _FENCE_KEYS:
+    trunk = set(expected) == _TRUNK_FENCE_KEYS
+    if set(args) - allowed:
+        return _failure("invalid_request")
+    if ("trunkBatch" in args or trunk) and request.method != "authority.sync":
+        return _failure("unsupported", details={"reason": "trunk_publish_or_discard_unsupported"})
+    if trunk != ("trunkBatch" in args) or set(expected) != (_TRUNK_FENCE_KEYS if trunk else _FENCE_KEYS):
         return _failure("invalid_request")
     owner = args.get("owner")
     if "owner" in args and (type(owner) is not str or not owner.strip() or len(owner) > 128):
@@ -172,6 +181,27 @@ def validate(service, request, *, require_key=False, check_fence=True):
         return _failure("invalid_request")
     if request.method != "authority.discard" and "force" in args:
         return _failure("invalid_request")
+    if trunk:
+        if (type(args["trunkBatch"]) is not str or not args["trunkBatch"]
+                or len(args["trunkBatch"]) > 128):
+            return _failure("invalid_request")
+        version = expected["resourceVersion"]
+        digest, source = expected["policyDigest"], expected["policySource"]
+        if (type(version) is not int or version < 0 or source != "trusted"
+                or expected["topology"] != "trunk-only"
+                or not _valid_hex_digest(digest)
+                or not _valid_hex_digest(expected["provenanceDigest"])
+                or type(expected["targetRef"]) is not str
+                or not expected["targetRef"].startswith("refs/heads/")
+                or len(expected["targetRef"]) > 512
+                or not _valid_object_id(expected["expectedLocalTargetObjectId"])
+                or not _valid_object_id(expected["expectedUpstreamTargetObjectId"])):
+            return _failure("invalid_request")
+        if check_fence:
+            observed = fence(service, RequestForFence({"trunkBatch": args["trunkBatch"]}))
+            if not observed.ok or observed.data != expected:
+                return _failure("stale_candidate")
+        return None
     version = expected["resourceVersion"]
     digest, source = expected["policyDigest"], expected["policySource"]
     if (type(version) is not int or version < 0 or type(source) is not str
@@ -207,9 +237,23 @@ def validate(service, request, *, require_key=False, check_fence=True):
 class RequestForFence:
     # ``fence`` intentionally consumes only this small read-only shape; avoid
     # synthesizing a service Request (and idempotency semantics) internally.
-    arguments = {}
+    def __init__(self, arguments=None):
+        self.arguments = arguments or {}
     expected = {}
     idempotency_key = None
+
+
+def _valid_hex_digest(value):
+    return type(value) is str and len(value) == 64 and all(
+        char in "0123456789abcdef" for char in value
+    )
+
+
+def _valid_object_id(value):
+    return value is None or (
+        type(value) is str and len(value) in (40, 64)
+        and all(char in "0123456789abcdef" for char in value)
+    )
 
 
 def _capture_owner(service, request, *, status, result=None, exc=None):
@@ -409,7 +453,9 @@ def dispatch(service, request):
     expected = request.expected
     owner = request.arguments.get("owner")
     seconds = request.arguments.get("leaseSeconds", 600)
-    check = _ServiceDispatchFence(service, expected)
+    check = _ServiceDispatchFence(
+        service, expected, trunk_batch=request.arguments.get("trunkBatch"),
+    )
     try:
         function = {
             "authority.sync": upstream.sync,

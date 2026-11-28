@@ -227,16 +227,27 @@ def authority(args):
     method = f"authority.{args.action}"
     try:
         with local_resource_client(args, method) as client:
-            fence = _call_data(client.call(Request("authority.fence.get")))
-            expected_keys = (
+            batch = getattr(args, "batch", None)
+            selector = {"trunkBatch": batch} if batch is not None else {}
+            observed = _call_data(client.call(Request("authority.fence.get", selector)))
+            legacy_keys = {
                 "resourceVersion", "policyDigest", "policySource", "releaseRef",
                 "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
                 "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest",
-            )
-            if any(key not in fence for key in expected_keys):
+            }
+            trunk_keys = {
+                "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
+                "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
+            }
+            if batch is not None and type(batch) is not str or type(observed) is not dict:
                 raise batches.Failure("parked", "service_fence_invalid", "The authority fence could not be verified.")
-            expected = {key: fence[key] for key in expected_keys}
+            fields = trunk_keys if observed.get("topology") == "trunk-only" else legacy_keys
+            if set(observed) != fields or (batch is not None) != (fields == trunk_keys):
+                raise batches.Failure("parked", "service_fence_invalid", "The authority fence could not be verified.")
+            expected = dict(observed)
             arguments = {"leaseSeconds": args.lease_seconds}
+            if batch is not None:
+                arguments["trunkBatch"] = batch
             if args.owner is not None:
                 arguments["owner"] = args.owner
             if args.action == "discard":
