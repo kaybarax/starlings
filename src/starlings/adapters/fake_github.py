@@ -88,6 +88,8 @@ class FakeHost:
     def configure(self, workflow, routing):
         self.store = self._load()
         recorded = {"branches": list(routing["branches"]), "sources": list(routing["sources"])}
+        if "managed_candidate" in routing:
+            recorded["managed_candidate"] = dict(routing["managed_candidate"])
         if self.store["workflows"].get(workflow) != recorded:
             self.store["workflows"][workflow] = recorded
             self._save()
@@ -123,7 +125,11 @@ class FakeHost:
         registered = self.store["workflows"].get(workflow)
         if registered is None:
             raise Failure("blocked", "unrouted", f"fake host has no registered workflow {workflow!r}; nothing was submitted")
-        if event.get("base") not in registered["branches"] or any(source not in registered["sources"] for source in event.get("source", [])):
+        from . import host as adapters_host
+        adapters_host.validate_managed_submission(registered, event, head_sha, payload)
+        managed = registered.get("managed_candidate") is not None
+        if (event.get("base") not in registered["branches"]
+                or (not managed and any(source not in registered["sources"] for source in event.get("source", [])))):
             raise Failure("blocked", "unrouted", f"submission to {workflow!r} is not routed: base {event.get('base')!r} with source {event.get('source')!r} is outside the registered branches {registered['branches']} and sources {registered['sources']}")
         key = "|".join((repo, name, workflow, head_sha))
         run = next((item for item in self.store["runs"].values() if item["key"] == key), None)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..batches import invalid
 from .host import gate_base, routed_gates
+from .. import topology
 
 DATA = Path(__file__).resolve().parent.parent / "templates"
 CALLER = "github-caller.yml"
@@ -26,7 +27,13 @@ def render(policy):
     for key in ("workflow", "reusable_workflow"):
         if not config.get(key):
             raise invalid(f"templates github requires github.{key} in starlings.toml")
-    branches = sorted({gate_base(policy, gate) for gate in routed_gates(policy)}) or [policy["release"]]
+    managed = topology.managed_topology(policy)
+    branches = sorted({gate_base(policy, gate) for gate in routed_gates(policy)})
+    if not branches:
+        if managed is not None:
+            branches = [managed.target]
+        else:
+            branches = [policy["release"]]
     caller = (DATA / CALLER).read_text(encoding="utf-8").replace("__BRANCHES__", ", ".join(branches)).replace("__REUSABLE__", config["reusable_workflow"])
     reusable = (DATA / REUSABLE).read_text(encoding="utf-8")
     reusable_name = Path(config["reusable_workflow"].split("@", 1)[0]).name

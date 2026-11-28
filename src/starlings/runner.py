@@ -1072,8 +1072,8 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
             if record["environment"] != "native":
                 raise Failure("invalid", "invalid", f"plan {plan_id} names a github gate with environment {record['environment']!r}; github gates require environment native")
             binding.probe()
-            adapters_host.configure(ctx, binding, policy, plan_row["batch"])
-            event = adapters_host.submission_event(policy, plan_row["batch"], record["gate"], adapters_host.candidate_lanes(c, plan_row))
+            adapters_host.configure(ctx, binding, policy, plan_row["batch"], candidate_record, plan_model)
+            event = adapters_host.submission_event(policy, plan_row["batch"], record["gate"], adapters_host.candidate_lanes(c, plan_row), candidate_record, plan_model)
         run_id = "run-" + secrets.token_hex(16)
         with ctx.store.transaction() as tx:
             tx.execute("INSERT INTO runs(id, plan_id, owner, state, started) VALUES (?, ?, ?, 'running', ?)", (run_id, plan_id, owner, ctx.store.clock()))
