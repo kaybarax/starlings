@@ -300,6 +300,8 @@ def cancel(client, *, run_id):
     handle = _request_handle(response, request)
     if response.operation_handle is not None and handle is None:
         raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if response.ok and handle is None:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
     if handle and handle.get("state") == "parked":
         raise batches.Failure("parked", "parked_conflict", "The operation is parked and needs reconciliation.",
                               {"operationHandle": handle})
@@ -339,8 +341,11 @@ def check(client, *, receipt_id, target=None):
     status, historical = _read_result(client, reference)
     from .service_quality import receipt_check_projection
     from .verifier import normalize_target
-    projected = receipt_check_projection(historical.get("status", status), historical)
-    if (historical.get("receipt_id") != receipt_id
+    historical_status = historical.get("status", status)
+    expected_status = "ok" if historical_status == "valid" else historical_status
+    projected = receipt_check_projection(historical_status, historical)
+    if (status != expected_status
+            or historical.get("receipt_id") != receipt_id
             or target is not None and historical.get("expected_target") != normalize_target(target)
             or projected != data):
         raise batches.Failure("parked", "artifact_invalid_content", "The check result could not be verified.")

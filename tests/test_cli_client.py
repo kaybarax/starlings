@@ -396,6 +396,33 @@ class CliClientTests(unittest.TestCase):
         _, result = _complete(None, response, request=request)
         self.assertEqual(result, ("pending", {"operation_handle": handle}))
 
+    def test_successful_cancel_without_current_request_handle_fails_closed(self):
+        from starlings.service import Response
+
+        code, planned = self.cli("plan", "b1", "--gate", "staging")
+        self.assertEqual(code, 0, planned)
+        code, fresh = self.cli("run", planned["data"]["plan_id"])
+        self.assertEqual(code, 0, fresh)
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+
+        class MaskCancelHandleClient:
+            def __init__(self, delegate):
+                self.delegate = delegate
+
+            def call(self, request):
+                return self.delegate.call(request)
+
+            def submit(self, request, *, interrupt=None):
+                response = self.delegate.submit(request, interrupt=interrupt)
+                if request.method == "run.cancel":
+                    return Response(response.ok, response.data, response.error, None)
+                return response
+
+        with local_quality_client(args, "cancel", fresh["data"]["run_id"]) as client:
+            with self.assertRaises(batches.Failure) as caught:
+                cli_client.cancel(MaskCancelHandleClient(client), run_id=fresh["data"]["run_id"])
+        self.assertEqual(caught.exception.code, "operation_handle_invalid")
+
     def test_real_clientport_prior_run_response_cannot_satisfy_new_force_fresh_request(self):
         args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
         with local_quality_client(args, "plan", "b1") as client:
@@ -515,6 +542,34 @@ class CliClientTests(unittest.TestCase):
             self.assertNotIn(run_owner, principals)
             methods = {row[0] for row in ctx.store.connection.execute("SELECT DISTINCT method FROM operations")}
         self.assertTrue({"plan.create", "run.start", "run.cancel"}.issubset(methods))
+
+    def test_receipt_check_artifact_status_must_match_its_historical_payload(self):
+        from unittest.mock import patch
+
+        code, planned = self.cli("plan", "b1", "--gate", "staging")
+        self.assertEqual(code, 0, planned)
+        code, fresh = self.cli("run", planned["data"]["plan_id"])
+        self.assertEqual(code, 0, fresh)
+
+        # Protocol fault injection: the artifact reader reports a top-level
+        # status that contradicts the historical verifier payload. The real
+        # producer is expected to pair these fields consistently.
+        with local_quality_client(
+                SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project),
+                "check", fresh["data"]["receipt_id"]) as client:
+            read_result = cli_client._read_result
+            historical = None
+
+            def contradictory_status(port, reference):
+                nonlocal historical
+                status, historical = read_result(port, reference)
+                return "stale", historical
+
+            with patch("starlings.cli_client._read_result", side_effect=contradictory_status):
+                with self.assertRaises(batches.Failure) as caught:
+                    cli_client.check(client, receipt_id=fresh["data"]["receipt_id"])
+        self.assertEqual(historical["status"], "valid")
+        self.assertEqual(caught.exception.code, "artifact_invalid_content")
 
     def test_failed_run_and_failed_receipt_check_keep_legacy_exit_classes(self):
         failed = Fixture(policy=quality_policy(["python3", "-c", "raise SystemExit(7)"]))
