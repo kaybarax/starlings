@@ -1314,22 +1314,40 @@ class AuthorityService:
                 _admitted_lease=lease, _expected_head=request.expected["expectedObjectId"],
                 _drain_capability=drain_capability,
             )
-            from .service_compat_results import capture_owner_result, result_summary
-            artifact = capture_owner_result(
+            from .service_compat_results import result_summary, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
                 self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
                 status=status, result=result,
             )
+            if capture_error is not None:
+                return _failure("parked_conflict", details={
+                    "ownerStatus": status, "resultCaptureError": capture_error,
+                })
         except batches.Failure as exc:
             code = "stale_candidate" if exc.status == "stale" else ("invalid_request" if exc.status == "invalid" else "parked_conflict")
-            from .service_compat_results import capture_owner_result, owner_failure
-            artifact = capture_owner_result(
+            from .service_compat_results import owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
                 self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
                 status=exc.status, error=owner_failure(exc),
             )
             details = {"ownerStatus": exc.status, "ownerCode": exc.code}
             if artifact is not None:
                 details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
             return _failure(code, details=details)
+        except Exception as exc:
+            from .service_compat_results import owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
+                self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
+                status="failed", error=owner_failure(exc),
+            )
+            details = {"ownerStatus": "failed", "ownerCode": "owner-error"}
+            if artifact is not None:
+                details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
+            return _failure("parked_conflict", details=details)
         finally:
             # The owner normally releases the lease in its own finally. This
             # exact-token cleanup also covers failures before its lease guard
@@ -1606,24 +1624,30 @@ class AuthorityService:
                     expected_head=request.expected["expectedHead"],
                 )
         except batches.Failure as exc:
-            from .service_compat_results import capture_owner_result, owner_failure
-            artifact = capture_owner_result(
+            from .service_compat_results import owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
                 self, request.method, plan_id, operation.operation_id,
                 status=exc.status, error=owner_failure(exc),
             )
             details = {"ownerStatus": exc.status, "ownerCode": exc.code}
             if artifact is not None:
                 details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
             return _failure("stale_candidate" if exc.status == "stale" else "policy_denied" if exc.status == "blocked" else "invalid_request", details=details)
         except audit.AuditFailure:
             raise
         except Exception:
             return _failure("parked_conflict")
-        from .service_compat_results import capture_owner_result, result_summary
-        artifact = capture_owner_result(
+        from .service_compat_results import result_summary, try_capture_owner_result
+        artifact, capture_error = try_capture_owner_result(
             self, request.method, plan_id, operation.operation_id,
             status=status, result=result,
         )
+        if capture_error is not None:
+            return _failure("parked_conflict", details={
+                "ownerStatus": status, "resultCaptureError": capture_error,
+            })
         data = {**result_summary(result), "authorityResult": authority_result}
         if artifact is not None:
             data["resultArtifact"] = artifact
@@ -2015,20 +2039,26 @@ class AuthorityService:
             )
         except batches.Failure as exc:
             code = "policy_denied" if exc.status == "denied" else "invalid_request"
-            from .service_compat_results import authority_resource_id, capture_owner_result, owner_failure
-            artifact = capture_owner_result(
+            from .service_compat_results import authority_resource_id, owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
                 self, request.method, authority_resource_id(self), operation.operation_id,
                 status=exc.status, error=owner_failure(exc),
             )
             details = {"ownerStatus": exc.status, "ownerCode": exc.code}
             if artifact is not None:
                 details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
             return _failure(code, details=details)
-        from .service_compat_results import authority_resource_id, capture_owner_result, result_summary
-        artifact = capture_owner_result(
+        from .service_compat_results import authority_resource_id, result_summary, try_capture_owner_result
+        artifact, capture_error = try_capture_owner_result(
             self, request.method, authority_resource_id(self), operation.operation_id,
             status=status, result=value,
         )
+        if capture_error is not None:
+            return _failure("parked_conflict", details={
+                "ownerStatus": status, "resultCaptureError": capture_error,
+            })
         data = {"status": status, "value": result_summary(value), "authorityResult": authority_result}
         if artifact is not None:
             data["resultArtifact"] = artifact

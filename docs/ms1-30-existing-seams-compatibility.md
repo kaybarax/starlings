@@ -24,6 +24,9 @@ artifact ref in the bounded API error details. The full immutable snapshot is
 paged through `artifact.read`; a same-key replay returns the original operation
 and its original snapshot without calling the owner again. The full snapshot
 cap is 32 MiB; oversized snapshots fail explicitly and are not truncated.
+When capture fails after the owner returned, the operation records a bounded
+`resultCaptureError` with the owner status; an identical replay returns that
+same terminal outcome without calling the owner again.
 
 Historical private paths can appear in full artifacts only in
 `legacy_cooperative` mode. Enforced mode does not capture or read those

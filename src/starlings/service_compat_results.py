@@ -68,6 +68,17 @@ def capture_owner_result(service, method, resource_id, operation_id, *, status, 
     return artifact.to_dict()
 
 
+def try_capture_owner_result(service, method, resource_id, operation_id, *, status, result=None, error=None):
+    """Return a typed reference or an explicit capture-failure code."""
+    try:
+        return capture_owner_result(
+            service, method, resource_id, operation_id,
+            status=status, result=result, error=error,
+        ), None
+    except ArtifactError as exc:
+        return None, exc.code
+
+
 def result_summary(value, *, max_items=32, _depth=0):
     """Build a compact response summary without changing the stored snapshot."""
     if type(value) is not dict:

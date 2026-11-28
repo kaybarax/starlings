@@ -127,6 +127,26 @@ class ServiceCompatResultTests(unittest.TestCase):
         self.assertIsInstance(owner_error["message"], str)
         self.assertEqual(self.context.store.connection.execute("SELECT COUNT(*) FROM trusted_policies").fetchone()[0], 0)
 
+        oversized_request = Request(
+            "policy.trust",
+            {"commitId": head, "reviewRef": "review:oversized"},
+            {"expectedRef": "refs/heads/dev", "expectedObjectId": head},
+            "compat-trust-oversized-key-01",
+        )
+        oversized_result = {"history": ["x" * 512 for _ in range(4)], "repeated": False}
+        with patch("starlings.service.verifier.trust", return_value=("ok", oversized_result)) as owner, \
+                patch("starlings.service_artifacts.MAX_ARTIFACT_BYTES", 1024):
+            rejected = self.client.submit(oversized_request)
+            self.assertFalse(rejected.ok)
+            self.assertEqual(rejected.error.code, "parked_conflict")
+            self.assertEqual(rejected.error.details["ownerStatus"], "ok")
+            self.assertEqual(rejected.error.details["resultCaptureError"], "artifact_too_large")
+            self.assertNotIn("resultArtifact", rejected.error.details)
+            replay = self.client.submit(oversized_request)
+            self.assertFalse(replay.ok)
+            self.assertEqual(replay.error.details["resultCaptureError"], "artifact_too_large")
+            owner.assert_called_once()
+
     def test_stage_forwards_resolution_allowance_and_lease_but_keeps_admission_owner(self):
         batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
         expected_ref = "refs/heads/dev"
@@ -143,7 +163,7 @@ class ServiceCompatResultTests(unittest.TestCase):
         )
         owner_result = {
             "batch": "batch1", "authority": str(self.fixture.authority), "status": "staged",
-            "candidates": [{"id": "candidate-1", "state": "staged", "path": "/private/source"}],
+            "candidates": [{"id": "candidate-1", "state": "staged", "path": "/fictional/owner-output"}],
             "history": [{"row": 1}],
         }
         with patch("starlings.service.batches.stage", return_value=("pending", owner_result)) as owner:
@@ -175,6 +195,7 @@ class ServiceCompatResultTests(unittest.TestCase):
         self.assertEqual(audit_payload["operationId"], operation_id)
         self.assertEqual(audit_payload["requestDigest"], operation["request_digest"])
         self.assertNotIn("stage-trace-label", audit_record["record"])
+        self.assertEqual(audit_payload["authorityEvaluations"][0]["result"], "not_enforced_cooperative")
         ref = response.data["resultArtifact"]
         self.assertEqual(ref["kind"], "candidate.stage.result")
         self.assertEqual(ref["resourceId"], "batch1")
@@ -182,6 +203,56 @@ class ServiceCompatResultTests(unittest.TestCase):
         self.assertEqual(snapshot["operationId"], operation_id)
         self.assertEqual(snapshot["data"], owner_result)
         self.assertEqual(snapshot["status"], "pending")
+
+    def test_stage_allow_unprotected_is_denied_in_enforced_mode(self):
+        batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
+        enforced_mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "enforced", "modeGeneration": "enforced-stage",
+            "modeConfigurationDigest": "sha256:" + "8" * 64,
+        })
+        service = AuthorityService.__new__(AuthorityService)
+        service.context = self.context
+        service.authority_context = AuthorityContext(
+            enforced_mode, principal_id="enforced-stage-operator", roles=frozenset({"coordinator"}),
+            local_state_owner=False,
+        )
+        service.authority = self.fixture.authority
+        request = Request("candidate.stage", {"batch": "batch1", "laneIds": ["ledger"], "allowUnprotected": True})
+        decision, denial = service._authorize("candidate.stage", request)
+        self.assertIsNone(decision)
+        self.assertIsNotNone(denial)
+        self.assertEqual(denial.code, "policy_denied")
+
+    def test_stage_owner_failure_keeps_full_structured_error(self):
+        batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
+        expected_ref = "refs/heads/dev"
+        expected_head = gitops.ref_value(self.fixture.authority, expected_ref)
+        request = Request(
+            "candidate.stage", {"batch": "batch1", "laneIds": ["ledger"]},
+            {"resourceVersion": 0, "expectedRef": expected_ref, "expectedObjectId": expected_head},
+            "compat-stage-owner-error-key-01",
+        )
+        stage_client = _client(self.context, self.fixture.authority, roles=frozenset({"staging"}))
+        owner_error = batches.Failure(
+            "pending", "review-required", "staging resolution needs a review",
+            {"conflict": {"lane": "ledger", "paths": ["ledger.txt"]}, "waiting_lanes": ["ledger"]},
+        )
+        with patch("starlings.service.batches.stage", side_effect=owner_error):
+            response = stage_client.submit(request)
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "parked_conflict")
+        self.assertIsNotNone(response.error.details, response.error.to_dict())
+        self.assertEqual(response.error.details["ownerStatus"], "pending")
+        self.assertEqual(response.error.details["ownerCode"], "review-required")
+        snapshot = _snapshot(self.client, response.error.details["resultArtifact"])
+        self.assertEqual(snapshot["error"], {
+            "status": "pending", "code": "review-required",
+            "message": "staging resolution needs a review",
+            "data": {"conflict": {"lane": "ledger", "paths": ["ledger.txt"]}, "waiting_lanes": ["ledger"]},
+        })
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT COUNT(*) FROM candidates WHERE batch=?", ("batch1",),
+        ).fetchone()[0], 0)
 
     def test_approval_ci_grant_uses_authenticated_principal_and_snapshots_create_revoke(self):
         policy = preset("each-lane-release")
@@ -353,7 +424,7 @@ class AuthorityCompatResultTests(MirrorCase):
 
         failure_request = self.request(client, method="authority.publish", key="compat-publish-error-key-01")
         owner_failure = __import__("starlings.upstream", fromlist=["Failure"]).Failure(
-            "failed", "publish-unconfirmed", "owner diagnostic with sensitive details",
+            "failed", "publish-unconfirmed", "owner diagnostic",
             {"publication_state": "ambiguous", "journal_id": "journal-1", "push": {"stderr": "redacted"}},
         )
         with patch("starlings.service_authority.upstream.publish", side_effect=owner_failure):
@@ -364,5 +435,5 @@ class AuthorityCompatResultTests(MirrorCase):
         saved = _snapshot(client, failure_ref)
         self.assertEqual(saved["error"]["status"], "failed")
         self.assertEqual(saved["error"]["code"], "publish-unconfirmed")
-        self.assertEqual(saved["error"]["message"], "owner diagnostic with sensitive details")
+        self.assertEqual(saved["error"]["message"], "owner diagnostic")
         self.assertEqual(saved["error"]["data"]["publication_state"], "ambiguous")
