@@ -258,6 +258,40 @@ class AuthorityServiceMirrorTests(MirrorCase):
         )
         self.assertEqual(audit_record["authorityEvaluations"][0]["result"], "not_enforced_cooperative")
 
+    def test_ambiguous_publication_reports_divergent_readback_heads(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish before upstream advances\n"})
+        self.ready(mirror)
+        plan, _, _ = self.land(mirror)
+        candidate = plan["candidate"]["commit"]
+        after_push = []
+
+        def advance_upstream(point, _info):
+            if point == "after-push":
+                after_push.append(mirror.commit({"race.txt": "upstream advanced\n"}, branch="dev"))
+
+        _, client = self.open_port(mirror, hook=advance_upstream)
+        request = self.request(client, "authority.publish", key="mirror-divergent-readback")
+        with (
+            patch("starlings.upstream.run", wraps=upstream.run) as git_run,
+            patch("starlings.upstream.heads", wraps=upstream.heads) as heads,
+        ):
+            response = client.submit(request)
+            read_count = heads.call_count
+            replay = client.submit(request)
+            self.assertEqual(heads.call_count, read_count)
+            self.assertEqual(sum(call.args[1] == "push" for call in git_run.call_args_list), 1)
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "parked_conflict")
+        handle = response.operation_handle
+        details = handle["terminalOutcome"]["error"]["details"]
+        self.assertEqual(details["publicationState"], "ambiguous")
+        self.assertEqual(len(after_push), 1)
+        self.assertEqual(details["upstreamHeads"], {"main": candidate, "dev": after_push[0]})
+        self.assertEqual(handle["evidenceRefs"], [{"type": "authority_journal", "id": details["journalId"]}])
+        self.assertEqual(replay.operation_handle["id"], handle["id"])
+        self.assertEqual(len(after_push), 1)
+
     def test_uncertain_publication_keeps_ambiguous_journal_and_durable_operation_truth(self):
         mirror = self.make()
         mirror.commit({"feature.txt": "uncertain publish\n"})
@@ -274,13 +308,19 @@ class AuthorityServiceMirrorTests(MirrorCase):
                 raise upstream.Failure("failed", "upstream", "confirmation unavailable")
             return real_heads(authority, policy)
 
-        with patch("starlings.upstream.heads", side_effect=fail_confirmation):
+        with (
+            patch("starlings.upstream.run", wraps=upstream.run) as git_run,
+            patch("starlings.upstream.heads", side_effect=fail_confirmation),
+        ):
             response = client.submit(request)
+            retry = client.submit(request)
+            self.assertEqual(sum(call.args[1] == "push" for call in git_run.call_args_list), 1)
         self.assertFalse(response.ok)
         self.assertEqual(response.error.code, "parked_conflict")
         self.assertEqual(response.operation_handle["state"], "failed")
         terminal = response.operation_handle["terminalOutcome"]
         self.assertEqual(terminal["error"]["details"]["publicationState"], "ambiguous")
+        self.assertNotIn("upstreamHeads", terminal["error"]["details"])
         journal_id = terminal["error"]["details"]["journalId"]
         row = context.store.connection.execute("SELECT state FROM authority_journal WHERE id=?", (journal_id,)).fetchone()
         self.assertEqual(row["state"], "ambiguous")
@@ -288,7 +328,6 @@ class AuthorityServiceMirrorTests(MirrorCase):
         self.assertEqual(response.error.remediation.resource_ref, journal_id)
         self.assertNotIn(str(mirror.root), repr(response.operation_handle))
         self.assertEqual(mirror.head("main"), mirror.head("main", mirror.authority))
-        retry = client.submit(request)
         self.assertEqual(retry.operation_handle["id"], response.operation_handle["id"])
         self.assertEqual(len(calls), 4)
 

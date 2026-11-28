@@ -768,6 +768,17 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
         except OSError as exc:
             journal(ctx, "publish", "failed", {"authority": str(authority), "commit": held, "spawn_error": str(exc)}, journal_id)
             raise Failure("failed", "publish-refused", f"could not start the Git push; nothing was sent and the authority still holds the unpublished release {held}: {exc}", result) from exc
+
+        def record_ambiguous_readback(observed):
+            if _service_fence is not None:
+                result["publication_state"] = "ambiguous"
+                # The earlier map is the pre-push view. Surface only heads
+                # actually read after this push attempt.
+                if observed is None:
+                    result.pop("upstream_heads", None)
+                else:
+                    result["upstream_heads"] = dict(zip((release, staging), observed))
+
         if pushed.returncode:
             detail = redact((pushed.stderr.strip() + "\n" + pushed.stdout.strip()).strip())
             try:
@@ -785,33 +796,28 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
                 result["push"]["acknowledgement"] = "nonzero, but expected upstream heads are confirmed"
             elif now is None:
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "confirmation_error": read_error}, journal_id)
-                if _service_fence is not None:
-                    result["publication_state"] = "ambiguous"
+                record_ambiguous_readback(now)
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream could not be read back ({read_error}); inspect both branches before retrying", result)
             elif now != (release_head, staging_head):
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now)}, journal_id)
-                if _service_fence is not None:
-                    result["publication_state"] = "ambiguous"
+                record_ambiguous_readback(now)
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream heads are now {now}; the publish outcome is ambiguous. Inspect both branches before retrying.\n{detail}", result)
             else:
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now), "observed_precondition": True}, journal_id)
-                if _service_fence is not None:
-                    result["publication_state"] = "ambiguous"
+                record_ambiguous_readback(now)
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream read-back matches the pre-push heads; this cannot rule out an intervening apply-and-revert. The authority still holds release {held}. Inspect both branches and the journal before explicitly retrying.\n{detail}", result)
         ctx.hook("after-push", {"authority": str(authority), "commit": held})
         try:
             confirmed = heads(authority, policy)
         except Failure as exc:
             journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "expected_post": [held, held if with_staging else staging_head], "confirmation_error": exc.message}, journal_id)
-            if _service_fence is not None:
-                result["publication_state"] = "ambiguous"
+            record_ambiguous_readback(None)
             raise Failure("failed", "publish-unconfirmed", f"the push reported success, but the upstream heads could not be confirmed ({exc.message}); inspect both branches before retrying", result) from exc
         expected = (held, held if with_staging else staging_head)
         if confirmed != expected:
             result["confirmed"] = list(confirmed)
             journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "expected_post": list(expected), "confirmed": list(confirmed)}, journal_id)
-            if _service_fence is not None:
-                result["publication_state"] = "ambiguous"
+            record_ambiguous_readback(confirmed)
             raise Failure("failed", "publish-unconfirmed", f"the push reported success but the upstream heads are {confirmed}, not {expected}", result)
         still_held()
         confirmed_remote = {release: confirmed[0], staging: confirmed[1]}
