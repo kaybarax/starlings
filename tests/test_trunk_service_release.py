@@ -178,6 +178,114 @@ class TrunkServiceFenceTests(unittest.TestCase):
         self.assertEqual(malformed_enqueue.error.code, "invalid_request")
         self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
 
+    def _interrupted_noop_service(self, *, after_proof, approval_only=False):
+        from test_trunk_release import TrunkReleaseCompositionTests
+
+        composition = TrunkReleaseCompositionTests()
+        composition.setUp()
+        self.addCleanup(composition.doCleanups)
+        context, local = composition.prepare(
+            no_op=True, local_bare=True,
+            scope="none" if approval_only else "full", approvals=1 if approval_only else 0,
+        )
+        self.addCleanup(context.close)
+        suffix = ("approval" if approval_only else "ci") + ("-proof" if after_proof else "-missing")
+        service = composition.make_trunk_service(
+            context, local, "trunk-service-noop-recovery-" + suffix,
+        )
+        service = AuthorityService(context, AuthorityContext(
+            service.authority_context.mode,
+            principal_id=service.authority_context.principal_id,
+            roles=service.authority_context.roles | frozenset({"coordinator"}),
+            local_state_owner=True,
+        ), local)
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        hook_point = "release-trunk-noop-proof-recorded" if after_proof else "release-before-promote"
+
+        def interrupt(point, _facts):
+            if point == hook_point:
+                raise batches.Failure("pending", "recovery-test-interruption", "injected no-op boundary interruption")
+
+        context.hook = interrupt
+        args = {"releaseMode": "promote", "trunkBatch": "trunk-batch"}
+        if approval_only:
+            args["approvalReview"] = "Reviewed the frozen no-op candidate"
+        result = service.submit(Request(
+            "release.execute", args, expected.data, "trunk-service-noop-recovery-key-" + suffix,
+        ))
+        self.assertFalse(result.ok)
+        window = context.store.connection.execute("SELECT * FROM release_windows").fetchone()
+        self.assertEqual(window["state"], "parked")
+        event = context.store.connection.execute(
+            "SELECT id FROM audit_events WHERE operation_id=? AND event='check-evidence' "
+            "AND record LIKE '%trunk-noop:v1:%'", (window["operation_id"],),
+        ).fetchone()
+        self.assertEqual(event is not None, after_proof)
+        context.store.connection.execute(
+            "UPDATE leases SET expires=0 WHERE resource=? OR resource=?",
+            ("release-window:" + window["id"], f"target:{local}:refs/heads/main"),
+        )
+        return context, service, window, event
+
+    def _reconcile_noop_window(self, context, service, window, evidence_ref):
+        fence = service.call(Request("recovery.fence.get", {
+            "resourceType": "release-window", "windowId": window["id"],
+        }))
+        self.assertTrue(fence.ok, fence.error)
+        request = Request("recovery.reconcile", {
+            "resourceType": "release-window", "windowId": window["id"],
+            "requestDigest": fence.data["requestDigest"],
+            "inputDigest": fence.data["inputDigest"], "evidenceRef": evidence_ref,
+        }, {
+            "resourceVersion": fence.data["resourceVersion"],
+            "expectedRef": fence.data["targetRef"],
+            "expectedObjectId": fence.data["observedObjectId"],
+        }, "trunk-service-recovery-" + window["id"])
+        return service.call(request)
+
+    def test_public_recovery_reconciles_gated_noop_before_terminal_completion(self):
+        context, service, window, event = self._interrupted_noop_service(after_proof=True)
+        operation = context.store.connection.execute(
+            "SELECT state,terminal_json FROM operations WHERE id=?", (window["operation_id"],),
+        ).fetchone()
+        self.assertNotEqual(operation["state"], "succeeded")
+        recovered = self._reconcile_noop_window(context, service, window, event["id"])
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertEqual(recovered.data["outcome"], "reconciled")
+        self.assertEqual(recovered.data["evidence"]["resolution"], "landed")
+        self.assertTrue(recovered.data["evidence"]["noOp"])
+        self.assertEqual(recovered.data["evidence"]["gateProof"]["kind"], "ci-receipt")
+        closed = context.store.connection.execute(
+            "SELECT state,outcome,evidence_json FROM release_windows WHERE id=?", (window["id"],),
+        ).fetchone()
+        self.assertEqual((closed["state"], closed["outcome"]), ("closed", "reconciled"))
+
+    def test_public_recovery_keeps_noop_ambiguous_without_durable_gate_event(self):
+        context, service, window, event = self._interrupted_noop_service(after_proof=False)
+        self.assertIsNone(event)
+        recovered = self._reconcile_noop_window(context, service, window, "missing-gate-proof")
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertEqual(recovered.data["outcome"], "ambiguous")
+        current = context.store.connection.execute(
+            "SELECT state,outcome FROM release_windows WHERE id=?", (window["id"],),
+        ).fetchone()
+        self.assertEqual((current["state"], current["outcome"]), ("ambiguous", None))
+
+    def test_public_recovery_reconciles_approval_only_noop_from_canonical_authorization(self):
+        context, service, window, event = self._interrupted_noop_service(
+            after_proof=True, approval_only=True,
+        )
+        recovered = self._reconcile_noop_window(context, service, window, event["id"])
+        self.assertTrue(recovered.ok, recovered.error)
+        self.assertEqual(recovered.data["outcome"], "reconciled")
+        self.assertEqual(recovered.data["evidence"]["resolution"], "landed")
+        self.assertTrue(recovered.data["evidence"]["noOp"])
+        self.assertEqual(recovered.data["evidence"]["gateProof"]["kind"], "approval-authorization")
+        self.assertEqual(context.store.connection.execute(
+            "SELECT count(*) FROM promotions",
+        ).fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

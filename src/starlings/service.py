@@ -903,7 +903,8 @@ class AuthorityService:
             ).encode("ascii")).hexdigest()
             digest_input = {
                 "authority": str(self.authority), "target": window["target"],
-                "mode": inputs["mode"], "seconds": request_args.get("leaseSeconds", 600),
+                "mode": inputs["mode"], "batch": plan_row["batch"],
+                "seconds": request_args.get("leaseSeconds", 600),
                 "serviceFenceDigest": hashlib.sha256(json.dumps(
                     request["expected"], sort_keys=True, separators=(",", ":"), allow_nan=False,
                 ).encode("ascii")).hexdigest(),
