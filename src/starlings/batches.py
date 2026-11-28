@@ -354,25 +354,37 @@ def finish_include(tx, batch, lane, task, commit, resolution):
         tx.execute("INSERT INTO resolutions(batch, lane, task, head, review, lane_parent, ref) VALUES (?, ?, ?, ?, ?, ?, ?)", (batch, lane, task, *resolution))
 
 
-def reconcile_lane(ctx, lease, b, lane, strict=True):
+def reconcile_lane(ctx, lease, b, lane, strict=True, *, _service_fence=None, _action_sink=None):
     from . import promotion
     mirror = Path(b["mirror"])
     ref = refs(b["name"])["lane"](lane)
-    actions = promotion.reconcile_target(ctx, lease, str(mirror), ref)
+    actions = promotion.reconcile_target(
+        ctx, lease, str(mirror), ref, _service_fence=_service_fence,
+        _service_batch=b["name"] if _service_fence is not None else None,
+        _service_authority=b["authority"] if _service_fence is not None else None,
+        _action_sink=_action_sink,
+    )
     intent = ctx.store.connection.execute("SELECT * FROM include_intents WHERE batch = ? AND lane = ?", (b["name"], lane)).fetchone()
     if intent is not None:
         actual = gitops.ref_value(mirror, ref) or ""
         action = {"kind": "include", "lane": lane, "task": intent["task"], "old": intent["old"] or None, "new": intent["new"], "observed": actual or None}
         if actual in (intent["new"], intent["old"]):
+            promotion._recovery_before_effect(_service_fence, {"kind": "lane", "id": lane}, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 if actual == intent["new"]:
                     finish_include(tx, b["name"], lane, intent["task"], intent["new"], tuple(json.loads(intent["resolution"])) if intent["resolution"] else None)
                 tx.execute("DELETE FROM include_intents WHERE batch = ? AND lane = ?", (b["name"], lane))
+            if _service_fence is not None:
+                outcome = "finished" if actual == intent["new"] else "dropped"
+                if not _service_fence.confirm_include(lane, intent["task"], intent["old"], intent["new"], outcome, lease):
+                    raise Failure("stale", "recovery-fence", "lane recovery transition could not be confirmed; recovery is parked", action)
             action["action"] = "finished" if actual == intent["new"] else "dropped"
         else:
             action["action"] = "diverged"
         actions.append(action)
+        if _action_sink is not None:
+            _action_sink.append(action)
     if strict:
         promotion.ensure_unparked(ctx.store.connection, str(mirror), ref)
     return actions

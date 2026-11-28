@@ -474,7 +474,8 @@ class ArtifactStore:
             raise ArtifactError("artifact_invalid_cursor")
         return offset
 
-    def read_page(self, reference, *, authority_scope, resource_id, kind, mode, cursor=None):
+    def read_page(self, reference, *, authority_scope, resource_id, kind, mode, cursor=None,
+                  payload_validator=None):
         ref = ArtifactRef.parse(reference.to_dict() if isinstance(reference, ArtifactRef) else reference)
         # Enforced-mode rejection happens before opening the artifact directory.
         if mode != "cooperative" or ref.profile != LEGACY_COOPERATIVE:
@@ -510,9 +511,17 @@ class ArtifactStore:
             except ArtifactError as exc:
                 raise ArtifactError("artifact_corrupt") from exc
             if (type(envelope) is not dict or set(envelope) != set(expected_envelope) | {"payload"}
-                    or any(envelope.get(key) != value for key, value in expected_envelope.items())
                     or canonical_envelope != bytes(data)):
                 raise ArtifactError("artifact_corrupt")
+            if any(envelope.get(key) != value for key, value in expected_envelope.items()):
+                raise ArtifactError("artifact_authority_mismatch")
+            if payload_validator is not None:
+                try:
+                    valid_payload = payload_validator(envelope["payload"])
+                except Exception as exc:
+                    raise ArtifactError("artifact_authority_mismatch") from exc
+                if valid_payload is not True:
+                    raise ArtifactError("artifact_authority_mismatch")
             page_data = bytes(data[offset:offset + MAX_PAGE_BYTES])
             next_offset = offset + len(page_data)
             next_cursor = self._cursor(ref, next_offset) if next_offset < ref.byte_length else None
@@ -548,21 +557,46 @@ def read_service_result_page(service, reference, *, resource_id, kind, cursor=No
     if ref.profile == LEGACY_COOPERATIVE and mode != "cooperative":
         raise ArtifactError("artifact_profile_denied")
     if (ref.resource_id != resource_id or ref.kind != kind
-            or ref.authority_scope != authority_scope(service, ref.profile)
-            or not _service_owns_resource(service, kind, resource_id)):
+            or ref.authority_scope != authority_scope(service, ref.profile)):
         raise ArtifactError("artifact_authority_mismatch")
     store = ArtifactStore(artifact_root_for_service(service), create=False)
     return store.read_page(ref, authority_scope=authority_scope(service, ref.profile), resource_id=resource_id,
-                           kind=kind, mode=mode, cursor=cursor)
+                           kind=kind, mode=mode, cursor=cursor,
+                           payload_validator=lambda payload: _service_owns_resource(
+                               service, kind, resource_id, payload,
+                           ))
 
 
-def _service_owns_resource(service, kind, resource_id):
-    """Check the current typed domain resource before each artifact page."""
+def _service_owns_resource(service, kind, resource_id, payload=None):
+    """Check the typed owner and immutable operation binding before each page."""
     connection = getattr(getattr(getattr(service, "context", None), "store", None), "connection", None)
     authority = getattr(service, "authority", None)
     if connection is None or authority is None:
         return False
     try:
+        method = operation_id = None
+        arguments = {}
+        operation_bound_kinds = {
+            "release.result", "candidate.stage.result", "approval.create.result",
+            "approval.revoke.result", "policy.trust.result", "authority.sync.result",
+            "authority.publish.result", "authority.discard.result",
+        }
+        if kind in operation_bound_kinds:
+            if type(payload) is not dict:
+                return False
+            method = payload.get("method")
+            operation_id = payload.get("operationId")
+            if type(operation_id) is not str or not operation_id:
+                return False
+            operation = connection.execute(
+                "SELECT method,request_json,state FROM operations WHERE id=?", (operation_id,),
+            ).fetchone()
+            if operation is None or operation["method"] != method or operation["state"] not in {"succeeded", "failed"}:
+                return False
+            request = json.loads(operation["request_json"])
+            arguments = request.get("arguments", {})
+            if type(arguments) is not dict:
+                return False
         if kind == "plan.result":
             row = connection.execute("SELECT authority FROM plans WHERE id=?", (resource_id,)).fetchone()
         elif kind == "promotion.result":
@@ -575,8 +609,44 @@ def _service_owns_resource(service, kind, resource_id):
             ).fetchone()
         elif kind == "receipt.check":
             row = connection.execute("SELECT authority FROM receipts WHERE id=?", (resource_id,)).fetchone()
+        elif kind == "recovery.result":
+            # Recovery results belong to the concrete batch that the typed
+            # recovery owner validated. Recheck that binding on every page.
+            row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
+        elif kind == "candidate.stage.result":
+            if (method != "candidate.stage" or arguments.get("batch") != resource_id):
+                return False
+            row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
+        elif kind == "approval.create.result":
+            if method != "approval.create" or arguments.get("resourceId") != resource_id:
+                return False
+            row = connection.execute("SELECT authority FROM plans WHERE id=?", (resource_id,)).fetchone()
+        elif kind == "approval.revoke.result":
+            if method != "approval.revoke":
+                return False
+            grant = connection.execute("SELECT plan_id FROM approvals WHERE id=?", (arguments.get("resourceId"),)).fetchone()
+            if grant is None or grant["plan_id"] != resource_id:
+                return False
+            row = connection.execute("SELECT authority FROM plans WHERE id=?", (resource_id,)).fetchone()
+        elif kind in {"policy.trust.result", "authority.sync.result", "authority.publish.result", "authority.discard.result"}:
+            expected_method = kind.removesuffix(".result")
+            expected_id = "authority-" + hashlib.sha256(str(authority).encode("utf-8")).hexdigest()
+            if method != expected_method or resource_id != expected_id:
+                return False
+            return payload.get("method") == expected_method
+        elif kind == "release.result":
+            if method != "release.execute" or operation_id != resource_id:
+                return False
+            row = connection.execute(
+                "SELECT method FROM operations WHERE id=? AND method='release.execute'",
+                (resource_id,),
+            ).fetchone()
         else:
             return False
     except Exception:
         return False
+    if kind == "release.result":
+        return row is not None and row["method"] == "release.execute"
+    if kind in {"candidate.stage.result", "approval.create.result", "approval.revoke.result"}:
+        return row is not None and row["authority"] == str(authority)
     return row is not None and row["authority"] == str(authority)
