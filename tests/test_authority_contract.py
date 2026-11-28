@@ -85,6 +85,8 @@ class AuthorityContractTests(unittest.TestCase):
                         "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId",
                         "provenanceDigest",
                     })
+                elif row["method"] == "policy.trust":
+                    self.assertEqual(required, {"expectedRef", "expectedObjectId"})
                 else:
                     self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
                 if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "plan.create", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
@@ -312,6 +314,24 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertIn({"$ref": "#/$defs/ArtifactPage"}, response_data)
         for name in ("Plan", "Run", "ReceiptCheck"):
             self.assertEqual(self.api["$defs"][name]["properties"]["resultArtifact"]["$ref"], "#/$defs/ArtifactRef")
+
+    def test_governance_cli_fences_are_typed_read_only_methods(self):
+        methods = {item["method"]: item for item in self.api["readOnlyMethods"]}
+        expected = {
+            "approval.create.fence.get": ("ResourceQuery", "ApprovalFenceResponse"),
+            "approval.revoke.fence.get": ("ResourceQuery", "ApprovalFenceResponse"),
+            "candidate.stage.fence.get": ("StageFenceQuery", "StageFenceResponse"),
+            "policy.trust.fence.get": ("TrustFenceQuery", "TrustFenceResponse"),
+            "release.enqueue.fence.get": ("StageFenceQuery", "StageFenceResponse"),
+        }
+        for method, (query, response) in expected.items():
+            with self.subTest(method=method):
+                self.assertEqual(methods[method]["paramsSchema"], query)
+                self.assertEqual(methods[method]["responseSchema"], response)
+                self.assertNotIn(method, {row["method"] for row in self.matrix["operations"]})
+        trust = self.api["$defs"]["ExpectedTrustFence"]
+        self.assertEqual(set(trust["required"]), {"expectedRef", "expectedObjectId"})
+        self.assertEqual(trust["properties"]["expectedObjectId"]["type"], ["string", "null"])
 
 
 if __name__ == "__main__":

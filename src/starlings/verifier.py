@@ -67,12 +67,10 @@ def trust_resources(ctx, authority, policy):
     return sorted(f"target:{authority}:refs/heads/{branch}" for branch in branches) + sorted(lanes)
 
 
-def trust(ctx, authority, commit, review, supersedes=None, owner=None, seconds=600):
+def policy_at_commit(authority, commit):
+    """Read and validate the policy named by a commit in the bare authority."""
     authority = authority_path(authority)
     check_object(commit, "--commit")
-    check_text(review, "--review")
-    if supersedes is not None and not (len(supersedes) == 64 and all(ch in "0123456789abcdef" for ch in supersedes)):
-        raise invalid("--supersedes: expected a SHA-256 policy digest")
     if gitops.resolve(authority, commit) != commit:
         raise invalid(f"--commit {commit} is not a commit in the authority {authority}")
     result = gitops.git(authority, "cat-file", "blob", f"{commit}:starlings.toml", ok=(0, 128), text=False)
@@ -83,6 +81,15 @@ def trust(ctx, authority, commit, review, supersedes=None, owner=None, seconds=6
         policy = parse(source.decode("utf-8"))
     except (PolicyError, UnicodeError) as exc:
         raise invalid(f"starlings.toml at {commit} is invalid: {exc}") from exc
+    return policy, source
+
+
+def trust(ctx, authority, commit, review, supersedes=None, owner=None, seconds=600, *, _expected_fence=None):
+    authority = authority_path(authority)
+    check_text(review, "--review")
+    if supersedes is not None and not (len(supersedes) == 64 and all(ch in "0123456789abcdef" for ch in supersedes)):
+        raise invalid("--supersedes: expected a SHA-256 policy digest")
+    policy, source = policy_at_commit(authority, commit)
     digest = hashlib.sha256(source).hexdigest()
     private_dir(ctx.root, "policy")
     blob = ctx.root / "policy" / f"{digest}.toml"
@@ -104,7 +111,14 @@ def trust(ctx, authority, commit, review, supersedes=None, owner=None, seconds=6
             ctx.store.release(lease)
         raise Failure("blocked", "lease-held", f"{exc}; policy trust waits for the promotion or assembly holding it; retry") from exc
     try:
-        return record_trust(ctx, authority, commit, review, supersedes, digest, blob, policy, leases)
+        if _expected_fence is not None and not trust_fence_matches(
+            authority, _expected_fence["expectedRef"], _expected_fence["expectedObjectId"],
+        ):
+            raise Failure("stale", "trust-fence-stale", "the observed policy trust fence moved; retry")
+        return record_trust(
+            ctx, authority, commit, review, supersedes, digest, blob, policy, leases,
+            expected_fence=_expected_fence,
+        )
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", str(exc)) from exc
     finally:
@@ -115,10 +129,23 @@ def trust(ctx, authority, commit, review, supersedes=None, owner=None, seconds=6
                 pass
 
 
-def record_trust(ctx, authority, commit, review, supersedes, digest, blob, policy, leases):
+def trust_fence_matches(authority, expected_ref, expected_object_id):
+    """Check an exact branch observation, where ``None`` means absent."""
+    try:
+        observed = gitops.ref_value(authority, expected_ref)
+    except (ValueError, OSError, gitops.GitError):
+        return False
+    return observed == expected_object_id
+
+
+def record_trust(ctx, authority, commit, review, supersedes, digest, blob, policy, leases, *, expected_fence=None):
     with ctx.store.transaction() as c:
         for lease in leases:
             ctx.store.check(c, lease)
+        if expected_fence is not None and not trust_fence_matches(
+            authority, expected_fence["expectedRef"], expected_fence["expectedObjectId"],
+        ):
+            raise Failure("stale", "trust-fence-stale", "the observed policy trust fence moved; retry")
         current = current_trust(c, authority)
         if current is not None and current["digest"] == digest and supersedes in (None, digest):
             repeated, row = True, current

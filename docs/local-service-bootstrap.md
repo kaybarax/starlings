@@ -1,9 +1,12 @@
 # Local CLI service bootstrap
 
-The quality commands and the promotion/recovery commands use the local
-`ClientPort`. They do not open the state store themselves. Trusted startup
-resolves each resource's authority from validated stored rows and binds the
-service to that exact authority.
+ClientPort adapters use one trusted local resource factory. They construct
+typed service requests but do not open the state store, establish an identity,
+choose roles, or prove authority with a caller-supplied path. The factory
+resolves row-backed resources from validated stored relationships and binds
+the service to that authority. Authority-scoped commands bind to the private
+startup record; in positively proven legacy state they require one unique
+authority actually registered by trusted-policy or batch rows.
 
 ## Operator startup record
 
@@ -106,14 +109,24 @@ its validated database snapshot but calls neither activation function and
 does not open a write `Context`. Inspection contexts always use an empty role
 set, including for schema-1, schema-2, and positively proven legacy snapshots,
 so an unactivated role list cannot become mutation authority through a reader.
-Quality receipt checks are also role-free reads: result-artifact and audit
-persistence do not activate a role grant.
+Read access uses a query-only SQLite snapshot, rejects old schemas instead of
+migrating them, and never activates a role grant. Receipt checking is a
+persisted evaluation: the verifier runs on every invocation and its result
+artifact is stored, but the adapter remains role-free and does not activate a
+grant.
 
-The current mutation factory is
-`local_mutation_client(args, command, resource_id)`. Its closed command mapping
-is `promote` to a stored plan and `recover` to a stored batch. New adapters
-should resolve a typed resource kind (`plan`, `batch`, or a dedicated
-configured-authority operation) through an internal allowlisted binding
-resolver; they must not pass SQL, an authority path, an identity, or role list
-as evidence. A configured-authority operation is not currently routed through
-this factory and requires its own owner fence before implementation.
+The shared factory is
+`local_resource_client(args, command, resource_id=None, access="mutation")`.
+Its selector map is closed: quality plan/run/cancel/check, candidate stage,
+release enqueue, approval create/revoke, test-weakening approve/revoke,
+promotion, and batch recovery use stored rows and checked joins. Trust,
+provenance baseline, out-of-band history, mirror authority operations, and
+`release.execute` are authority-scoped. `release.execute` has no batch
+selector. An optional CLI `--authority` is only a match check; it never
+establishes authority. A configured first-use sync or release may bind a
+missing final authority leaf beneath a safe operator-owned writable parent.
+Bootstrap and authority-fence reads can bind the same endpoint without
+creating it. The sync/release owner initializes that endpoint only after its
+service fence passes. Publish/discard and legacy bindings still require an
+existing registered bare repository. The promotion/recovery compatibility
+entry point `local_mutation_client` delegates to the shared factory.

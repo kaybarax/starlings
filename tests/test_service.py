@@ -42,15 +42,17 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(
             result.data["supportedMethods"],
             [
-                "approval.create", "approval.revoke", "artifact.read", "authority.discard", "authority.fence.get",
-                "authority.publish", "authority.sync", "candidate.stage", "capabilities.get",
+                "approval.create", "approval.create.fence.get", "approval.revoke", "approval.revoke.fence.get", "artifact.read", "authority.discard", "authority.fence.get",
+                "authority.publish", "authority.sync", "candidate.stage", "candidate.stage.fence.get", "capabilities.get",
                 "history.accept_out_of_band", "operation.get", "plan.create", "plan.get", "policy.trust",
+                "policy.trust.fence.get",
                 "promotion.fence.get", "promotion.promote",
                 "provenance.baseline.set", "provenance.fence.get", "quality.fence.get", "receipt.check", "receipt.get",
                 "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
-                "release.advance", "release.enqueue", "release.execute", "release_window.active.get",
+                "release.advance", "release.enqueue", "release.enqueue.fence.get", "release.execute", "release_window.active.get",
                 "release_window.get", "resource.list",
-                "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.revoke",
+                "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.fence.get",
+                "test_weakening.revoke",
             ],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])

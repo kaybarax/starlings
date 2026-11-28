@@ -205,12 +205,15 @@ class AuthorityService:
             "release.advance", "release.execute",
             "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
             "approval.create", "approval.revoke",
-            "test_weakening.approve", "test_weakening.revoke",
+            "test_weakening.fence.get", "test_weakening.approve", "test_weakening.revoke",
             "promotion.fence.get", "promotion.promote",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
             "receipt.get", "receipt.check", "artifact.read", "operation.get",
             "release_window.get", "release_window.active.get",
             "authority.fence.get", "authority.sync", "authority.publish", "authority.discard",
+            "policy.trust.fence.get", "candidate.stage.fence.get",
+            "approval.create.fence.get", "approval.revoke.fence.get",
+            "release.enqueue.fence.get",
         })
 
     def capabilities(self):
@@ -404,6 +407,13 @@ class AuthorityService:
                     return service_inspection.inspect_window(self, target=target, active=True)
             except Exception:
                 return _failure("parked_conflict")
+        if request.method == "test_weakening.fence.get":
+            from . import service_inspection, service_weakening_read
+            try:
+                with service_inspection.read_snapshot(self.context.store):
+                    return service_weakening_read.fence(self, request)
+            except Exception:
+                return _failure("parked_conflict")
         if request.method in {"quality.fence.get", "plan.get", "run.get", "receipt.get", "receipt.check"}:
             from . import service_quality
             handlers = {
@@ -421,6 +431,18 @@ class AuthorityService:
             from . import service_authority
             try:
                 return service_authority.fence(self, request)
+            except Exception:
+                return _failure("parked_conflict")
+        if request.method in {
+            "policy.trust.fence.get", "candidate.stage.fence.get",
+            "approval.create.fence.get", "approval.revoke.fence.get",
+            "release.enqueue.fence.get",
+        }:
+            from . import service_inspection
+            from . import service_governance_read
+            try:
+                with service_inspection.read_snapshot(self.context.store):
+                    return service_governance_read.dispatch(self, request)
             except Exception:
                 return _failure("parked_conflict")
         return self._dispatch(request)
@@ -1687,7 +1709,8 @@ class AuthorityService:
         ref, expected_head = request.expected["expectedRef"], request.expected["expectedObjectId"]
         if type(ref) is not str or not ref.startswith("refs/heads/"):
             return _failure("invalid_request", "expectedRef must name a branch")
-        if type(expected_head) is not str or len(expected_head) not in (40, 64) or any(c not in "0123456789abcdef" for c in expected_head):
+        if expected_head is not None and (type(expected_head) is not str or len(expected_head) not in (40, 64)
+                                          or any(c not in "0123456789abcdef" for c in expected_head)):
             return _failure("invalid_request", "expectedObjectId must be a complete Git object id")
         if type(request.arguments["commitId"]) is not str or type(request.arguments["reviewRef"]) is not str or not request.arguments["reviewRef"].strip():
             return _failure("invalid_request", "commitId and reviewRef must be nonempty strings")
@@ -2057,9 +2080,11 @@ class AuthorityService:
                 supersedes=supersedes,
                 owner=request.arguments.get("owner") or operation.operation_id,
                 seconds=request.arguments.get("leaseSeconds", 600),
+                _expected_fence=request.expected,
             )
         except batches.Failure as exc:
-            code = "policy_denied" if exc.status == "denied" else "invalid_request"
+            code = ("policy_denied" if exc.status == "denied" else
+                    "stale_candidate" if exc.status == "stale" else "invalid_request")
             from .service_compat_results import authority_resource_id, owner_failure, try_capture_owner_result
             artifact, capture_error = try_capture_owner_result(
                 self, request.method, authority_resource_id(self), operation.operation_id,
