@@ -37,6 +37,15 @@ Failures after partial recovery retain the owner result and confirmed actions
 when the artifact can be stored. No raw SQL rows, private paths, or lease
 secrets are returned in the bounded projection.
 
+For a known structured owner failure, the full `recovery.result` artifact keeps
+the original owner error tuple (`status`, `code`, `message`, and optional
+`data`) under `payload.error`. Confirmed partial recovery remains separately
+under `payload.data`; it does not replace the owner's error data. Owner error
+messages and error data are available only through the authorized immutable
+artifact read in the `legacy_cooperative` profile. The terminal error remains
+a bounded catalog code, summary, and artifact reference. Unknown exceptions
+remain generic interrupted outcomes and never become typed owner failures.
+
 Live workers and held leases remain pending. Service recovery does not perform
 guest cleanup until an approved trusted runtime configuration is available;
 this is a capability limitation of this service path, not a change to legacy
