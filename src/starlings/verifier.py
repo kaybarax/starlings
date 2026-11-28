@@ -381,7 +381,8 @@ def hosted_reasons(ctx, plan_row, plan_record, candidate, rows):
     return reasons
 
 
-def assess(ctx, receipt_id, target=None):
+def assess(ctx, receipt_id, target=None, *, historical=False):
+    """Check receipt evidence. Historical callers supply their own signer and authorization proof."""
     c = ctx.store.connection
     row = c.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
     if row is None:
@@ -400,14 +401,15 @@ def assess(ctx, receipt_id, target=None):
     plan_record = json.loads(plan_row["record"])
     candidate = json.loads(plan_row["candidate"])
     current_fingerprint = None
-    try:
-        current_fingerprint = signer.fingerprint(ctx.root)
-    except signer.SignerError as exc:
-        stale_reasons.append(str(exc))
-    if current_fingerprint is not None and record.verifier["fingerprint"] != current_fingerprint:
-        stale_reasons.append(f"receipt was signed by verifier key {record.verifier['fingerprint']}, the current signer is {current_fingerprint}")
-    elif current_fingerprint is not None and not signer.verify(ctx.root, record.payload(), row["signature"]):
-        invalid_reasons.append("signature does not verify against the allowed signers")
+    if not historical:
+        try:
+            current_fingerprint = signer.fingerprint(ctx.root)
+        except signer.SignerError as exc:
+            stale_reasons.append(str(exc))
+        if current_fingerprint is not None and record.verifier["fingerprint"] != current_fingerprint:
+            stale_reasons.append(f"receipt was signed by verifier key {record.verifier['fingerprint']}, the current signer is {current_fingerprint}")
+        elif current_fingerprint is not None and not signer.verify(ctx.root, record.payload(), row["signature"]):
+            invalid_reasons.append("signature does not verify against the allowed signers")
     if (record.candidate_id, record.target, record.base, record.commit, record.tree, record.policy_digest) != (candidate["id"], candidate["target"], candidate["base"], candidate["commit"], candidate["tree"], plan_record["policy_digest"]):
         invalid_reasons.append("receipt does not match its plan's candidate or policy")
     if record.environment != plan_record["environment"] or record.executor != plan_record["executor"]:
@@ -436,6 +438,11 @@ def assess(ctx, receipt_id, target=None):
             invalid_reasons.append("receipt binds files that no evidence lists")
     if plan_record["executor"] == "github":
         invalid_reasons += hosted_reasons(ctx, plan_row, plan_record, candidate, rows)
+    if historical:
+        status = "invalid" if invalid_reasons else "failed" if record.outcome != "passed" else "evidence-valid"
+        return status, {
+            "status": status, "outcome": record.outcome, "reasons": invalid_reasons, "authorizes": False,
+        }
     consumed = consumed_approvals(ctx, record)
     dead = dead_approvals(c, record.plan_id, consumed, ctx.store.clock())
     for item in dead:

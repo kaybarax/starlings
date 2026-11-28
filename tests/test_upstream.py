@@ -201,7 +201,7 @@ class SyncTests(MirrorCase):
             )
         self.assertEqual(result["status"], "verified")
 
-    def stage_for_publication(self, m, number):
+    def stage_for_publication(self, m, number, *, push=True):
         batch = f"stage-{number}"
         self.call(m, batches.prepare, batch, ["ledger"], str(m.authority))
         assigned = self.call(m, batches.assign, batch, "change", "ledger", "worker-a", [])
@@ -214,8 +214,9 @@ class SyncTests(MirrorCase):
         self.call(m, batches.assemble, batch, "ledger")
         self.call(m, batches.freeze, batch, "ledger")
         staged = self.call(m, batches.stage, batch, ["ledger"])["staging_head"]
-        git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
-        self.sync(m)
+        if push:
+            git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+            self.sync(m)
         return staged
 
     def enroll(self, m, *branches):
@@ -286,6 +287,58 @@ class SyncTests(MirrorCase):
         with m.context() as ctx:
             park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
         self.assertEqual(park["observed_head"], m.head("dev"))
+
+    def test_enrolled_publish_preserves_newer_local_staging_without_a_remote_write(self):
+        m = self.make()
+        self.ready(m)
+        self.enroll(m, "dev")
+        prior_release = m.head("main")
+        prior_staging = self.stage_for_publication(m, 1)
+        plan, _, _ = self.land(m)
+        newer_staging = self.stage_for_publication(m, 2, push=False)
+
+        refused = self.call(m, upstream.publish, str(m.authority), expected="blocked")
+        self.assertEqual(refused.code, "staging-ahead")
+        self.assertEqual((m.head("main"), m.head("dev")), (prior_release, prior_staging))
+        self.assertEqual(m.head("main", m.authority), plan["candidate"]["commit"])
+        self.assertEqual(m.head("dev", m.authority), newer_staging)
+        with m.context() as ctx:
+            self.assertIsNone(provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev"))
+            self.assertIsNone(ctx.store.connection.execute(
+                "SELECT id FROM authority_journal WHERE operation='publish'",
+            ).fetchone())
+
+    def test_enrolled_publish_keeps_local_ref_that_moves_after_push(self):
+        m = self.make()
+        self.ready(m)
+        self.enroll(m, "dev")
+        staging = self.stage_for_publication(m, 1)
+        plan, _, _ = self.land(m)
+        moved = git(m.authority, "commit-tree", f"{staging}^{{tree}}", "-p", staging, "-m", "local out-of-band")
+
+        def move_local(point, _):
+            if point == "after-push":
+                git(m.authority, "update-ref", "refs/heads/dev", moved, staging)
+
+        refused = self.call(m, upstream.publish, str(m.authority), expected="stale", hook=move_local)
+        self.assertEqual(refused.code, "stale")
+        self.assertEqual(m.head("dev", m.authority), moved)
+        self.assertEqual(m.head("dev"), plan["candidate"]["commit"])
+
+    def test_published_staging_uses_recorded_signer_after_current_allowlist_removal(self):
+        m = self.make()
+        self.ready(m)
+        self.enroll(m, "dev")
+        self.stage_for_publication(m, 1)
+        _, run, _ = self.land(m)
+        self.call(m, upstream.publish, str(m.authority))
+        accepted_fingerprint = signer.fingerprint(m.state)
+        (m.state / "signer-references" / "allowed_signers").unlink()
+        self.assertEqual(signer.fingerprint(m.state), accepted_fingerprint)
+        with m.context() as ctx:
+            fresh_status, _ = verifier.assess(ctx, run["receipt_id"])
+        self.assertEqual(fresh_status, "invalid")
+        self.assertEqual(self.sync(m)["provenance"]["dev"]["upstream"]["transitions"], 2)
 
     def test_published_staging_requires_one_exact_completed_journal(self):
         m = self.make()

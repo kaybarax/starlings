@@ -537,9 +537,9 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
         raise ValueError("release receipt does not record a passing result for this exact candidate")
     from . import signer
 
-    receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref)
-    if receipt_status not in ("valid", "stale") or receipt_check.get("outcome") != "passed":
-        raise ValueError("release receipt evidence or signature cannot be validated")
+    receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref, historical=True)
+    if receipt_status != "evidence-valid" or receipt_check.get("outcome") != "passed":
+        raise ValueError("release receipt evidence cannot be validated")
     if not signer.verify_historical(
         ctx.root, receipt.payload(), receipt_row["signature"],
         receipt.verifier["fingerprint"],

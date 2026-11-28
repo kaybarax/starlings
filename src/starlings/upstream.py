@@ -19,7 +19,7 @@ import re
 import secrets
 import subprocess
 
-from . import audit, gitops, provenance
+from . import audit, gitops, provenance, signer
 from .batches import Failure, default_owner, invalid
 from .policy import PolicyError, parse
 from .store import LeaseHeld, LeaseLost
@@ -270,7 +270,10 @@ def _pending_publish_effect(ctx, authority, policy, ours, remote):
         return None
     row, details = pending[0]
     release_ref, staging_ref = f"refs/heads/{release}", f"refs/heads/{staging}"
-    parents = gitops.parents_of(authority, commit)
+    try:
+        parents = gitops.parents_of(authority, commit)
+    except gitops.GitError:
+        return None
     if len(parents) != 2:
         return None
     old_release, old_staging = parents
@@ -285,7 +288,7 @@ def _pending_publish_effect(ctx, authority, policy, ours, remote):
         proven_staging, landed_at = provenance.verify_landed_release_edge(
             ctx, authority, str(authority), release_ref, old_release, commit,
         )
-    except (ValueError, TypeError, KeyError, Failure, gitops.GitError):
+    except (ValueError, TypeError, KeyError, OSError, Failure, gitops.GitError, signer.SignerError):
         return None
     if proven_staging != staging_ref or landed_at > row["created"]:
         return None
@@ -573,6 +576,13 @@ def publish(ctx, authority=None, owner=None, seconds=600):
         still_held()
         leases = [f"--force-with-lease=refs/heads/{release}:{release_head}", f"--force-with-lease=refs/heads/{staging}:{staging_head}"]
         authority_before = {release: gitops.resolve(authority, f"refs/heads/{release}"), staging: gitops.resolve(authority, f"refs/heads/{staging}")}
+        staging_enrolled = result["provenance"][staging]["status"] == "verified"
+        if with_staging and staging_enrolled and authority_before[staging] != staging_head:
+            raise Failure(
+                "blocked", "staging-ahead",
+                f"authority {staging} is {authority_before[staging]}, but this publication requires staging parent {staging_head}; nothing was pushed",
+                result,
+            )
         journal_id = journal(ctx, "publish", "intent", {"authority": str(authority), "upstream": redact(url), "commit": held, "expected": {release: release_head, staging: staging_head}, "authority_before": authority_before, "refspecs": refspecs, "publish_staging": with_staging}, retry_journal)
         try:
             pushed = run(authority, "push", "--atomic", "--porcelain", *leases, "--", url, *refspecs)
@@ -618,7 +628,8 @@ def publish(ctx, authority=None, owner=None, seconds=600):
         if with_staging:
             ours_staging = gitops.resolve(authority, f"refs/heads/{staging}")
             if ours_staging != held:
-                move(authority, f"refs/heads/{staging}", held, ours_staging, "starlings: staging published with the release")
+                staging_before = authority_before[staging] if staging_enrolled else ours_staging
+                move(authority, f"refs/heads/{staging}", held, staging_before, "starlings: staging published with the release")
         for branch, sha in zip((release, staging), confirmed):
             current = gitops.ref_value(authority, f"refs/upstream/{branch}")
             if current != sha:
