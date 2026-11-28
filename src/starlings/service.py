@@ -201,7 +201,7 @@ class AuthorityService:
     def supported_methods(self):
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
-            "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
+            "provenance.baseline.set", "history.accept_out_of_band", "provenance.fence.get", "candidate.stage", "release.enqueue",
             "release.advance", "release.execute",
             "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
             "approval.create", "approval.revoke",
@@ -354,6 +354,12 @@ class AuthorityService:
             from . import service_quality
             try:
                 return service_quality.read_artifact(self, request)
+            except Exception:
+                return _failure("parked_conflict")
+        if request.method == "provenance.fence.get":
+            from . import service_provenance_read
+            try:
+                return service_provenance_read.fence(self, request)
             except Exception:
                 return _failure("parked_conflict")
         if request.method == "recovery.fence.get":

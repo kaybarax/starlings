@@ -75,6 +75,36 @@ class ReleaseWindowQuery:
         return {"windowId": self.window_id}
 
 
+@dataclass(frozen=True)
+class ProvenanceFenceQuery:
+    """Closed selector for a pathless baseline or parked-history fence read."""
+
+    target_ref: str
+    purpose: str
+    park_id: str | None = None
+    source_direction: str | None = None
+
+    def __post_init__(self):
+        nonempty(self.target_ref, "target_ref")
+        if self.purpose not in ("baseline", "history"):
+            raise ValueError("purpose: expected baseline or history")
+        if self.purpose == "baseline":
+            if self.park_id is not None or self.source_direction is not None:
+                raise ValueError("baseline query does not accept park or source selectors")
+        else:
+            reference(self.park_id, "provenance-park")
+            if self.source_direction not in ("local", "upstream"):
+                raise ValueError("source_direction: expected local or upstream")
+
+    def to_arguments(self):
+        result = {"targetRef": self.target_ref, "purpose": self.purpose}
+        if self.park_id is not None:
+            result["parkId"] = self.park_id
+        if self.source_direction is not None:
+            result["sourceDirection"] = self.source_direction
+        return result
+
+
 def reference(value, kind):
     if type(value) is not str or not value.startswith(kind + ":"):
         raise ValueError(f"expected a {kind} content ID")
