@@ -883,7 +883,7 @@ class PortSupervisorTests(unittest.TestCase):
                     else:
                         selector.register.side_effect = error
                     result = runner.supervise_port(["port"], ".", {}, 1, grace=0)
-                reap.assert_called_once_with(child, 0)
+                reap.assert_called_once_with(child, 0, None)
                 self.assertFalse(result["process_group_reaped"])
                 self.assertEqual(result["exit_code"], -signal.SIGTERM)
                 self.assertEqual(result["cancelled"], isinstance(error, KeyboardInterrupt))
