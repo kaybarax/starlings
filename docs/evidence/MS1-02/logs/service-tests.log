@@ -1,0 +1,16 @@
+test_bootstrap_requires_explicit_new_mode_and_only_legacy_gets_default (test_service.AuthorityServiceTests.test_bootstrap_requires_explicit_new_mode_and_only_legacy_gets_default) ... ok
+test_capabilities_only_advertise_implemented_service_surface (test_service.AuthorityServiceTests.test_capabilities_only_advertise_implemented_service_surface) ... ok
+test_cooperative_uid_zero_check_is_record_only_and_not_claim_grantable (test_service.AuthorityServiceTests.test_cooperative_uid_zero_check_is_record_only_and_not_claim_grantable) ... ok
+test_enforced_instance_cannot_use_direct_in_process_entry (test_service.AuthorityServiceTests.test_enforced_instance_cannot_use_direct_in_process_entry) ... ok
+test_policy_trust_delegates_once_to_verifier_with_exact_head_fence (test_service.AuthorityServiceTests.test_policy_trust_delegates_once_to_verifier_with_exact_head_fence) ... ok
+test_request_cannot_forge_actor_roles_or_mode (test_service.AuthorityServiceTests.test_request_cannot_forge_actor_roles_or_mode) ... ok
+test_resource_list_reads_current_owner_state (test_service.AuthorityServiceTests.test_resource_list_reads_current_owner_state) ... ok
+test_stale_expected_head_fails_before_domain_owner_write (test_service.AuthorityServiceTests.test_stale_expected_head_fails_before_domain_owner_write) ... ok
+test_supersedes_rejects_nonstring_values_before_domain_owner_call (test_service.AuthorityServiceTests.test_supersedes_rejects_nonstring_values_before_domain_owner_call) ... ok
+test_unimplemented_protected_operations_fail_closed_before_writes (test_service.AuthorityServiceTests.test_unimplemented_protected_operations_fail_closed_before_writes) ... ok
+test_valid_supersedes_string_reaches_existing_owner (test_service.AuthorityServiceTests.test_valid_supersedes_string_reaches_existing_owner) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 1.590s
+
+OK
