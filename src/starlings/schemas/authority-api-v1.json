@@ -3502,6 +3502,41 @@
         "jsonrpc",
         "id",
         "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "test_weakening.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/TestWeakeningFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
         "schemaId",
         "method",
         "params"
@@ -8276,6 +8311,37 @@
           }
         }
       ]
+    },
+    "TestWeakeningFenceQuery": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "planId"
+          ],
+          "properties": {
+            "planId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceId"
+          ],
+          "properties": {
+            "resourceId": {
+              "type": "string",
+              "pattern": "^test-weakening-approval:[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
     }
   },
   "readOnlyMethods": [
@@ -8379,6 +8445,10 @@
       "method": "provenance.fence.get",
       "paramsSchema": "ProvenanceFenceQuery",
       "responseSchema": "ProvenanceFenceResponse"
+    },
+    {
+      "method": "test_weakening.fence.get",
+      "paramsSchema": "TestWeakeningFenceQuery"
     }
   ]
 }

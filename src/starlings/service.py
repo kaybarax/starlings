@@ -205,7 +205,7 @@ class AuthorityService:
             "release.advance", "release.execute",
             "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
             "approval.create", "approval.revoke",
-            "test_weakening.approve", "test_weakening.revoke",
+            "test_weakening.fence.get", "test_weakening.approve", "test_weakening.revoke",
             "promotion.fence.get", "promotion.promote",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
             "receipt.get", "receipt.check", "artifact.read", "operation.get",
@@ -402,6 +402,13 @@ class AuthorityService:
                     if target is not None and (type(target) is not str or not target.startswith("refs/heads/")):
                         return _failure("invalid_request")
                     return service_inspection.inspect_window(self, target=target, active=True)
+            except Exception:
+                return _failure("parked_conflict")
+        if request.method == "test_weakening.fence.get":
+            from . import service_inspection, service_weakening_read
+            try:
+                with service_inspection.read_snapshot(self.context.store):
+                    return service_weakening_read.fence(self, request)
             except Exception:
                 return _failure("parked_conflict")
         if request.method in {"quality.fence.get", "plan.get", "run.get", "receipt.get", "receipt.check"}:

@@ -646,3 +646,29 @@ class Promotion(Record):
         for parent in self.parents:
             digest(parent, "parent", (len(self.new),))
         moment(self.landed_at, "landed_at")
+
+
+@dataclass(frozen=True)
+class TestWeakeningFenceQuery:
+    """Resolve the exact stored fence for approval or grant revocation."""
+
+    plan_id: str | None = None
+    resource_id: str | None = None
+
+    def __post_init__(self):
+        if (self.plan_id is None) == (self.resource_id is None):
+            raise ValueError("exactly one of plan_id or resource_id is required")
+        if self.plan_id is not None:
+            nonempty(self.plan_id, "plan_id")
+            if len(self.plan_id) > 256:
+                raise ValueError("plan_id: exceeds 256 characters")
+        if self.resource_id is not None:
+            reference(self.resource_id, "test-weakening-approval")
+
+    def method(self):
+        return "test_weakening.fence.get"
+
+    def to_arguments(self):
+        if self.plan_id is not None:
+            return {"planId": self.plan_id}
+        return {"resourceId": self.resource_id}

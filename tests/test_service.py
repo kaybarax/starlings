@@ -50,7 +50,8 @@ class AuthorityServiceTests(unittest.TestCase):
                 "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
                 "release.advance", "release.enqueue", "release.execute", "release_window.active.get",
                 "release_window.get", "resource.list",
-                "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.revoke",
+                "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.fence.get",
+                "test_weakening.revoke",
             ],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
