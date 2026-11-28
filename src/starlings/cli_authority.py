@@ -32,25 +32,102 @@ def _submit(client, request):
         restore()
 
 
-def _handle(response, method):
-    handle = response.operation_handle
-    if type(handle) is not dict or handle.get("method") != method or type(handle.get("id")) is not str:
+def _handle(response, request):
+    handle = cli_client._plain(response.operation_handle)
+    if (type(handle) is not dict or type(handle.get("id")) is not str
+            or not handle["id"] or len(handle["id"]) > 256
+            or handle.get("method") != request.method
+            or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("state") not in {"accepted", "running", "parked", "queued", "succeeded", "failed"}):
         return None
     return handle
 
 
-def _authority_complete(client, response, method):
+def _terminal_artifact_reference(response, handle):
+    """Cross-check the response against this exact durable operation record."""
+    if handle is None:
+        return None
+    state, outcome = handle["state"], handle.get("terminalOutcome")
+    if state not in {"succeeded", "failed"} or type(outcome) is not dict:
+        return None
+    if outcome.get("ok") is not response.ok:
+        return None
+    if response.ok:
+        if state != "succeeded" or set(outcome) != {"ok", "data"} or type(outcome.get("data")) is not dict:
+            return None
+        response_data = cli_client._plain(response.data)
+        if type(response_data) is not dict or response_data != outcome["data"]:
+            return None
+        reference = outcome["data"].get("resultArtifact")
+        return reference if type(reference) is dict else None
+    if state != "failed" or set(outcome) != {"ok", "error"} or type(outcome.get("error")) is not dict:
+        return None
+    terminal_error, response_error = outcome["error"], response.error
+    if response_error is None or terminal_error.get("code") != response_error.code:
+        return None
+    details = cli_client._plain(response_error.details) or {}
+    terminal_details = terminal_error.get("details")
+    if type(terminal_details) is not dict or terminal_details != details:
+        return None
+    reference = terminal_details.get("resultArtifact")
+    return reference if type(reference) is dict else None
+
+
+def _mutation_complete(response, request):
+    """Project a typed mutation only from its matching operation receipt."""
+    handle = _handle(response, request)
+    if handle is None:
+        if not response.ok:
+            cli_client._raise_response(response)
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if handle["state"] in {"accepted", "running", "queued", "parked"}:
+        if (handle.get("terminalOutcome") is not None
+                or cli_client._plain(response.data) != handle):
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        return "pending", {"operation_handle": handle}
+    outcome = handle.get("terminalOutcome")
+    if type(outcome) is not dict or outcome.get("ok") is not response.ok:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if response.ok:
+        if (handle["state"] != "succeeded" or set(outcome) != {"ok", "data"}
+                or type(outcome.get("data")) is not dict
+                or cli_client._plain(response.data) != outcome["data"]):
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        if outcome["data"].get("resultArtifact") is not None:
+            raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+        return dict(outcome["data"])
+    if handle["state"] != "failed" or set(outcome) != {"ok", "error"} or type(outcome.get("error")) is not dict:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    error = outcome["error"]
+    details = cli_client._plain(response.error.details) if response.error is not None else {}
+    if (response.error is None or error.get("code") != response.error.code
+            or (error.get("details") or {}) != (details or {})):
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    if type(details) is dict and details.get("resultArtifact") is not None:
+        raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
+    cli_client._raise_response(response)
+
+
+def _authority_complete(client, response, request):
     """Restore only an immutable mirror owner result tied to this operation."""
+    method = request.method
     details = cli_client._plain(response.error.details or {}) if response.error is not None else {}
     data = cli_client._plain(response.data or {}) if response.ok else {}
     reference = details.get("resultArtifact") if not response.ok else data.get("resultArtifact")
-    handle = _handle(response, method)
+    handle = _handle(response, request)
+    if response.ok and handle is not None and handle["state"] in {"accepted", "running", "queued", "parked"}:
+        if (handle.get("terminalOutcome") is not None
+                or data != handle or type(data) is dict and data.get("resultArtifact") is not None):
+            raise batches.Failure("parked", "operation_handle_invalid", "The mirror operation outcome could not be verified.")
+        return "pending", {"operation_handle": handle}
     if reference is not None:
-        if handle is None or handle.get("state") not in {"succeeded", "failed"}:
-            # A result artifact without an exact terminal operation is not a
-            # license to replay or claim completion.
-            raise batches.Failure("parked", "owner_result_unavailable", "The mirror result is unavailable.")
-        payload = _read_owner_result(client, reference, method, handle["id"])
+        terminal_reference = _terminal_artifact_reference(response, handle)
+        if handle is None or terminal_reference is None or reference != terminal_reference:
+            raise batches.Failure("parked", "operation_handle_invalid", "The mirror operation outcome could not be verified.")
+    elif response.ok:
+        raise batches.Failure("parked", "operation_handle_invalid", "The mirror operation outcome could not be verified.")
+    if reference is not None:
+        payload = _read_owner_result(client, reference, request, handle)
         if (type(payload) is not dict
                 or set(payload) != {"schema", "method", "operationId", "status", "data", "error"}
                 or payload.get("schema") != "starlings.owner-result.v1"
@@ -68,19 +145,17 @@ def _authority_complete(client, response, method):
         error = payload.get("error")
         if (type(error) is not dict or set(error) - {"status", "code", "message", "data"}
                 or type(error.get("status")) is not str or error["status"] not in batches.EXIT
+                or error.get("status") != payload["status"]
                 or type(error.get("code")) is not str or type(error.get("message")) is not str):
             raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
         raise batches.Failure(error["status"], error["code"], error["message"], error.get("data"))
-    if response.ok:
-        if handle is not None and handle.get("state") in {"accepted", "running", "parked"}:
-            return "pending", {"operation_handle": cli_client._plain(handle)}
-        return _call_data(response)
     # Service terminal errors without a known full owner artifact stay on the
     # bounded, sanitized API error path.
     cli_client._raise_response(response)
 
 
-def _read_owner_result(client, reference, method, operation_id):
+def _read_owner_result(client, reference, request, handle):
+    method, operation_id = request.method, handle["id"]
     fields = {"schema", "profile", "kind", "resourceId", "authorityScope", "digest", "byteLength"}
     if type(reference) is not dict or set(reference) != fields:
         raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
@@ -88,9 +163,13 @@ def _read_owner_result(client, reference, method, operation_id):
             or reference.get("profile") != "legacy_cooperative"
             or reference.get("kind") != f"{method}.result"
             or type(reference.get("resourceId")) is not str
+            or len(reference["resourceId"]) != len("authority-") + 64
             or not reference["resourceId"].startswith("authority-")
+            or any(ch not in "0123456789abcdef" for ch in reference["resourceId"][len("authority-"):])
             or type(reference.get("authorityScope")) is not str
+            or len(reference["authorityScope"]) != len("sha256:") + 64
             or not reference["authorityScope"].startswith("sha256:")
+            or any(ch not in "0123456789abcdef" for ch in reference["authorityScope"][len("sha256:"):])
             or type(reference.get("digest")) is not str or len(reference["digest"]) != 64
             or any(ch not in "0123456789abcdef" for ch in reference["digest"])
             or type(reference.get("byteLength")) is not int
@@ -161,7 +240,7 @@ def authority(args):
                 arguments["force"] = bool(args.force)
             request = Request(method, arguments, expected,
                               f"cli-authority-{secrets.token_hex(16)}")
-            return _authority_complete(client, _submit(client, request), method)
+            return _authority_complete(client, _submit(client, request), request)
     except BootstrapError as exc:
         raise batches.Failure("invalid", "service_configuration", str(exc)) from None
 
@@ -183,7 +262,7 @@ def provenance_baseline(args):
                 {"targetRef": args.target_ref, "reason": args.reason},
                 expected, f"cli-provenance-{secrets.token_hex(16)}",
             )
-            return _call_data(_submit(client, request))
+            return _mutation_complete(_submit(client, request), request)
     except BootstrapError as exc:
         raise batches.Failure("invalid", "service_configuration", str(exc)) from None
 
@@ -216,7 +295,7 @@ def provenance_accept_history(args):
             }
             request = Request("history.accept_out_of_band", request_arguments, expected,
                               f"cli-history-{secrets.token_hex(16)}")
-            return _call_data(_submit(client, request))
+            return _mutation_complete(_submit(client, request), request)
     except BootstrapError as exc:
         raise batches.Failure("invalid", "service_configuration", str(exc)) from None
 
@@ -243,9 +322,6 @@ def weakening(args):
             else:
                 arguments = {key: fence[key] for key in ("candidateId", "comparisonId", "resourceId")}
             request = Request(method, arguments, expected, f"cli-weakening-{secrets.token_hex(16)}")
-            response = _submit(client, request)
-            if not response.ok:
-                cli_client._raise_response(response)
-            return _call_data(response)
+            return _mutation_complete(_submit(client, request), request)
     except BootstrapError as exc:
         raise batches.Failure("invalid", "service_configuration", str(exc)) from None

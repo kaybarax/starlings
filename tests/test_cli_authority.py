@@ -9,6 +9,7 @@ import subprocess
 import sys
 import shutil
 import unittest
+from unittest.mock import patch
 
 from fixtures import Fixture, Mirror, environment, git
 from starlings import batches, verifier
@@ -145,6 +146,88 @@ class CliAuthorityTests(unittest.TestCase):
             self.assertEqual(context.store.connection.execute(
                 "SELECT COUNT(*) FROM operations WHERE method='provenance.baseline.set'",
             ).fetchone()[0], 0)
+
+    def test_queued_authority_handle_stays_pending_and_wrong_request_key_cannot_complete(self):
+        from starlings import cli_authority
+        from starlings.cli import parser
+        from starlings.service import Response
+
+        fixture = Mirror()
+        self.addCleanup(fixture.close)
+        with fixture.context():
+            pass
+        _service_config(fixture.state, fixture.authority)
+        args = parser().parse_args([
+            "authority", "sync", "--state-dir", str(fixture.state),
+            "--directory", str(fixture.project),
+        ])
+
+        def queued(_client, request):
+            handle = {
+                "id": "op_queued_fixture", "method": request.method,
+                "idempotencyKey": request.idempotency_key,
+                "state": "queued", "terminalOutcome": None,
+            }
+            return Response(True, handle, operation_handle=handle)
+
+        with patch("starlings.cli_authority._submit", side_effect=queued):
+            status, result = cli_authority.authority(args)
+        self.assertEqual(status, "pending")
+        self.assertEqual(result["operation_handle"]["state"], "queued")
+        with fixture.context() as context:
+            self.assertEqual(context.store.connection.execute(
+                "SELECT COUNT(*) FROM operations WHERE method='authority.sync'",
+            ).fetchone()[0], 0)
+
+        def wrong_key(_client, request):
+            handle = {
+                "id": "op_wrong_key_fixture", "method": request.method,
+                "idempotencyKey": "another-request-key",
+                "state": "succeeded", "terminalOutcome": {"ok": True, "data": {}},
+            }
+            return Response(True, {}, operation_handle=handle)
+
+        with patch("starlings.cli_authority._submit", side_effect=wrong_key):
+            with self.assertRaisesRegex(batches.Failure, "outcome could not be verified"):
+                cli_authority.authority(args)
+
+    def test_prior_authority_result_artifact_cannot_complete_a_new_operation(self):
+        from starlings import cli_authority
+        from starlings.cli import parser
+        from starlings.service import Response
+
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        with mirror.context():
+            pass
+        _service_config(mirror.state, mirror.authority)
+        code, previous = self.cli(mirror, "authority", "sync")
+        self.assertEqual(code, 0, previous)
+        with mirror.context() as context:
+            terminal = json.loads(context.store.connection.execute(
+                "SELECT terminal_json FROM operations WHERE method='authority.sync' ORDER BY created DESC LIMIT 1",
+            ).fetchone()[0])
+        prior_data = terminal["data"]
+        prior_reference = prior_data["resultArtifact"]
+        args = parser().parse_args([
+            "authority", "sync", "--state-dir", str(mirror.state),
+            "--directory", str(mirror.project),
+        ])
+
+        def prior_artifact(_client, request):
+            handle = {
+                "id": "op_new_authority_request", "method": request.method,
+                "idempotencyKey": request.idempotency_key,
+                "state": "succeeded",
+                "terminalOutcome": {"ok": True, "data": prior_data},
+            }
+            self.assertEqual(prior_data["resultArtifact"], prior_reference)
+            return Response(True, prior_data, operation_handle=handle)
+
+        with patch("starlings.cli_authority._submit", side_effect=prior_artifact):
+            with self.assertRaisesRegex(batches.Failure, "could not be verified") as failure:
+                cli_authority.authority(args)
+        self.assertEqual(failure.exception.code, "owner_result_unavailable")
 
     def test_public_mirror_sync_initializes_only_after_accepted_owner_and_restores_full_result(self):
         mirror = Mirror()
