@@ -37,9 +37,11 @@ record keys are errors, except arbitrary bounded JSON under `extensions` and
 per-check `evidence`. JSON strings may contain escaped newlines and other
 ordinary string characters; protocol identifiers, labels and reasons have
 their own character rules. Arrays preserve project-defined order and IDs are
-unique within their containing array. All JSON values must be finite; nesting is at
-most 32 levels, there are at most 20,000 JSON nodes, 2,000 members/items per
-object/array, and strings are at most 65,536 characters.
+unique within their containing array. All JSON values must be finite; nesting
+is at most 32 levels, there are at most 20,000 JSON nodes, 2,000 members/items
+per object/array, strings are at most 65,536 characters, and integer literals
+are limited to 256 decimal digits. The conformance validator enforces these
+limits before accepting values.
 
 The candidate fingerprint is the SHA-256 digest component of the exact
 `candidate:<digest>` content ID, whose digest covers Starlings' canonical

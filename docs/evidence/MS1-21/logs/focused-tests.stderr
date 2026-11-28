@@ -9,6 +9,6 @@ test_schema_and_docs_publish_the_same_protocol_contract (test_check_adapter_prot
 test_supported_and_unsupported_describe_are_valid (test_check_adapter_protocol.CheckAdapterProtocolTests.test_supported_and_unsupported_describe_are_valid) ... ok
 
 ----------------------------------------------------------------------
-Ran 9 tests in 0.007s
+Ran 9 tests in 0.006s
 
 OK

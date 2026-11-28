@@ -14,6 +14,6 @@ test_tracked_symlink_scans_link_text_not_target_content (tests.test_no_private_t
 test_unicode_casefold_and_safe_diagnostics (tests.test_no_private_terms.PrivateTermsTests.test_unicode_casefold_and_safe_diagnostics) ... ok
 
 ----------------------------------------------------------------------
-Ran 14 tests in 0.884s
+Ran 14 tests in 0.871s
 
 OK

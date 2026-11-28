@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from starlings import check_adapter as contract
 
@@ -181,11 +182,14 @@ class CheckAdapterProtocolTests(unittest.TestCase):
             (b'{"x":NaN}', "non-finite token"),
             (b" " * (contract.MAX_BYTES + 1), "expected at most"),
             ((b"[" * (contract.MAX_DEPTH + 2) + b"0" + b"]" * (contract.MAX_DEPTH + 2)), "nesting limit"),
-            ((b"[" * 1100 + b"0" + b"]" * 1100), "nesting limit"),
-            (b"{" + b"\"x\":" + b"9" * 5000 + b"}", "invalid UTF-8 JSON"),
+            ((b"[" * 1100 + b"0" + b"]" * 1100), "nesting limit|invalid UTF-8 JSON"),
+            (b"{" + b"\"x\":" + b"9" * 5000 + b"}", "integer exceeds 256 digits"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(contract.ContractError, message):
                 contract.parse_response(raw)
+        with patch("starlings.check_adapter.json.loads", side_effect=RecursionError("decoder nesting cap")):
+            with self.assertRaisesRegex(contract.ContractError, "invalid UTF-8 JSON"):
+                contract.parse_response(b"{}")
         oversized = {"schema": 1, "kind": "check-port-evidence", "status": "passed", "candidate_id": CANDIDATE_ID,
                      "candidate_fingerprint": FINGERPRINT, "binding_fingerprint": "e" * 64, "base": BASE, "head": HEAD,
                      "plan_fingerprint": "f" * 64, "checks": [{"id": "unit", "status": "passed", "evidence": "x" * (contract.MAX_STRING + 1)}]}

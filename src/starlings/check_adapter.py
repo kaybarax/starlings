@@ -15,6 +15,8 @@ MAX_DEPTH = 32
 MAX_NODES = 20_000
 MAX_ITEMS = 2_000
 MAX_STRING = 65_536
+MAX_INTEGER_DIGITS = 256
+_MAX_INTEGER = 10**MAX_INTEGER_DIGITS - 1
 EXIT_STATUS = {0: "passed", 1: "failed", 2: "unsupported", 3: "protocol_error", 4: "infrastructure_failure"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -38,7 +40,11 @@ def _json_value(value, path="$", depth=0, budget=None):
         _fail(path, f"JSON item limit exceeded ({MAX_NODES})")
     if depth > MAX_DEPTH:
         _fail(path, f"JSON nesting limit exceeded ({MAX_DEPTH})")
-    if value is None or type(value) in (bool, int):
+    if value is None or type(value) is bool:
+        return
+    if type(value) is int:
+        if abs(value) > _MAX_INTEGER:
+            _fail(path, f"integer exceeds {MAX_INTEGER_DIGITS} decimal digits")
         return
     if type(value) is float:
         if not math.isfinite(value):
@@ -357,10 +363,20 @@ def parse_response(raw):
             result[key] = value
         return result
 
+    def bounded_integer(token):
+        digits = token.removeprefix("-")
+        if len(digits) > MAX_INTEGER_DIGITS:
+            _fail("stdout", f"integer exceeds {MAX_INTEGER_DIGITS} digits")
+        try:
+            return int(token)
+        except ValueError as exc:
+            raise ContractError(f"stdout: invalid integer: {exc}") from exc
+
     try:
         value = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=object_without_duplicates,
+            parse_int=bounded_integer,
             parse_constant=lambda constant: _fail("stdout", f"non-finite token {constant!r}"),
         )
     except ContractError:
