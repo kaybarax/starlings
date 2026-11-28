@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import socket
 
-from . import gitops
+from . import gitops, provenance
 from .contracts import Assembly, Candidate
 from .policy import parse
 from .state import prepare as prepare_state
@@ -650,6 +650,27 @@ def finalize(tx, batch, candidate_id, names):
         tx.execute("UPDATE tasks SET state = 'staged', candidate = ? WHERE batch = ? AND lane = ? AND state = 'included'", (candidate_id, batch, name))
 
 
+def record_candidate_provenance(ctx, candidate_id, *, evidence_refs=(), connection=None):
+    """Record a candidate only after its commit is in the target's first-parent history."""
+    tx = connection or ctx.store.connection
+    row = tx.execute(
+        "SELECT c.*, b.authority, b.staging, b.policy_digest FROM candidates c JOIN batches b ON b.name = c.batch WHERE c.id = ?",
+        (candidate_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("cannot record provenance for an unknown staging candidate")
+    authority, target_ref = row["authority"], f"refs/heads/{row['staging']}"
+    first_parent_history = gitops.git(Path(authority), "rev-list", "--first-parent", target_ref).stdout.splitlines()
+    if row["commit_sha"] not in first_parent_history:
+        raise ValueError("staging candidate is not present in the authority target's first-parent history")
+    return provenance.record_staged_candidate(
+        ctx.store, Path(authority), authority=authority, target_ref=target_ref,
+        base_head=row["base"], candidate_record=json.loads(row["record"]),
+        assembly_record=json.loads(row["assembly"]), policy_digest=row["policy_digest"],
+        evidence_refs=tuple(evidence_refs), connection=connection,
+    )
+
+
 def candidate_entry(row):
     return {"id": row["id"], "lanes": json.loads(row["lanes"]), "base": row["base"], "commit": row["commit_sha"], "parents": json.loads(row["record"])["parents"], "tree": json.loads(row["record"])["tree"], "ref": row["ref"], "assembly_id": row["assembly_id"], "assembly": json.loads(row["assembly"]), "candidate": json.loads(row["record"])}
 
@@ -738,6 +759,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             recorded = c.execute("SELECT * FROM candidates WHERE batch = ? AND lanes = ? AND state = 'prepared' ORDER BY created DESC", (batch, json.dumps(names))).fetchall()
             landed = next((row for row in recorded if gitops.is_ancestor(mirror, row["commit_sha"], old)), None)
             if landed is not None:
+                record_candidate_provenance(ctx, landed["id"])
                 with ctx.store.transaction() as tx:
                     ctx.store.check(tx, lease)
                     finalize(tx, batch, landed["id"], names)
@@ -797,6 +819,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                 result["candidates"].append(entry)
                 raise Failure("stale", "stale", f"{target} moved after planning (expected {old}); nothing was written", result)
             ctx.hook("after-write", {"batch": batch, "candidate": candidate.id, "old": old, "commit": commit})
+            record_candidate_provenance(ctx, candidate.id)
             with ctx.store.transaction() as tx:
                 finalize(tx, batch, candidate.id, names)
             entry["state"] = "staged"

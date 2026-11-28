@@ -8,7 +8,7 @@ import time
 
 from . import enforcement, gitops
 from .adapters import host as adapters_host
-from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, refs
+from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, Promotion, Receipt
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, consumed_approvals, current_trust, dead_approvals
@@ -136,6 +136,9 @@ def complete(ctx, tx, row, observed, resolution=None):
     batch = row["batch"]
     if row["gate"] == "staging":
         candidate = tx.execute("SELECT lanes FROM candidates WHERE id = ?", (row["candidate_id"],)).fetchone()
+        receipt = tx.execute("SELECT record FROM receipts WHERE id = ?", (row["receipt_id"],)).fetchone()
+        evidence_refs = tuple(json.loads(receipt["record"]).get("evidence", ())) if receipt else ()
+        record_candidate_provenance(ctx, row["candidate_id"], evidence_refs=evidence_refs, connection=tx)
         finalize(tx, batch, row["candidate_id"], json.loads(candidate["lanes"]))
     elif row["gate"] == "task":
         candidate = tx.execute("SELECT * FROM task_candidates WHERE id = ?", (row["candidate_id"],)).fetchone()

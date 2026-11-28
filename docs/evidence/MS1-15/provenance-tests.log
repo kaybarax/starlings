@@ -1,0 +1,14 @@
+test_baseline_refuses_head_not_equal_to_authority_target (test_provenance.ProvenanceTests.test_baseline_refuses_head_not_equal_to_authority_target) ... ok
+test_duplicate_candidate_identity_with_conflicting_binding_is_refused (test_provenance.ProvenanceTests.test_duplicate_candidate_identity_with_conflicting_binding_is_refused) ... ok
+test_first_parent_must_be_recorded_baseline_and_actual_git_parent (test_provenance.ProvenanceTests.test_first_parent_must_be_recorded_baseline_and_actual_git_parent) ... ok
+test_git_parent_mismatch_is_refused_even_for_a_valid_candidate_record (test_provenance.ProvenanceTests.test_git_parent_mismatch_is_refused_even_for_a_valid_candidate_record) ... ok
+test_pending_candidate_has_no_staged_record_until_verified_promotion (test_provenance.ProvenanceTests.test_pending_candidate_has_no_staged_record_until_verified_promotion) ... ok
+test_post_write_retry_repairs_missing_provenance_once (test_provenance.ProvenanceTests.test_post_write_retry_repairs_missing_provenance_once) ... ok
+test_provenance_record_snapshots_nested_inputs_and_validates_content_ids (test_provenance.ProvenanceTests.test_provenance_record_snapshots_nested_inputs_and_validates_content_ids) ... ok
+test_second_stage_links_to_first_without_moving_recorded_anchor (test_provenance.ProvenanceTests.test_second_stage_links_to_first_without_moving_recorded_anchor) ... ok
+test_staging_handoff_persists_and_reopens_exact_candidate_lineage (test_provenance.ProvenanceTests.test_staging_handoff_persists_and_reopens_exact_candidate_lineage) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 6.102s
+
+OK

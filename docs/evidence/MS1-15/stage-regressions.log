@@ -1,0 +1,8 @@
+test_combined_ready_lands_one_candidate_and_stage_conflict_blocks (test_assembly.AssemblyTests.test_combined_ready_lands_one_candidate_and_stage_conflict_blocks) ... ok
+test_stage_resolution_for_cross_lane_conflict (test_assembly.AssemblyTests.test_stage_resolution_for_cross_lane_conflict) ... ok
+test_stage_resolution_rules_each_lane (test_assembly.AssemblyTests.test_stage_resolution_rules_each_lane) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 6.019s
+
+OK
