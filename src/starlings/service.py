@@ -206,6 +206,7 @@ class AuthorityService:
             "recovery.reconcile",
             "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
+            "promotion.fence.get", "promotion.promote",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
             "receipt.get", "receipt.check", "artifact.read",
             "authority.fence.get", "authority.sync", "authority.publish", "authority.discard",
@@ -246,6 +247,9 @@ class AuthorityService:
                         configured = None
                     if configured == "uid-0":
                         return "uid-0"
+        if (method == "promotion.promote" and isinstance(request, Request)
+                and request.arguments.get("allowUnprotected") is True):
+            return "uid-0"
         return entry["authority"]
 
     def _authorize(self, method, request=None):
@@ -325,6 +329,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"authority.sync", "authority.publish", "authority.discard"}:
             return self.submit(request)
+        if isinstance(request, Request) and request.method == "promotion.promote":
+            return self.submit(request)
         if isinstance(request, Request) and request.method == "recovery.reconcile":
             return self._reconcile_abandoned_window(request)
         invalid = self._validate_request(request)
@@ -340,6 +346,12 @@ class AuthorityService:
             from . import service_quality
             try:
                 return service_quality.read_artifact(self, request)
+            except Exception:
+                return _failure("parked_conflict")
+        if request.method == "promotion.fence.get":
+            from . import service_promotion
+            try:
+                return service_promotion.fence(self, request)
             except Exception:
                 return _failure("parked_conflict")
         if request.method == "resource.list":
@@ -378,6 +390,9 @@ class AuthorityService:
         if request.method in {"authority.sync", "authority.publish", "authority.discard"}:
             from . import service_authority
             return service_authority.dispatch(self, request)
+        if request.method == "promotion.promote":
+            from . import service_promotion
+            return service_promotion.dispatch(self, request, authority_result)
         if request.method in {"plan.create", "run.start", "run.cancel"}:
             from . import service_quality
             if request.method == "plan.create":
@@ -631,7 +646,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "plan.create", "run.start", "run.cancel", "authority.sync", "authority.publish", "authority.discard"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "promotion.promote", "plan.create", "run.start", "run.cancel", "authority.sync", "authority.publish", "authority.discard"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method, request)
         if denial:
@@ -659,6 +674,7 @@ class AuthorityService:
             "authority.sync": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
             "authority.publish": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
             "authority.discard": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
+            "promotion.promote": lambda value, **kwargs: self._validate_promotion_request(value, **kwargs),
         }[request.method]
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
@@ -690,6 +706,12 @@ class AuthorityService:
         if handle is None:
             return _failure("parked_conflict", resource_ref=operation_id)
         return Response(True, {"operation": handle})
+
+    def _validate_promotion_request(self, request, *, check_head=True, require_key=False):
+        from . import service_promotion
+        return service_promotion.validate(
+            self, request, check_fence=check_head, require_key=require_key,
+        )
 
     def _validate_quality_request(self, method, request, *, check_head=True, require_key=False):
         from . import service_quality
