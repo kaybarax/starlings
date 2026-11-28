@@ -16,10 +16,12 @@ class StoreMigrationTests(unittest.TestCase):
         os.chmod(self.root, 0o700)
         self.path = self.root / "starlings.db"
 
-    def schema6(self):
+    def schema6(self, task_check=None):
         connection = sqlite3.connect(self.path)
         for statement in store.SCHEMA.split(";"):
             if statement.strip():
+                if task_check is not None and statement.lstrip().startswith("CREATE TABLE IF NOT EXISTS tasks("):
+                    statement = statement.replace("'assigned'", task_check)
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_version(version) VALUES (6)")
         connection.execute("INSERT INTO batches VALUES ('b1', 'project', '/authority.git', '/mirror.git', 'staging', 'release', 'policy-digest', '{\"authority\":{}}', 'base', '', 1)")
@@ -160,6 +162,26 @@ class StoreMigrationTests(unittest.TestCase):
         connection.close()
         original = self.path.read_bytes()
         with self.assertRaisesRegex(ValueError, "missing required tables"):
+            store.Store(self.path)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse((self.root / "migration-backups").exists())
+
+    def test_malformed_schema6_table_definition_is_refused_before_backup(self):
+        connection = self.schema6()
+        connection.execute("DROP TABLE authority_journal")
+        connection.execute("CREATE TABLE authority_journal(id TEXT)")
+        connection.commit()
+        connection.close()
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "definition is malformed: authority_journal"):
+            store.Store(self.path)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse((self.root / "migration-backups").exists())
+
+    def test_schema6_check_literal_is_compared_case_sensitively(self):
+        self.schema6(task_check="'ASSIGNED'").close()
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "definition is malformed: tasks"):
             store.Store(self.path)
         self.assertEqual(self.path.read_bytes(), original)
         self.assertFalse((self.root / "migration-backups").exists())

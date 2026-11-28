@@ -150,6 +150,58 @@ def _create_schema(connection):
             connection.execute(statement)
 
 
+def _normalize_table_sql(statement):
+    literals = []
+
+    def protect_literal(match):
+        literals.append(match.group(0))
+        return f"\x00literal{len(literals) - 1}\x00"
+
+    statement = re.sub(r"'(?:''|[^'])*'", protect_literal, statement)
+    statement = re.sub(r"\[([^]]+)\]", r"\1", statement)
+    statement = re.sub(r"\s+", " ", statement.replace('"', "").replace("`", "")).strip().lower()
+    for index, literal in enumerate(literals):
+        statement = statement.replace(f"\x00literal{index}\x00", literal)
+    return statement
+
+
+def _expected_current_tables(include_ledger):
+    connection = sqlite3.connect(":memory:")
+    try:
+        _create_schema(connection)
+        if include_ledger:
+            connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        return {
+            row[0]: _normalize_table_sql(row[1])
+            for row in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        }
+    finally:
+        connection.close()
+
+
+def _validate_current_table_shape(connection, version):
+    expected = _expected_current_tables(include_ledger=version >= 7)
+    actual = {
+        row[0]: _normalize_table_sql(row[1])
+        for row in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    }
+    if actual.keys() != expected.keys():
+        missing = expected.keys() - actual.keys()
+        extra = actual.keys() - expected.keys()
+        detail = []
+        if missing:
+            detail.append("missing " + ", ".join(sorted(missing)))
+        if extra:
+            detail.append("unexpected " + ", ".join(sorted(extra)))
+        raise ValueError("state database table set is malformed: " + "; ".join(detail))
+    for name, expected_sql in expected.items():
+        if actual[name] != expected_sql:
+            raise ValueError(f"state database table definition is malformed: {name}")
+    extras = connection.execute("SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger')").fetchall()
+    if extras:
+        raise ValueError("state database contains unsupported views or triggers")
+
+
 def _migration_step(connection, version, migration_start=None):
     """Apply exactly one ordered schema transition inside the caller's transaction."""
     if version == 2:
@@ -160,6 +212,10 @@ def _migration_step(connection, version, migration_start=None):
     elif version == 5:
         # Earlier schemas grew by additive tables. CREATE IF NOT EXISTS preserves all
         # records while bringing supported legacy stores to the schema-6 shape.
+        connection.execute(TASKS.format(name="tasks_v3"))
+        connection.execute("INSERT INTO tasks_v3 SELECT * FROM tasks")
+        connection.execute("DROP TABLE tasks")
+        connection.execute("ALTER TABLE tasks_v3 RENAME TO tasks")
         _create_schema(connection)
     elif version == 6:
         connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
@@ -191,6 +247,8 @@ def _validate_database(connection, allow_new=False):
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
+        if version >= 6:
+            _validate_current_table_shape(connection, version)
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")
