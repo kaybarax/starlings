@@ -1,8 +1,8 @@
 """Provisional in-process authority service and cooperative client port.
 
-The request objects here are deliberately internal and typed.  They are not the
-wire API: version negotiation, operation handles, idempotency and audit events
-are later milestone work.  Domain effects stay in their existing owner modules.
+The request objects here are deliberately internal and typed. They are not the
+wire API: negotiation, client idempotency and audit events remain later work.
+Durable operation handles are managed here; domain effects stay in their owners.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Mapping, Protocol
 
 from . import batches, gitops, verifier
+from .operations import InvalidOperation, OperationManager, snapshot_request
 
 
 class ServiceConfigurationError(ValueError):
@@ -115,10 +116,15 @@ class Response:
     ok: bool
     data: Mapping[str, object] | None = None
     error: ServiceError | None = None
+    operation_handle: Mapping[str, object] | None = None
 
 
 class ClientPort(Protocol):
     def call(self, request: Request) -> Response: ...
+    def submit(self, request: Request) -> Response: ...
+    def accept_operation(self, request: Request) -> Response: ...
+    def execute_operation(self, operation_id: str) -> Response: ...
+    def get_operation(self, operation_id: str) -> Response: ...
 
 
 def _protected_operations():
@@ -151,6 +157,9 @@ class AuthorityService:
             raise ServiceConfigurationError(
                 "direct in-process entry is disabled for an enforced authority"
             )
+        self.operations = OperationManager(
+            self.context.store, self.authority_context, self._dispatch
+        )
 
     @property
     def supported_methods(self):
@@ -163,10 +172,10 @@ class AuthorityService:
             "modeGeneration": mode.generation,
             "modeConfigurationDigest": mode.digest,
             "modeSource": mode.source,
-            "capabilityIds": ["authority.service.in_process.v1"],
+            "capabilityIds": ["authority.service.in_process.v1", "authority.operations.durable.v1"],
             "supportedMethods": sorted(self.supported_methods),
             "deferredFeatures": [
-                "durable_operations", "idempotency", "audit_events", "release_windows",
+                "idempotency", "audit_events", "release_windows",
                 "socket_transport", "mcp_adapter"
             ],
         }
@@ -201,6 +210,8 @@ class AuthorityService:
     def call(self, request: Request) -> Response:
         if isinstance(request, Request) and request.method == "authority.mode.configure":
             return _failure("unsupported", "authority.mode.configure is unavailable in cooperative mode")
+        if isinstance(request, Request) and request.method == "policy.trust":
+            return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
@@ -212,6 +223,10 @@ class AuthorityService:
             return Response(True, self.capabilities())
         if request.method == "resource.list":
             return self._list_resources(request)
+        return self._dispatch(request)
+
+    def _dispatch(self, request: Request) -> Response:
+        """Validated owner dispatch used only after the operation record exists."""
         authority_result, denial = self._authorize(request.method)
         if denial:
             return Response(False, error=denial)
@@ -219,7 +234,69 @@ class AuthorityService:
             return self._trust(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
-    def _trust(self, request, authority_result):
+    def accept_operation(self, request: Request) -> Response:
+        """Durably accept a supported mutation without starting its owner."""
+        try:
+            request, _, _ = snapshot_request(request)
+        except InvalidOperation as exc:
+            return _failure("invalid_request", str(exc))
+        invalid = self._validate_request(request)
+        if invalid:
+            return _failure("invalid_request", invalid)
+        if request.method not in {"policy.trust"}:
+            return _failure("unsupported", f"method {request.method!r} is not implemented")
+        # Guards run before acceptance so malformed or forged requests have no
+        # operation record and can never cross the owner boundary.
+        preflight = self._preflight_mutation(request)
+        if preflight is not None:
+            return preflight
+        try:
+            operation_id = self.operations.accept(request)
+        except InvalidOperation as exc:
+            return _failure("invalid_request", str(exc))
+        return Response(True, {"operation": self.operations.get(operation_id)})
+
+    def submit(self, request: Request) -> Response:
+        """Accept and execute one operation while returning its durable handle."""
+        accepted = self.accept_operation(request)
+        if not accepted.ok:
+            return accepted
+        operation_id = accepted.data["operation"]["id"]
+        return self.execute_operation(operation_id)
+
+    def execute_operation(self, operation_id: str) -> Response:
+        handle = self.operations.execute(operation_id)
+        if handle is None:
+            return _failure("invalid_request", "operation handle was not found")
+        terminal = handle["terminalOutcome"]
+        if terminal is None:
+            return Response(True, handle, operation_handle=handle)
+        if terminal["ok"]:
+            return Response(True, terminal.get("data"), operation_handle=handle)
+        value = terminal["error"]
+        return Response(
+            False,
+            error=ServiceError(
+                value["code"], value["message"], value.get("retryable", False),
+                value.get("remediation", "correct_request"),
+            ),
+            operation_handle=handle,
+        )
+
+    def get_operation(self, operation_id: str) -> Response:
+        handle = self.operations.get(operation_id)
+        if handle is None:
+            return _failure("invalid_request", "operation handle was not found")
+        return Response(True, handle, operation_handle=handle)
+
+    def _preflight_mutation(self, request):
+        # Identity/mode protection remains centralized in the original guard.
+        _, denial = self._authorize(request.method)
+        if denial:
+            return Response(False, error=denial)
+        return self._validate_trust_request(request)
+
+    def _validate_trust_request(self, request):
         allowed = {"commitId", "reviewRef", "supersedes"}
         if set(request.arguments) - allowed or not {"commitId", "reviewRef"}.issubset(request.arguments):
             return _failure("invalid_request", "policy.trust arguments have an invalid shape")
@@ -238,13 +315,20 @@ class AuthorityService:
             return _failure("invalid_request", "expected ref could not be read")
         if observed != expected_head:
             return _failure("stale_candidate", "expected authority ref head is stale", "refresh_candidate_and_replan")
-        commit = request.arguments["commitId"]
-        review = request.arguments["reviewRef"]
-        if type(commit) is not str or type(review) is not str or not review.strip():
+        if type(request.arguments["commitId"]) is not str or type(request.arguments["reviewRef"]) is not str or not request.arguments["reviewRef"].strip():
             return _failure("invalid_request", "commitId and reviewRef must be nonempty strings")
         supersedes = request.arguments.get("supersedes")
         if supersedes is not None and type(supersedes) is not str:
             return _failure("invalid_request", "supersedes must be a string when provided")
+        return None
+
+    def _trust(self, request, authority_result):
+        validation = self._validate_trust_request(request)
+        if validation is not None:
+            return validation
+        commit = request.arguments["commitId"]
+        review = request.arguments["reviewRef"]
+        supersedes = request.arguments.get("supersedes")
         try:
             status, value = verifier.trust(
                 self.context,
@@ -282,3 +366,15 @@ class InProcessClient:
 
     def call(self, request: Request) -> Response:
         return self._service.call(request)
+
+    def submit(self, request: Request) -> Response:
+        return self._service.submit(request)
+
+    def accept_operation(self, request: Request) -> Response:
+        return self._service.accept_operation(request)
+
+    def execute_operation(self, operation_id: str) -> Response:
+        return self._service.execute_operation(operation_id)
+
+    def get_operation(self, operation_id: str) -> Response:
+        return self._service.get_operation(operation_id)

@@ -13,7 +13,7 @@ The in-process client and socket client implement the same client-port interface
 | Concern | Existing owner to retain behind service | Evidence in current source |
 |---|---|---|
 | Policy parsing/trust and effective policy | `policy.py`, `verifier.py` | trust/plan paths and policy validation |
-| State schema, transactions, request records and leases | `store.py` | schema-7 tables, ordered migration steps, `BEGIN IMMEDIATE`, request replay, lease fence |
+| State schema, transactions, request records and leases | `store.py` | schema-8 tables including durable operation records, ordered migration steps, `BEGIN IMMEDIATE`, request replay, lease fence |
 | Task/lane/dependency/candidate assembly and staging | `batches.py` | batch owner operations and ref coordination |
 | Git object/ref compare-and-swap | `gitops.py` | protected ref transactions |
 | Check plan, receipt assessment and verification | `verifier.py` | deterministic plan and receipt checks |

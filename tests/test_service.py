@@ -41,7 +41,8 @@ class AuthorityServiceTests(unittest.TestCase):
             result.data["supportedMethods"],
             ["capabilities.get", "policy.trust", "resource.list"],
         )
-        self.assertIn("durable_operations", result.data["deferredFeatures"])
+        self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
+        self.assertNotIn("durable_operations", result.data["deferredFeatures"])
         self.assertNotIn("provenance.baseline.set", result.data["supportedMethods"])
 
     def test_resource_list_reads_current_owner_state(self):

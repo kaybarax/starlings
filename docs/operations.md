@@ -4,6 +4,12 @@ Detailed semantics for the `starlings` commands. The [README](../README.md) carr
 
 The state directory is created with mode 0700 if absent and validated with the rules in [policy.md](policy.md). It holds `starlings.db` (SQLite, WAL, foreign keys, schema-version table, short `BEGIN IMMEDIATE` transactions), `mirrors/<sha256 of authority path>.git` (a bare coordinator mirror used for all object work) and `worktrees/<batch>/<task>` plus `worktrees/runs/<run>/<check>`.
 
+## In-process service operations
+
+The provisional in-process authority service stores an operation record before dispatching a supported mutation. `accept_operation` returns the durable handle; a client may reconnect through another client object and read it with `get_operation`, then ask the service to execute an accepted handle. The legacy `call` entry for `policy.trust` also records and executes through this same path, while read methods remain direct reads. The handle retains the canonical request digest, server-bound principal and cooperative mode generation, bounded progress, state, terminal result and evidence references. A successful trust operation links to its durable trusted-policy digest record. Request inputs are detached and checked as bounded finite JSON before acceptance. Owner outcomes, including failures, are persisted and returned with the original response shape plus separate handle metadata.
+
+An accepted operation is conditionally claimed once before owner dispatch. A handle left in `running` after a process interruption remains nonterminal and is marked as requiring reconciliation; it is never automatically replayed because an external effect may already have occurred. The current service does not provide client idempotency keys, structured API error catalogues, append-only audit records, background workers, socket/MCP/CLI transport parity, or external-effect reconciliation.
+
 ## Local assembly
 
 ```sh

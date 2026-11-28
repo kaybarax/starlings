@@ -5,11 +5,12 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 
 from . import migrations
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -98,7 +99,20 @@ CREATE TABLE IF NOT EXISTS authority_journal(
     id TEXT PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL, details TEXT NOT NULL,
     created REAL NOT NULL, updated REAL NOT NULL);
 """.format(tasks=TASKS.format(name="tasks"))
+# Keep this literal snapshot as the source of truth for validating historical
+# schema-6/7 databases. New schema objects belong in SCHEMA, not this snapshot.
+SCHEMA_V7 = SCHEMA
+SCHEMA = SCHEMA_V7 + """
+CREATE TABLE IF NOT EXISTS operations(
+    id TEXT PRIMARY KEY, method TEXT NOT NULL, principal_id TEXT NOT NULL,
+    service_mode TEXT NOT NULL CHECK(service_mode IN ('cooperative', 'enforced')),
+    mode_generation TEXT NOT NULL, request_digest TEXT NOT NULL, request_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('accepted', 'running', 'parked', 'succeeded', 'failed')),
+    phase TEXT NOT NULL, progress_json TEXT NOT NULL, terminal_json TEXT, evidence_json TEXT NOT NULL,
+    created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL CHECK(version > 0));
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
+SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -106,8 +120,9 @@ MIGRATION_NAMES = {
     4: "advance-schema-4-to-5",
     5: "complete-schema-6-tables",
     6: "create-migration-ledger",
+    7: "create-durable-operations",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-7"
+INITIAL_SCHEMA_NAME = "initialize-schema-8"
 
 
 class LeaseHeld(RuntimeError):
@@ -150,6 +165,13 @@ def _create_schema(connection):
             connection.execute(statement)
 
 
+def _create_schema_v7(connection):
+    """Apply the immutable schema-7-era additive definitions in old steps."""
+    for statement in SCHEMA_V7.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
 def _normalize_table_sql(statement):
     literals = []
 
@@ -165,11 +187,14 @@ def _normalize_table_sql(statement):
     return statement
 
 
-def _expected_current_tables(include_ledger):
+def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        _create_schema(connection)
-        if include_ledger:
+        source = SCHEMA_V7 if version <= 7 else SCHEMA
+        for statement in source.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        if version >= 7:
             connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
         return {
             row[0]: _normalize_table_sql(row[1])
@@ -180,7 +205,7 @@ def _expected_current_tables(include_ledger):
 
 
 def _validate_current_table_shape(connection, version):
-    expected = _expected_current_tables(include_ledger=version >= 7)
+    expected = _expected_current_tables(version)
     actual = {
         row[0]: _normalize_table_sql(row[1])
         for row in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -216,13 +241,23 @@ def _migration_step(connection, version, migration_start=None):
         connection.execute("INSERT INTO tasks_v3 SELECT * FROM tasks")
         connection.execute("DROP TABLE tasks")
         connection.execute("ALTER TABLE tasks_v3 RENAME TO tasks")
-        _create_schema(connection)
+        _create_schema_v7(connection)
     elif version == 6:
         connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
         start = version if migration_start is None else migration_start
         connection.executemany(
             "INSERT INTO schema_migrations(version, name) VALUES (?, ?)",
             [(target, MIGRATION_NAMES[target - 1]) for target in range(start + 1, version + 2)],
+        )
+    elif version == 7:
+        operation_ddl = next(
+            statement for statement in SCHEMA.split(";")
+            if statement.strip().startswith("CREATE TABLE IF NOT EXISTS operations")
+        )
+        connection.execute(operation_ddl)
+        connection.execute(
+            "INSERT INTO schema_migrations(version, name) VALUES (8, ?)",
+            (MIGRATION_NAMES[7],),
         )
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
@@ -241,9 +276,11 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES)
+            required.update(SCHEMA_TABLES if version >= 8 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
+        if version >= 8:
+            required.add("operations")
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
@@ -261,11 +298,20 @@ def _validate_database(connection, allow_new=False):
             versions = [entry["version"] for entry in entries]
             if not entries:
                 raise ValueError("state database migration ledger is empty")
-            initialized_directly = versions == [SCHEMA_VERSION] and entries[0]["name"] == INITIAL_SCHEMA_NAME
-            if not initialized_directly and versions != list(range(versions[0], SCHEMA_VERSION + 1)):
+            initialized_directly = versions == [version] and entries[0]["name"] == f"initialize-schema-{version}"
+            legacy_schema7_init = (
+                versions == list(range(7, version + 1))
+                and entries[0]["version"] == 7
+                and entries[0]["name"] == "initialize-schema-7"
+            )
+            if not initialized_directly and not legacy_schema7_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
-                entry["name"] != (INITIAL_SCHEMA_NAME if initialized_directly else MIGRATION_NAMES.get(entry["version"] - 1))
+                entry["name"] != (
+                    f"initialize-schema-{version}" if initialized_directly
+                    else "initialize-schema-7" if legacy_schema7_init and entry["version"] == 7
+                    else MIGRATION_NAMES.get(entry["version"] - 1)
+                )
                 for entry in entries
             ):
                 raise ValueError("state database migration ledger contains an unknown step")
@@ -317,6 +363,7 @@ def request_digest(value):
 class Store:
     def __init__(self, path, clock=None, _migration_hook=None):
         self.clock = clock or time.time
+        self._operation_lock = threading.RLock()
         database = str(path)
         self.connection = sqlite3.connect(database, timeout=30, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
@@ -398,14 +445,15 @@ class Store:
     @contextmanager
     def transaction(self):
         c = self.connection
-        c.execute("BEGIN IMMEDIATE")
-        try:
-            yield c
-        except BaseException:
-            c.execute("ROLLBACK")
-            raise
-        else:
-            c.execute("COMMIT")
+        with self._operation_lock:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                yield c
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+            else:
+                c.execute("COMMIT")
 
     def request(self, c, scope, key, value):
         digest = request_digest(value)
