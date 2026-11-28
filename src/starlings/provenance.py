@@ -880,7 +880,7 @@ def _verify_landed_trunk_edge(ctx, repository, authority, target_ref, previous, 
     selected = topology.managed_topology(policy)
     if selected is None or selected.topology != "trunk-only":
         raise ValueError("recorded release policy does not select trunk-only topology")
-    managed_target = selected.target if selected.target.startswith("refs/heads/") else f"refs/heads/{selected.target}"
+    managed_target = topology.managed_target_ref(policy)
     if target_ref != managed_target:
         raise ValueError("landed trunk promotion target differs from its recorded topology")
 
