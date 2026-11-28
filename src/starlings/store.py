@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -250,6 +250,37 @@ CREATE TRIGGER run_attempt_starts_no_delete BEFORE DELETE ON run_attempt_starts 
 CREATE TRIGGER run_attempt_outcomes_no_update BEFORE UPDATE ON run_attempt_outcomes BEGIN SELECT RAISE(ABORT, 'attempt outcomes are immutable'); END;
 CREATE TRIGGER run_attempt_outcomes_no_delete BEFORE DELETE ON run_attempt_outcomes BEGIN SELECT RAISE(ABORT, 'attempt outcomes are immutable'); END;
 """
+SCHEMA_V17 = SCHEMA
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS trunk_candidate_inputs(
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, window_id TEXT NOT NULL UNIQUE REFERENCES release_windows(id),
+    batch TEXT NOT NULL REFERENCES batches(name),
+    authority TEXT NOT NULL, target TEXT NOT NULL, base TEXT NOT NULL, record_json TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS trunk_candidates(
+    id TEXT PRIMARY KEY, inputs_id TEXT NOT NULL UNIQUE REFERENCES trunk_candidate_inputs(id),
+    window_id TEXT NOT NULL REFERENCES release_windows(id), authority TEXT NOT NULL, target TEXT NOT NULL,
+    base TEXT NOT NULL, candidate_id TEXT, candidate_ref TEXT, no_op INTEGER NOT NULL CHECK(no_op IN (0, 1)),
+    record_json TEXT NOT NULL, created REAL NOT NULL,
+    CHECK((no_op = 1 AND candidate_id IS NULL AND candidate_ref IS NULL) OR
+          (no_op = 0 AND candidate_id IS NOT NULL AND candidate_ref IS NOT NULL)));
+CREATE INDEX trunk_candidates_target ON trunk_candidates(authority, target, base, created);
+CREATE TRIGGER trunk_candidate_inputs_no_update BEFORE UPDATE ON trunk_candidate_inputs BEGIN SELECT RAISE(ABORT, 'trunk candidate inputs are immutable'); END;
+CREATE TRIGGER trunk_candidate_inputs_no_delete BEFORE DELETE ON trunk_candidate_inputs BEGIN SELECT RAISE(ABORT, 'trunk candidate inputs are immutable'); END;
+CREATE TRIGGER trunk_candidates_no_update BEFORE UPDATE ON trunk_candidates BEGIN SELECT RAISE(ABORT, 'trunk candidates are immutable'); END;
+CREATE TRIGGER trunk_candidates_no_delete BEFORE DELETE ON trunk_candidates BEGIN SELECT RAISE(ABORT, 'trunk candidates are immutable'); END;
+CREATE TABLE IF NOT EXISTS trunk_candidate_plan_bindings(
+    plan_id TEXT PRIMARY KEY REFERENCES plans(id), input_id TEXT NOT NULL REFERENCES trunk_candidate_inputs(id),
+    input_digest TEXT NOT NULL, candidate_id TEXT NOT NULL REFERENCES trunk_candidates(id),
+    candidate_digest TEXT NOT NULL, hashed_inputs_json TEXT NOT NULL, created REAL NOT NULL);
+CREATE TRIGGER trunk_candidate_plan_bindings_no_update BEFORE UPDATE ON trunk_candidate_plan_bindings BEGIN SELECT RAISE(ABORT, 'trunk candidate plan bindings are immutable'); END;
+CREATE TRIGGER trunk_candidate_plan_bindings_no_delete BEFORE DELETE ON trunk_candidate_plan_bindings BEGIN SELECT RAISE(ABORT, 'trunk candidate plan bindings are immutable'); END;
+CREATE TABLE IF NOT EXISTS trunk_candidate_failures(
+    id TEXT PRIMARY KEY, inputs_id TEXT NOT NULL UNIQUE REFERENCES trunk_candidate_inputs(id),
+    window_id TEXT NOT NULL REFERENCES release_windows(id), authority TEXT NOT NULL, target TEXT NOT NULL,
+    base TEXT NOT NULL, code TEXT NOT NULL CHECK(code='merge-conflict'), record_json TEXT NOT NULL, created REAL NOT NULL);
+CREATE TRIGGER trunk_candidate_failures_no_update BEFORE UPDATE ON trunk_candidate_failures BEGIN SELECT RAISE(ABORT, 'trunk candidate failures are immutable'); END;
+CREATE TRIGGER trunk_candidate_failures_no_delete BEFORE DELETE ON trunk_candidate_failures BEGIN SELECT RAISE(ABORT, 'trunk candidate failures are immutable'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
@@ -260,6 +291,7 @@ SCHEMA_TABLES_V13 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA
 SCHEMA_TABLES_V14 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V14))
 SCHEMA_TABLES_V15 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V15))
 SCHEMA_TABLES_V16 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V16))
+SCHEMA_TABLES_V17 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V17))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -277,8 +309,9 @@ MIGRATION_NAMES = {
     14: "add-approval-only-authorization-proofs",
     15: "add-test-weakening-authorization",
     16: "record-immutable-run-attempts",
+    17: "record-trunk-candidate-inputs-and-outputs",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-17"
+INITIAL_SCHEMA_NAME = "initialize-schema-18"
 
 
 class LeaseHeld(RuntimeError):
@@ -360,7 +393,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA_V17 if version == 17 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -442,6 +475,17 @@ def _validate_current_table_shape(connection, version):
             "run_attempt_starts_no_delete": "create trigger run_attempt_starts_no_delete before delete on run_attempt_starts begin select raise(abort, 'attempt starts are immutable'); end",
             "run_attempt_outcomes_no_update": "create trigger run_attempt_outcomes_no_update before update on run_attempt_outcomes begin select raise(abort, 'attempt outcomes are immutable'); end",
             "run_attempt_outcomes_no_delete": "create trigger run_attempt_outcomes_no_delete before delete on run_attempt_outcomes begin select raise(abort, 'attempt outcomes are immutable'); end",
+        })
+    if version >= 18:
+        allowed_triggers.update({
+            "trunk_candidate_inputs_no_update": "create trigger trunk_candidate_inputs_no_update before update on trunk_candidate_inputs begin select raise(abort, 'trunk candidate inputs are immutable'); end",
+            "trunk_candidate_inputs_no_delete": "create trigger trunk_candidate_inputs_no_delete before delete on trunk_candidate_inputs begin select raise(abort, 'trunk candidate inputs are immutable'); end",
+            "trunk_candidates_no_update": "create trigger trunk_candidates_no_update before update on trunk_candidates begin select raise(abort, 'trunk candidates are immutable'); end",
+            "trunk_candidates_no_delete": "create trigger trunk_candidates_no_delete before delete on trunk_candidates begin select raise(abort, 'trunk candidates are immutable'); end",
+            "trunk_candidate_plan_bindings_no_update": "create trigger trunk_candidate_plan_bindings_no_update before update on trunk_candidate_plan_bindings begin select raise(abort, 'trunk candidate plan bindings are immutable'); end",
+            "trunk_candidate_plan_bindings_no_delete": "create trigger trunk_candidate_plan_bindings_no_delete before delete on trunk_candidate_plan_bindings begin select raise(abort, 'trunk candidate plan bindings are immutable'); end",
+            "trunk_candidate_failures_no_update": "create trigger trunk_candidate_failures_no_update before update on trunk_candidate_failures begin select raise(abort, 'trunk candidate failures are immutable'); end",
+            "trunk_candidate_failures_no_delete": "create trigger trunk_candidate_failures_no_delete before delete on trunk_candidate_failures begin select raise(abort, 'trunk candidate failures are immutable'); end",
         })
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
@@ -580,6 +624,21 @@ def _migration_step(connection, version, migration_start=None):
             )):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (17, ?)", (MIGRATION_NAMES[16],))
+    elif version == 17:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith((
+                "CREATE TABLE IF NOT EXISTS trunk_candidate_inputs",
+                "CREATE TABLE IF NOT EXISTS trunk_candidates",
+                "CREATE TABLE IF NOT EXISTS trunk_candidate_plan_bindings",
+                "CREATE TABLE IF NOT EXISTS trunk_candidate_failures",
+                "CREATE INDEX trunk_candidates_target",
+                "CREATE TRIGGER trunk_candidate_",
+                "CREATE TRIGGER trunk_candidates_",
+                "CREATE TRIGGER trunk_candidate_plan_bindings_",
+                "CREATE TRIGGER trunk_candidate_failures_",
+            )):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (18, ?)", (MIGRATION_NAMES[17],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -597,7 +656,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 18 else SCHEMA_TABLES_V17 if version == 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -723,7 +782,12 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 16
                 and entries[0]["name"] == "initialize-schema-16"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema17_init = (
+                versions == list(range(17, version + 1))
+                and entries[0]["version"] == 17
+                and entries[0]["name"] == "initialize-schema-17"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and not legacy_schema17_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -738,6 +802,7 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-14" if legacy_schema14_init and entry["version"] == 14
                     else "initialize-schema-15" if legacy_schema15_init and entry["version"] == 15
                     else "initialize-schema-16" if legacy_schema16_init and entry["version"] == 16
+                    else "initialize-schema-17" if legacy_schema17_init and entry["version"] == 17
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries
