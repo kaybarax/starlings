@@ -530,13 +530,15 @@ def _trunk_ci_approval_rows(connection, plan_row, required, now):
 
 
 def _trunk_owner_fence(ctx, plan_row, expected_candidate, permit, lease, expected_proof, promotion_id,
-                       proof_kind, proof_id, *, phase, **facts):
+                       proof_kind, proof_id, service_fence=None, *, phase, **facts):
     from . import trunk_proof
 
     try:
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
             release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
+        if service_fence is not None:
+            service_fence(ctx, plan_row, expected_candidate, plan_row["target"])
         inputs, output, _, _ = _trunk_current_binding(ctx, plan_row, expected_candidate, permit, require_publish=True)
         expected = _trunk_proof_bytes(
             plan_row=plan_row, candidate=expected_candidate, inputs=inputs, output=output,
@@ -760,7 +762,7 @@ def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
                 release_permit=release_permit, target_lease=lease,
                 owner_fence=lambda phase, **facts: _trunk_owner_fence(
                     ctx, plan_row, candidate, release_permit, lease, proof, promotion_id,
-                    proof_kind, proof_id, phase=phase, **facts,
+                    proof_kind, proof_id, service_fence, phase=phase, **facts,
                 ),
             )
             result["provider"] = provider_result
