@@ -6592,6 +6592,12 @@
           "type": "boolean",
           "default": false,
           "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
+        },
+        "ownerLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional CLI trace label. It never selects the authenticated principal, lease owner, or release permit."
         }
       }
     },
