@@ -41,7 +41,7 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(result.data["serviceMode"], "cooperative")
         self.assertEqual(
             result.data["supportedMethods"],
-            ["approval.create", "approval.revoke", "candidate.stage", "capabilities.get", "history.accept_out_of_band", "policy.trust", "provenance.baseline.set", "release.enqueue", "resource.list"],
+            ["approval.create", "approval.revoke", "candidate.stage", "capabilities.get", "history.accept_out_of_band", "policy.trust", "provenance.baseline.set", "release.advance", "release.enqueue", "resource.list"],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
         self.assertNotIn("durable_operations", result.data["deferredFeatures"])
