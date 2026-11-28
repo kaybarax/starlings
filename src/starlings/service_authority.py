@@ -343,8 +343,12 @@ class _ServiceDispatchFence:
         if self.trunk:
             managed = policy_module.managed_topology(policy)
             current = _trunk_fence(self.service, self.trunk_batch)
+            branch = self.expected["targetRef"].removeprefix("refs/heads/")
+            progressed_expected = dict(self.expected)
+            progressed_expected["expectedLocalTargetObjectId"] = self.expected_local[branch]
+            progressed_expected["expectedUpstreamTargetObjectId"] = self.expected_upstream[branch]
             matches = (
-                current.ok and current.data == self.expected and managed is not None
+                current.ok and current.data == progressed_expected and managed is not None
                 and f"refs/heads/{managed.target}" == self.expected["targetRef"]
                 and local_heads == self.expected_local
                 and upstream_heads == self.expected_upstream

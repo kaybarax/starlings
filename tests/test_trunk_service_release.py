@@ -64,6 +64,17 @@ class TrunkServiceFenceTests(unittest.TestCase):
         with self.assertRaises(upstream.Failure):
             fence.local_write_succeeded("dev", expected["expectedLocalTargetObjectId"], "a" * 40)
 
+        managed_fence = service_authority._ServiceDispatchFence(
+            service, expected, trunk_batch="trunk-batch",
+        )
+        trusted = verifier.current_trust(service.context.store.connection, str(service.authority))
+        trusted_policy = verifier.trusted_policy(service.context, trusted["digest"])
+        base = managed_fence.expected_local["main"]
+        candidate = git(service.authority, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "verified owner CAS")
+        git(service.authority, "update-ref", "refs/heads/main", candidate, base)
+        managed_fence.local_write_succeeded("main", base, candidate)
+        managed_fence(trusted_policy, {"main": candidate}, {"main": expected["expectedUpstreamTargetObjectId"]})
+
     def test_selector_rejects_unknown_or_foreign_batches_and_closed_fence_union(self):
         _mirror, _context, service = self.make()
         for args in ({"trunkBatch": "missing"}, {"trunkBatch": "x" * 129}, {"trunkBatch": "trunk-batch", "targetRef": "refs/heads/dev"}):
