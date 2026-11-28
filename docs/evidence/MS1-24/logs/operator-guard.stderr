@@ -1,0 +1,7 @@
+test_no_private_terms_in_tracked_files (test_no_private_terms.PrivateTermsTests.test_no_private_terms_in_tracked_files) ... ok
+test_denylist_loaded_and_clean_in_current_checkout (test_no_private_terms.PrivateTermsTests.test_denylist_loaded_and_clean_in_current_checkout) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.128s
+
+OK
