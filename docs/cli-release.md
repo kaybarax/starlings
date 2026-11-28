@@ -19,5 +19,12 @@ known owner failure carries its original status, code, message and optional
 data in the immutable artifact. The service terminal error stays bounded and
 sanitized; unknown owner exceptions remain parked for reconciliation.
 
+Before reading a terminal artifact, the adapter also requires the matching
+durable release.execute operation handle for the submitted idempotency key.
+The terminal handle, artifact reference and payload must identify the same
+operation, and the owner failure status must match the artifact status. A
+missing or inconsistent handle leaves the outcome parked instead of
+substituting an earlier result from the same authority.
+
 The adapter does not open the Store, call release owners, or fall back to a
 direct-owner path when trusted startup or the ClientPort method is unavailable.

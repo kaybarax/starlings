@@ -14,7 +14,7 @@ import secrets
 from collections.abc import Mapping
 
 from . import batches, cli_client
-from .service import Request
+from .service import Request, Response
 
 
 def _operation_key():
@@ -102,6 +102,65 @@ def _read_release_result(client, reference):
     return payload
 
 
+def _release_handle(response, request):
+    """Require the operation receipt to bind this submitted request."""
+    handle = _plain(response.operation_handle)
+    if (type(handle) is not dict
+            or type(handle.get("id")) is not str or not handle["id"]
+            or len(handle["id"]) > 256
+            or handle.get("method") != "release.execute"
+            or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("state") not in {"accepted", "running", "parked", "succeeded", "failed"}):
+        return None
+    return handle
+
+
+def _terminal_artifact_reference(response, handle):
+    """Cross-check service response against its exact durable terminal record."""
+    state = handle["state"]
+    outcome = handle.get("terminalOutcome")
+    if state not in {"succeeded", "failed"} or type(outcome) is not dict:
+        return None
+    if outcome.get("ok") is not response.ok:
+        return None
+    if response.ok:
+        if state != "succeeded" or set(outcome) != {"ok", "data"} or type(outcome.get("data")) is not dict:
+            return None
+        response_data = _plain(response.data)
+        reference = outcome["data"].get("resultArtifact")
+        if (type(response_data) is not dict or response_data != outcome["data"]
+                or type(reference) is not dict):
+            return None
+        return reference
+    if state != "failed" or set(outcome) != {"ok", "error"} or type(outcome.get("error")) is not dict:
+        return None
+    terminal_error = outcome["error"]
+    response_error = response.error
+    if (response_error is None or terminal_error.get("code") != response_error.code):
+        return None
+    terminal_details = terminal_error.get("details")
+    response_details = _plain(response_error.details) or {}
+    if type(terminal_details) is not dict or terminal_details != response_details:
+        return None
+    reference = terminal_details.get("resultArtifact")
+    return reference if type(reference) is dict else None
+
+
+def _typed_owner_failure(payload):
+    """Restore one service-captured owner failure without status inference."""
+    status = payload["status"]
+    api_error = payload["error"]
+    owner = payload["ownerError"]
+    if status == "ok":
+        if api_error is not None or owner is not None:
+            raise batches.Failure("parked", "artifact_invalid_content", "The release result could not be verified.")
+        return None
+    if (status not in batches.EXIT or status == "ok" or api_error is None
+            or owner is None or owner["status"] != status):
+        raise batches.Failure("parked", "artifact_invalid_content", "The release result could not be verified.")
+    return batches.Failure(status, owner["code"], owner["message"], owner.get("data"))
+
+
 def execute(client, args, *, interrupt=None):
     """Submit one fenced release.execute request and project its full result."""
     fence = cli_client._response_data(client.call(Request("authority.fence.get", {})))
@@ -118,27 +177,40 @@ def execute(client, args, *, interrupt=None):
         arguments["ownerLabel"] = args.owner
     request = Request("release.execute", arguments, fence, _operation_key())
     response = client.submit(request, interrupt=interrupt)
-    handle = response.operation_handle
-    if response.ok and handle and handle.get("state") in {"accepted", "running", "parked"}:
-        return "pending", {"operation_handle": _plain(handle)}
+    handle = _release_handle(response, request)
+    if response.ok and handle is not None and handle["state"] in {"accepted", "running", "parked"}:
+        pending_data = _plain(response.data)
+        if (handle.get("terminalOutcome") is not None
+                or type(pending_data) is dict and pending_data.get("resultArtifact") is not None):
+            raise batches.Failure("parked", "operation_handle_invalid", "The release operation outcome could not be verified.")
+        return "pending", {"operation_handle": handle}
 
     # A result artifact may accompany either terminal owner success or a known
     # owner failure. Its contents are authority-scoped and digest-checked.
     error_details = _plain(response.error.details) if response.error is not None else {}
     error_details = error_details or {}
-    reference = error_details.pop("resultArtifact", None)
+    supplied_reference = error_details.pop("resultArtifact", None)
+    reference = _terminal_artifact_reference(response, handle) if handle is not None else None
+    if supplied_reference is not None or (response.data and response.data.get("resultArtifact") is not None):
+        if handle is None or reference is None:
+            raise batches.Failure("parked", "operation_handle_invalid", "The release operation outcome could not be verified.")
     if response.ok:
         data = dict(response.data or {})
-        reference = data.pop("resultArtifact", reference)
+        response_reference = data.pop("resultArtifact", None)
+        if response_reference != reference:
+            raise batches.Failure("parked", "operation_handle_invalid", "The release operation outcome could not be verified.")
         if reference is None:
             cli_client._raise_response(response)
         payload = _read_release_result(client, reference)
-        if handle and payload["operationId"] != handle.get("id"):
+        if (payload["operationId"] != handle["id"]
+                or reference.get("resourceId") != handle["id"]
+                or handle.get("method") != payload["method"]):
             raise batches.Failure("parked", "artifact_invalid_content", "The release result could not be verified.")
         if (payload["error"] is not None or payload["ownerError"] is not None
                 or payload["status"] != "ok"):
             # The service's terminal error and full owner artifact disagreed.
             raise batches.Failure("parked", "artifact_invalid_content", "The release result could not be verified.")
+        _typed_owner_failure(payload)
         status, result = payload["status"], payload["result"]
         if status == "ok" and result is not None:
             return status, result
@@ -146,15 +218,15 @@ def execute(client, args, *, interrupt=None):
 
     if reference is not None:
         payload = _read_release_result(client, reference)
-        owner_error = payload["error"]
-        owner = payload["ownerError"]
-        if handle and payload["operationId"] != handle.get("id"):
+        if (payload["operationId"] != handle["id"]
+                or reference.get("resourceId") != handle["id"]
+                or handle.get("method") != payload["method"]):
             raise batches.Failure("parked", "artifact_invalid_content", "The release result could not be verified.")
-        if (owner_error is not None and type(owner) is dict
-                and set(owner) in ({"status", "code", "message"}, {"status", "code", "message", "data"})
-                and owner.get("status") in batches.EXIT
-                and type(owner.get("code")) is str and type(owner.get("message")) is str):
-            raise batches.Failure(owner["status"], owner["code"], owner["message"], owner.get("data"))
+        owner_failure = _typed_owner_failure(payload)
+        if owner_failure is not None:
+            raise owner_failure
+    if response.error is not None and response.operation_handle is not None and handle is None:
+        cli_client._raise_response(Response(False, error=response.error))
     cli_client._raise_response(response)
 
 
