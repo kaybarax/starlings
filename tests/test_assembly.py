@@ -540,6 +540,18 @@ class AssemblyTests(unittest.TestCase):
         code, result = call("batch", "prepare", "b1", "--lanes", "ledger", "--authority", str(f.authority), "--state-dir", str(f.state))
         self.assertEqual((code, result["status"], result["data"]["base"]), (0, "ok", f.head("dev")))
         self.assertEqual(call("batch", "prepare", "b1", "--lanes", "ledger,reports", "--authority", str(f.authority), "--state-dir", str(f.state))[0], 3)
+        # This CLI stage uses the private local service adapter. Give the
+        # fictional fixture an explicit cooperative role record instead of
+        # relying on the restricted schema-1 compatibility role.
+        service_record = f.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(f.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "assembly-cli-exit-statuses-v1",
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         self.assertEqual(call("stage", "b1", "--lanes", "ledger", "--state-dir", str(f.state))[0], 5)
         with patch.dict("os.environ", {"STARLINGS_STATE_DIR": str(f.state)}):
             code, result = call("status", "b1")
