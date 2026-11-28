@@ -200,7 +200,10 @@ class AuthorityContractTests(unittest.TestCase):
     def test_candidate_and_independent_approval_arguments_bind_exactly(self):
         defs = self.api["$defs"]
         self.assertNotIn("candidateId", defs["candidate_stage"]["required"])
-        self.assertTrue({"expectedRef", "expectedHead", "laneIds"}.issubset(defs["candidate_stage"]["required"]))
+        self.assertEqual(set(defs["candidate_stage"]["required"]), {"batch", "laneIds"})
+        candidate_stage = next(item for item in self.api["oneOf"] if item.get("properties", {}).get("method", {}).get("const") == "candidate.stage")
+        self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(candidate_stage["properties"]["params"]["properties"]["expected"]["required"]))
+        self.assertEqual(set(defs["release_enqueue"]["required"]), {"batch", "laneId", "assignmentId"})
         self.assertIn("candidateId", defs["candidate_refresh"]["required"])
         self.assertTrue({"principalId", "operation", "candidateId", "expectedRef", "expectedObjectId", "fenceVersion", "expiresAt"}.issubset(defs["delegationMint"]["required"]))
         approval = defs["independentApproval"]

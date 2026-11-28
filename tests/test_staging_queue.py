@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import audit, batches, release_windows, staging_queue
+from starlings import audit, batches, provenance, release_windows, staging_queue
 from starlings.audit import AuditFailure
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from starlings.store import LeaseHeld
@@ -110,6 +110,48 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(executed.operation_handle["phase"], "release-window-queued")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
 
+    def test_owner_read_seam_returns_durable_queue_in_created_then_id_order(self):
+        self.open_window("window-ordering")
+        self.context.store.clock = lambda: 1234.0
+        client = self.service()
+        first = client.accept_operation(self.stage_request(key="queue-stage-order-a", lanes=["lane-a"]))
+        second = client.accept_operation(self.stage_request(key="queue-stage-order-b", lanes=["lane-b"]))
+        self.assertTrue(first.ok and second.ok)
+        entries = staging_queue.queued_for_drain(self.context.store, str(self.fixture.authority))
+        self.assertEqual([entry["operationId"] for entry in entries], sorted(
+            [first.data["operation"]["id"], second.data["operation"]["id"]],
+        ))
+        self.assertEqual([entry["queueOrder"]["created"] for entry in entries], [1234.0, 1234.0])
+        self.assertEqual({entry["snapshot"]["selectedLanes"][0]["id"] for entry in entries}, {"lane-a", "lane-b"})
+
+    def test_private_snapshot_projection_holds_for_every_operation_phase(self):
+        self.open_window()
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-projection"))
+        operation_id = accepted.data["operation"]["id"]
+        original = self.context.store.connection.execute(
+            "SELECT progress_json FROM operations WHERE id = ?", (operation_id,),
+        ).fetchone()["progress_json"]
+        for state, phase in (
+            ("accepted", "accepted"), ("running", "owner-dispatch"),
+            ("parked", "reconciliation-required"), ("failed", "failed"),
+            ("succeeded", "succeeded"),
+        ):
+            with self.subTest(state=state):
+                with self.context.store.transaction() as connection:
+                    connection.execute(
+                        "UPDATE operations SET state = ?, phase = ?, progress_json = ? WHERE id = ?",
+                        (state, phase, original, operation_id),
+                    )
+                handle = client.get_operation(operation_id).data
+                rendered = json.dumps(handle)
+                self.assertNotIn("policy", rendered)
+                self.assertNotIn("mirror", rendered)
+                self.assertNotIn(str(self.fixture.authority), rendered)
+                queue = next(item["stageQueue"] for item in handle["progress"] if "stageQueue" in item)
+                self.assertEqual(len(queue["snapshotDigest"]), 64)
+                self.assertEqual(queue["batch"], "queue-batch")
+
     def test_same_key_changed_request_conflicts_and_audit_failure_leaves_no_queue(self):
         self.open_window()
         client = self.service()
@@ -136,6 +178,16 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(response.data["value"]["batch"], "queue-batch")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
 
+    def test_close_winning_before_stage_admission_keeps_direct_path_single(self):
+        window = self.open_window("window-close-wins")
+        self.close_window(window, "window-close-wins")
+        response = self.service().submit(self.stage_request(key="queue-stage-close-wins"))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.operation_handle["state"], "succeeded")
+        self.assertNotEqual(response.operation_handle["phase"], "release-window-queued")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+
     def test_window_opened_after_acceptance_moves_operation_to_queue_before_running(self):
         client = self.service()
         accepted = client.accept_operation(self.stage_request(key="queue-stage-window-race"))
@@ -147,6 +199,38 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(result.operation_handle["phase"], "release-window-queued")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
         self.close_window(window, "window-before-dispatch")
+
+    def test_resource_version_is_selected_baseline_version_with_exact_head_cas(self):
+        provenance.set_active_baseline(
+            self.context.store, self.fixture.authority, str(self.fixture.authority),
+            self.target, self.head, expected_version=0, expected_record_id=None,
+        )
+        window = self.open_window("window-baseline-version")
+        request = Request(
+            "candidate.stage", {"batch": "queue-batch", "laneIds": ["lane-a"]},
+            {"resourceVersion": 1, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-stage-baseline-v1",
+        )
+        queued = self.service().accept_operation(request)
+        self.assertTrue(queued.ok, queued.error)
+        private = staging_queue.snapshot_for_operation(self.context.store, queued.data["operation"]["id"])
+        self.assertEqual(private["snapshot"]["target"]["resourceVersion"], 1)
+        self.assertIsNotNone(private["snapshot"]["target"]["baselineRecordId"])
+        stale_version = self.service().accept_operation(Request(
+            "candidate.stage", {"batch": "queue-batch", "laneIds": ["lane-a"]},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-stage-baseline-stale-version",
+        ))
+        self.assertFalse(stale_version.ok)
+        self.assertEqual(stale_version.error.code, "stale_candidate")
+        stale_head = self.service().accept_operation(Request(
+            "candidate.stage", {"batch": "queue-batch", "laneIds": ["lane-a"]},
+            {"resourceVersion": 1, "expectedRef": self.target, "expectedObjectId": "0" * 40},
+            "queue-stage-baseline-stale-head",
+        ))
+        self.assertFalse(stale_head.ok)
+        self.assertEqual(stale_head.error.code, "stale_candidate")
+        self.close_window(window, "window-baseline-version")
 
     def test_real_target_lease_closes_window_open_race_before_owner_stage(self):
         client = self.service()
@@ -291,6 +375,19 @@ class StagingQueueTests(unittest.TestCase):
         self.assertFalse(response.ok)
         self.assertEqual(response.error.code, "policy_denied")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    def test_legacy_direct_stage_is_blocked_by_closed_window_backlog(self):
+        window = self.open_window("window-legacy-backlog")
+        queued = self.service().accept_operation(self.stage_request(key="queue-stage-legacy-backlog"))
+        self.assertTrue(queued.ok)
+        self.close_window(window, "window-legacy-backlog")
+        with self.assertRaises(batches.Failure) as error:
+            batches.stage(self.context, "queue-batch", ["lane-a"], owner="legacy-direct-stage")
+        self.assertEqual(error.exception.code, "release-window-active")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertIsNone(self.context.store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone())
 
     def test_store_scoped_lease_acquisition_preserves_collision_expiry_and_rollback(self):
         now = [100.0]

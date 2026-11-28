@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import secrets
 
 from . import gitops, provenance, release_windows
 from .store import LeaseHeld
@@ -167,6 +166,7 @@ def _stage_snapshot(store, connection, *, batch, lane_ids, authority, expected,
         "resolutions": resolutions,
         "stageResolutionRefs": stage_resolutions,
         "gate": json.loads(batch_row["policy"]).get("gates", {}).get("staging"),
+        "trustedPolicy": dict(trust) if trust is not None else None,
         "target": {"ref": target, "head": expected["expectedObjectId"],
                    "observedHead": gitops.ref_value(authority, target),
                    "resourceVersion": expected["resourceVersion"],
@@ -255,7 +255,6 @@ def acceptance_metadata(store, connection, request, operation_id, created,
     batch_row = _batch_row(connection, batch)
     if batch_row is None:
         raise ValueError("stage queue batch does not exist")
-    target = f"refs/heads/{batch_row['staging']}"
     active = release_windows.active_for_authority(store, authority)
     older = _queued_for_authority(connection, authority)
     if active is None and not older and not queue_only:
