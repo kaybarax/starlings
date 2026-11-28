@@ -1,0 +1,16 @@
+test_blocked_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id (test_verifier.ProtectedBindingTests.test_blocked_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id) ... ok
+test_opaque_schema_plan_ids_keep_the_pre_ms1_23_inputs_recipe (test_verifier.ProtectedBindingTests.test_opaque_schema_plan_ids_keep_the_pre_ms1_23_inputs_recipe) ... ok
+test_plan_refuses_candidate_binding_addition_alteration_and_removal (test_verifier.ProtectedBindingTests.test_plan_refuses_candidate_binding_addition_alteration_and_removal) ... ok
+test_plan_refuses_noninteger_and_incompatible_binding_schemas_without_recording_plan (test_verifier.ProtectedBindingTests.test_plan_refuses_noninteger_and_incompatible_binding_schemas_without_recording_plan) ... ok
+test_cancel_and_interrupt_never_sign (test_verifier.RunTests.test_cancel_and_interrupt_never_sign) ... ok
+test_failing_and_missing_artifact (test_verifier.RunTests.test_failing_and_missing_artifact) ... ok
+test_receipt_reuse_force_fresh_tamper_and_staleness (test_verifier.RunTests.test_receipt_reuse_force_fresh_tamper_and_staleness) ... ok
+test_same_plan_blocked_and_admission_serialized (test_verifier.RunTests.test_same_plan_blocked_and_admission_serialized) ... ok
+test_sigterm_to_cli_runner_cancels (test_verifier.RunTests.test_sigterm_to_cli_runner_cancels) ... ok
+test_timeout_reaps_process_tree (test_verifier.RunTests.test_timeout_reaps_process_tree) ... ok
+test_unreaped_group_leaves_leases_and_does_not_sign (test_verifier.RunTests.test_unreaped_group_leaves_leases_and_does_not_sign) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 21.820s
+
+OK
