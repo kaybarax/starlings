@@ -203,8 +203,8 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 11)
             self.assertEqual(tuple(connection.execute("SELECT id, record FROM audit_events WHERE id = 'audit-old'").fetchone()), ("audit-old", "{}"))
             self.assertEqual(
-                tuple(connection.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()[-1]),
-                (11, "add-release-windows-and-provenance"),
+                [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
+                [(10, "initialize-schema-10"), (11, "add-release-windows-and-provenance")],
             )
             connection.execute(
                 "INSERT INTO provenance_baselines(record_id, authority, target_ref, baseline_head, record_json, created) VALUES ('base-1', 'authority', 'refs/heads/main', 'head-a', '{}', 1)"
