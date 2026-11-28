@@ -3602,6 +3602,76 @@
           "const": "urn:starlings:authority-api:1"
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "release_window.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ReleaseWindowQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "release_window.active.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ActiveReleaseWindowQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
     }
   ],
   "$defs": {
@@ -7833,6 +7903,176 @@
           }
         }
       ]
+    },
+    "ReleaseWindowQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "windowId"
+      ],
+      "properties": {
+        "windowId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ActiveReleaseWindowQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "type": "string",
+          "pattern": "^refs/heads/[^\\s]+$"
+        }
+      }
+    },
+    "OperationInspection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "method",
+        "principalId",
+        "serviceMode",
+        "modeGeneration",
+        "requestDigest",
+        "state",
+        "phase",
+        "progress",
+        "terminalOutcome",
+        "reconciliationRequired",
+        "created",
+        "updated"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "modeGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requestDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "phase": {
+          "type": "string",
+          "minLength": 1
+        },
+        "progress": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "terminalOutcome": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "reconciliationRequired": {
+          "type": "boolean"
+        },
+        "created": {
+          "type": "number",
+          "minimum": 0
+        },
+        "updated": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "ReleaseWindowInspection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "target",
+        "operationId",
+        "state",
+        "outcome",
+        "version",
+        "opened",
+        "updated",
+        "closed"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^refs/heads/[^\\s]+$"
+        },
+        "operationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "open",
+            "parked",
+            "closing",
+            "closed",
+            "ambiguous"
+          ]
+        },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "success",
+            "failure",
+            "reconciled",
+            null
+          ]
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "opened": {
+          "type": "number",
+          "minimum": 0
+        },
+        "updated": {
+          "type": "number",
+          "minimum": 0
+        },
+        "closed": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
     }
   },
   "readOnlyMethods": [
@@ -7911,6 +8151,14 @@
     {
       "method": "release.get",
       "paramsSchema": "ResourceQuery"
+    },
+    {
+      "method": "release_window.active.get",
+      "paramsSchema": "ActiveReleaseWindowQuery"
+    },
+    {
+      "method": "release_window.get",
+      "paramsSchema": "ReleaseWindowQuery"
     },
     {
       "method": "resource.list",
