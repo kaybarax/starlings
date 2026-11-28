@@ -129,7 +129,7 @@ def _guard_trunk_provenance(ctx, authority, target, head):
     """Require recorded trunk history and no unresolved landing before refresh."""
     target_ref = f"refs/heads/{target}"
     pending = ctx.store.connection.execute(
-        "SELECT id FROM promotions WHERE repository=? AND target=? AND state='intent' ORDER BY created LIMIT 1",
+        "SELECT id FROM promotions WHERE repository=? AND target=? AND state IN ('intent', 'ambiguous') ORDER BY created LIMIT 1",
         (str(authority), target_ref),
     ).fetchone()
     if pending is not None:
