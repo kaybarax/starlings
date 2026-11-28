@@ -10,12 +10,15 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fixtures import Fixture, environment, git
 from starlings import audit, batches, gitops, release_windows, signer, verifier
 from starlings.policy import preset, render
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
+from starlings.cli_service_bootstrap import local_inspection_client
+from test_cooperative_bootstrap import rewind_current_store_to_raw_schema6
 
 
 class CliInspectionTests(unittest.TestCase):
@@ -142,6 +145,20 @@ class CliInspectionTests(unittest.TestCase):
         self.assertEqual(result.stderr, "", result.stderr)
         return result.returncode, json.loads(result.stdout)
 
+    def _assert_role_free_inspection_client(self, client):
+        service = client._service
+        self.assertEqual(service.authority_context.roles, frozenset())
+        for method in ("promotion.promote", "recovery.reconcile"):
+            _, denial = service._authorize(method, Request(method, {}))
+            self.assertIsNotNone(denial, method)
+            self.assertEqual(denial.code, "policy_denied", method)
+        decision, denial = service._authorize("role.grant", Request("role.grant", {}))
+        self.assertIsNone(denial)
+        self.assertEqual(decision, "not_enforced_cooperative")
+        response = client.call(Request("role.grant", {}))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "unsupported")
+
     def state_snapshot(self):
         with self.fixture.context() as context:
             return self._domain_snapshot(context)
@@ -156,7 +173,17 @@ class CliInspectionTests(unittest.TestCase):
         config_state = (config.exists(), config.read_bytes() if config.exists() else None,
                         config.stat().st_mode if config.exists() else None,
                         config.stat().st_mtime_ns if config.exists() else None)
-        return counts, config_state, git(self.fixture.authority, "show-ref")
+        lock = self.fixture.state / ".starlings-cooperative-bootstrap.lock"
+        lock_state = (lock.exists(), lock.read_bytes() if lock.exists() else None,
+                      lock.stat().st_mode if lock.exists() else None,
+                      lock.stat().st_mtime_ns if lock.exists() else None)
+        schema_state = (
+            context.store.connection.execute("SELECT version FROM schema_version").fetchone()[0],
+            tuple((row[0], row[1]) for row in context.store.connection.execute(
+                "SELECT version,name FROM schema_migrations ORDER BY version",
+            )),
+        )
+        return counts, config_state, lock_state, schema_state, git(self.fixture.authority, "show-ref")
 
     def _window(self, identifier, target, *, foreign=False, close=False, parked=False):
         authority = str(self.fixture.root / "foreign-authority.git") if foreign else str(self.fixture.authority)
@@ -526,7 +553,95 @@ class CliInspectionTests(unittest.TestCase):
         self.assertEqual(code, 2, result)
         self.assertEqual(result["error"]["code"], "not_found")
 
+        # The fixture carries an explicit schema-1 cooperative record. Its
+        # public read path must still yield no coordinator/staging capability.
+        args = SimpleNamespace(
+            state_dir=self.fixture.state, directory=self.fixture.project,
+            resource_kind="release-window", window_id=active_id,
+            active=False, target=None,
+        )
+        with local_inspection_client(args) as client:
+            self._assert_role_free_inspection_client(client)
+
         self.assertEqual(self.state_snapshot(), before_state)
+
+    def test_unactivated_schema2_inspection_is_read_only_and_role_free(self):
+        window_id = self._window("unactivated-schema2", "refs/heads/unactivated-schema2")
+        config = {
+            "schema": 2,
+            "authority": str(self.fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "inspection-unactivated-v2",
+            "cooperativeRoles": ["policy_role", "coordinator", "staging"],
+        }
+        path = self.fixture.state / "starlings-service.json"
+        path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+        before = self.state_snapshot()
+        code, result = self.cli("inspect", "release-window", "--id", window_id)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["data"]["resource"]["id"], window_id)
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse((self.fixture.state / ".starlings-cooperative-bootstrap.lock").exists())
+        args = SimpleNamespace(
+            state_dir=self.fixture.state, directory=self.fixture.project,
+            resource_kind="release-window", window_id=window_id,
+            active=False, target=None,
+        )
+        with local_inspection_client(args) as client:
+            self._assert_role_free_inspection_client(client)
+
+    def test_migrated_legacy_inspection_uses_stored_window_without_bridge(self):
+        self._window("discard-before-legacy", "refs/heads/discard-before-legacy")
+        rewind_current_store_to_raw_schema6(self.fixture)
+        with self.fixture.context():
+            pass
+        config = self.fixture.state / "starlings-service.json"
+        config.unlink()
+        window_id = self._window("legacy-inspection", "refs/heads/legacy-inspection")
+        before = self.state_snapshot()
+
+        code, result = self.cli("inspect", "release-window", "--id", window_id)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["data"]["resource"]["id"], window_id)
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(config.exists())
+        self.assertFalse((self.fixture.state / ".starlings-cooperative-bootstrap.lock").exists())
+        args = SimpleNamespace(
+            state_dir=self.fixture.state, directory=self.fixture.project,
+            resource_kind="release-window", window_id=window_id,
+            active=False, target=None,
+        )
+        with local_inspection_client(args) as client:
+            self._assert_role_free_inspection_client(client)
+
+    def test_legacy_inspection_fails_closed_when_authority_selection_is_ambiguous(self):
+        self._window("discard-before-legacy-ambiguous", "refs/heads/discard-before-legacy-ambiguous")
+        rewind_current_store_to_raw_schema6(self.fixture)
+        with self.fixture.context():
+            pass
+        config = self.fixture.state / "starlings-service.json"
+        config.unlink()
+        self._window("legacy-local", "refs/heads/legacy-local")
+        self._window("legacy-foreign", "refs/heads/legacy-foreign", foreign=True)
+        before = self.state_snapshot()
+
+        code, result = self.cli("inspect", "release-window", "--active")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["error"]["code"], "service_configuration")
+        self.assertEqual(self.state_snapshot(), before)
+        self.assertFalse(config.exists())
+        self.assertFalse((self.fixture.state / ".starlings-cooperative-bootstrap.lock").exists())
+
+        code, missing = self.cli("inspect", "release-window", "--id", "window_missing")
+        self.assertEqual(code, 2, missing)
+        self.assertEqual(missing["error"]["code"], "service_configuration")
+        self.assertEqual(self.state_snapshot(), before)
+        with self.fixture.context() as context:
+            grants = [json.loads(row[0]) for row in context.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            )]
+        self.assertEqual(sum(record.get("method") == "role.grant" for record in grants), 0)
 
     def test_public_operation_inspection_covers_queued_terminal_and_running_rows(self):
         code, planned = self.cli("plan", "b1", "--gate", "staging")
@@ -681,6 +796,8 @@ class CliInspectionTests(unittest.TestCase):
         after_config_unlink = self.state_snapshot()
         self.assertEqual(after_config_unlink[0], before_state[0])
         self.assertEqual(after_config_unlink[2], before_state[2])
+        self.assertEqual(after_config_unlink[3], before_state[3])
+        self.assertEqual(after_config_unlink[4], before_state[4])
         config.write_text(json.dumps({
             "schema": 1, "authority": str(self.fixture.authority),
             "deploymentMode": "enforced", "modeGeneration": "enforced-v1",

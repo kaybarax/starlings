@@ -121,10 +121,11 @@ def initialize_tool_owned_service(driver):
     git(driver.project, "push", "--quiet", str(authority), "HEAD:refs/heads/dev", "HEAD:refs/heads/main")
 
     record = {
-        "schema": 1,
+        "schema": 2,
         "authority": str(authority),
         "deploymentMode": "cooperative",
         "modeGeneration": "tool-owned-driver-v1",
+        "cooperativeRoles": ["coordinator", "policy_role", "staging"],
     }
     raw = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
