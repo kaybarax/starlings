@@ -27,8 +27,9 @@ import sqlite3
 import stat
 import sys
 
-from . import gitops
+from . import gitops, topology
 from .batches import Failure, check_object, default_owner, invalid
+from .policy import validate as validate_policy
 from .store import LeaseHeld, LeaseLost, RequestConflict
 from .verifier import authority_path, current_trust, trusted_policy
 
@@ -104,13 +105,15 @@ def protected_refs(ctx, authority):
     trusted = current_trust(c, str(authority))
     if trusted is not None:
         policy = trusted_policy(ctx, trusted["digest"])
-        return sorted({"refs/heads/" + policy["staging"], "refs/heads/" + policy["release"]})
-    branches = set()
-    for row in c.execute("SELECT staging, release FROM batches WHERE authority = ?", (str(authority),)).fetchall():
-        branches.update(("refs/heads/" + row["staging"], "refs/heads/" + row["release"]))
-    if not branches:
-        raise invalid(f"no trusted policy or batch records name staging and release branches for {authority}; trust a policy or prepare a batch before protecting it")
-    return sorted(branches)
+        return sorted("refs/heads/" + branch for branch in topology.effective_targets(policy))
+    targets = set()
+    for row in c.execute("SELECT policy FROM batches WHERE authority = ?", (str(authority),)).fetchall():
+        policy = json.loads(row["policy"])
+        validate_policy(policy)
+        targets.update(topology.effective_targets(policy))
+    if not targets:
+        raise invalid(f"no trusted policy or batch records name protected targets for {authority}; trust a policy or prepare a batch before protecting it")
+    return sorted("refs/heads/" + target for target in targets)
 
 
 def protect(ctx, authority, owner=None, seconds=600):
