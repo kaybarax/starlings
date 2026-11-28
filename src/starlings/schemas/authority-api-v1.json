@@ -8186,33 +8186,7 @@
               "type": "string"
             },
             "expected": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "resourceVersion",
-                "expectedRef",
-                "expectedObjectId",
-                "expectedBaselineRecordId"
-              ],
-              "properties": {
-                "resourceVersion": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "expectedRef": {
-                  "type": "string"
-                },
-                "expectedObjectId": {
-                  "type": "string",
-                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
-                },
-                "expectedBaselineRecordId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              }
+              "$ref": "#/$defs/ExpectedBaselineFence"
             }
           }
         },
