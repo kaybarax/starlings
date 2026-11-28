@@ -299,8 +299,13 @@ class ServiceArtifactApiTests(unittest.TestCase):
         enforced_service.authority_context = AuthorityContext(_mode("enforced"), principal_id="enforced", roles=frozenset())
         enforced_service.authority = str(fixture.authority)
         enforced = InProcessClient(enforced_service)
-        with patch("starlings.service_artifacts.ArtifactStore", side_effect=AssertionError("artifact storage opened")) as store:
-            denied = enforced.call(Request("artifact.read", {"reference": reference}))
-        self.assertFalse(denied.ok)
-        self.assertEqual(denied.error.code, "policy_denied")
-        store.assert_not_called()
+        references = [reference, {**reference, "kind": "recovery.result", "resourceId": "b1"}]
+        for candidate in references:
+            with self.subTest(kind=candidate["kind"]):
+                with patch("starlings.service_artifacts.ArtifactStore", side_effect=AssertionError("artifact storage opened")) as store, \
+                        patch("starlings.service_artifacts._service_owns_resource", side_effect=AssertionError("owner lookup ran")) as owns:
+                    denied = enforced.call(Request("artifact.read", {"reference": candidate}))
+                self.assertFalse(denied.ok)
+                self.assertEqual(denied.error.code, "policy_denied")
+                store.assert_not_called()
+                owns.assert_not_called()

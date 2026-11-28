@@ -6,7 +6,7 @@ import shutil
 import signal
 import time
 
-from . import enforcement, gitops, provenance, release_windows
+from . import audit, enforcement, gitops, provenance, release_windows
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
@@ -101,8 +101,16 @@ def approve(ctx, plan_id, by, expires_in, review=None):
         return "ok", {**approval_view(row, now, False), "required": required_approvals(plan_row)}
 
 
-def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner=None, seconds=600):
-    """Record a grant whose principal is derived by the trusted service context."""
+def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner=None, seconds=600,
+                     *, _release_permit=None, _service_fence=None):
+    """Record an authenticated approval grant.
+
+    Approval-only plans retain their author-independence rule. Service callers
+    may grant a configured CI gate after the public boundary has authenticated
+    the principal and recorded an approval.create authority evaluation. A
+    release permit additionally controls admission while a release window is
+    active; it is not itself identity proof.
+    """
     check_text(principal_id, "authenticated principal")
     if review is not None:
         check_text(review, "review")
@@ -110,10 +118,28 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
         raise invalid("expires-in: expected an integer from 60 to 2592000 seconds")
     plan_row = load_plan(ctx.store.connection, plan_id)
     plan_record = json.loads(plan_row["record"])
-    if plan_record.get("kind") != "approval-plan":
-        raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
     b = load_batch(ctx.store.connection, plan_row["batch"])
-    lease = acquire(ctx, target_resource(plan_row["gate"], b, plan_row["target"]), owner or ("approval:" + secrets.token_hex(12)), seconds)
+    approval_only = plan_record.get("kind") == "approval-plan"
+    active = audit.current()
+    trusted_approval = (
+        active is not None and active[0] is ctx.store
+        and active[1].principal_id == principal_id
+        and any(item.get("rule") == "approval.create" and item.get("result") in {
+            "authorized_role", "authorized_policy", "not_enforced_cooperative",
+        } for item in active[1].authority_evaluations)
+    )
+    composed_release = (
+        _release_permit is not None and plan_row["gate"] == "release"
+        and active is not None and active[1].method == "release.execute"
+    )
+    if not approval_only and not (composed_release or trusted_approval):
+        raise Failure("blocked", "approval-only-required", "trusted-principal grants require an authenticated approval.create authority evaluation")
+    lease = acquire(
+        ctx, target_resource(plan_row["gate"], b, plan_row["target"]),
+        owner or ("approval:" + secrets.token_hex(12)), seconds,
+        write_authority=b["authority"] if _release_permit is not None else None,
+        release_permit=_release_permit,
+    )
     result = {}
     try:
         with ctx.store.transaction() as c:
@@ -124,11 +150,21 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
             ):
                 raise Failure("stale", "candidate-changed", "the approval plan or candidate changed before the grant was recorded")
             plan_record = json.loads(current_plan["record"])
-            if plan_record.get("kind") != "approval-plan":
-                raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
-            if principal_id in plan_record.get("authors", []):
+            current_composed_release = (
+                _release_permit is not None and current_plan["gate"] == "release"
+                and active is not None and active[1].method == "release.execute"
+            )
+            if not approval_only and not (current_composed_release or trusted_approval):
+                raise Failure("blocked", "approval-only-required", "trusted-principal grants require an authenticated approval.create authority evaluation")
+            if approval_only and principal_id in plan_record.get("authors", []):
                 raise Failure("blocked", "self-approval", "a candidate author cannot create an eligible approval for this approval-only plan")
+            _check_service_fence(
+                ctx, _service_fence, current_plan,
+                json.loads(current_plan["candidate"]), current_plan["target"],
+                lease=lease, result=result,
+            )
             now = ctx.store.clock()
+            required = plan_record["required_approvals"] if approval_only else required_approvals(current_plan)
             existing = c.execute(
                 "SELECT * FROM approvals WHERE plan_id=? AND by_identity=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
                 (plan_id, principal_id, now),
@@ -136,7 +172,7 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
             if existing is not None:
                 if existing["review"] != review:
                     raise Failure("conflict", "approval-exists", "this principal already holds a live approval with a different review reference")
-                result.update({**approval_view(existing, now, True), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+                result.update({**approval_view(existing, now, True), "required": required, "identity_kind": "trusted-principal"})
             else:
                 record = Approval(plan_id, current_plan["candidate_id"], principal_id, review, now, now + expires_in)
                 c.execute(
@@ -146,7 +182,7 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
                 row = c.execute("SELECT * FROM approvals WHERE id=?", (record.id,)).fetchone()
                 if row["identity_kind"] != "trusted-principal":
                     raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
-                result.update({**approval_view(row, now, False), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+                result.update({**approval_view(row, now, False), "required": required, "identity_kind": "trusted-principal"})
             ctx.store.check(c, lease)
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", str(exc)) from exc
@@ -285,6 +321,11 @@ def mark(ctx, lease, promotion_id, state, observed, resolution=None):
         return tx.execute("UPDATE promotions SET state = ?, observed = ?, resolution = COALESCE(?, resolution), finished = ? WHERE id = ? AND state IN ('intent', 'ambiguous')", (state, observed, resolution, ctx.store.clock(), promotion_id)).rowcount
 
 
+def _recovery_before_effect(service_fence, subject, lease):
+    if service_fence is not None and not service_fence.before_effect(subject, lease):
+        raise Failure("stale", "recovery-fence", "accepted recovery state changed; recovery is parked")
+
+
 def _check_service_fence(ctx, fence, plan_row, candidate, target, *, lease=None,
                          promotion_id=None, result=None):
     if fence is None:
@@ -338,25 +379,56 @@ def _reattach_landed(ctx, plan_row, candidate, landed, owner, seconds, service_f
         release(ctx, lease, result)
 
 
-def reconcile_target(ctx, lease, repository, target):
+def reconcile_target(ctx, lease, repository, target, *, _service_fence=None, _service_batch=None,
+                     _service_authority=None, _action_sink=None):
     actions = []
-    for row in ctx.store.connection.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND state = 'intent' ORDER BY created", (repository, target)).fetchall():
+    if _service_batch is None:
+        rows = ctx.store.connection.execute(
+            "SELECT * FROM promotions WHERE repository = ? AND target = ? AND state = 'intent' ORDER BY created",
+            (repository, target),
+        ).fetchall()
+    else:
+        if _service_authority is None:
+            rows = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE batch=? AND repository=? AND target=? AND state='intent' ORDER BY created",
+                (_service_batch, repository, target),
+            ).fetchall()
+        else:
+            rows = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE batch=? AND authority=? AND repository=? AND target=? AND state='intent' ORDER BY created",
+                (_service_batch, _service_authority, repository, target),
+            ).fetchall()
+    for row in rows:
+        subject = {"kind": "promotion", "id": row["id"]}
+        _recovery_before_effect(_service_fence, subject, lease)
         observed, problems = landed_problems(repository, target, row["new"], row["tree"], json.loads(row["parents"]))
         action = {"kind": "promotion", "promotion_id": row["id"], "plan_id": row["plan_id"], "receipt_id": row["receipt_id"], "target": target, "old": row["old"], "new": row["new"], "observed": observed, "recovered": True}
         if observed == row["new"] and not problems:
+            _recovery_before_effect(_service_fence, subject, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 record = complete(ctx, tx, row, observed)
+            if _service_fence is not None:
+                if record is None or not _service_fence.confirm_promotion(row["id"], "landed", observed, lease):
+                    raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action.update({"state": "landed", "promotion": record.to_dict() if record else None})
             if record is not None and row["gate"] == "staging":
                 action.update(disposition_view(ctx, row["batch"], row["candidate_id"], row["new"]))
         elif observed == row["old"]:
-            mark(ctx, lease, row["id"], "not-applied", observed)
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, row["id"], "not-applied", observed)
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(row["id"], "not-applied", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action["state"] = "not-applied"
         else:
-            mark(ctx, lease, row["id"], "ambiguous", observed)
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, row["id"], "ambiguous", observed)
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(row["id"], "ambiguous", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion recovery transition could not be confirmed; recovery is parked", action)
             action.update({"state": "ambiguous", "reasons": problems})
         actions.append(action)
+        if _action_sink is not None:
+            _action_sink.append(action)
     return actions
 
 
@@ -759,7 +831,7 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
 
 
 def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
-            *, _release_permit=None):
+            *, _release_permit=None, _service_fence=None):
     """Put a landed release back on a release ref that `authority discard` set aside.
 
     Only for a promotion already journalled as landed whose commit is kept at
@@ -811,6 +883,11 @@ def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
             raise Failure("stale", "stale-source", "; ".join(reasons) + "; nothing was written", result)
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
+        # A composed service release may bind this restore to its original
+        # accepted candidate and authority fence. Keep this check under the
+        # same target lease and immediately before the ref transaction.
+        _check_service_fence(ctx, _service_fence, plan_row, candidate, target, lease=lease,
+                             result=result)
         applied, detail = gitops.ref_transaction(Path(repository), verify, [(target, new, old)], f"starlings: restore {plan_id} {receipt_id}", hooks=hooks)
         if not applied:
             raise Failure("stale", "stale", f"the ref transaction was refused ({detail or 'verify failed'}); nothing was written", result)
@@ -835,14 +912,47 @@ def group_alive(pgid):
     return True
 
 
-def interrupt_run(ctx, run, mirror, guest):
-    action = {"kind": "run", "run_id": run["id"], "plan_id": run["plan_id"], "state": "interrupted", "killed_groups": [], "released_leases": [], "removed_worktrees": []}
+def _interrupt_run_impl(ctx, run, mirror, guest, *, _service_fence=None, lease=None, _action_sink=None):
+    service_path = _service_fence is not None
+    action = {"kind": "run", "run_id": run["id"], "plan_id": run["plan_id"],
+              "state": "running" if service_path else "interrupted", "killed_groups": [],
+              "released_leases": [], "removed_worktrees": []}
+    if service_path:
+        action.update({"removed_jobs": [], "run_worktree_root_removed": False, "mirror_pruned": False})
     c = ctx.store.connection
-    for row in c.execute("SELECT * FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall():
+    process_rows = c.execute("SELECT * FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall()
+    subject = {"kind": "run", "id": run["id"]}
+
+    def report_progress():
+        if _action_sink is None:
+            return
+        durable = c.execute("SELECT state FROM runs WHERE id=?", (run["id"],)).fetchone()
+        action["state"] = durable["state"] if durable is not None else "missing"
+        _action_sink(dict(action))
+
+    def path_exists(path):
+        try:
+            Path(path).lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
+        # A service recovery never kills a process it finds live and never
+        # invokes a guest runtime. Those cases remain pending for an approved
+        # cleanup path or a later observation of actual process death.
+        if guest:
+            return {**action, "state": "pending", "reason": "guest-cleanup-requires-approved-runtime"}
+        if any(group_alive(row["pgid"]) for row in process_rows):
+            return {**action, "state": "pending", "reason": "worker-still-live"}
+    for row in process_rows:
         if guest:
             from .runner import stop_container
             stop_container(f"starlings-{run['id'].removeprefix('run-')}-{row['check_id']}")
-        if group_alive(row["pgid"]):
+        if service_path and group_alive(row["pgid"]):
+            return {**action, "state": "pending", "reason": "worker-still-live"}
+        if not service_path and group_alive(row["pgid"]):
             deadline = time.monotonic() + 10
             while group_alive(row["pgid"]) and time.monotonic() < deadline:
                 try:
@@ -851,25 +961,117 @@ def interrupt_run(ctx, run, mirror, guest):
                     pass
                 time.sleep(0.01)
             action["killed_groups"].append(row["pgid"])
-        shutil.rmtree(row["job"], ignore_errors=True)
+        if _service_fence is not None:
+            _recovery_before_effect(_service_fence, subject, lease)
+        job = Path(row["job"])
+        job_existed = path_exists(job) if service_path else False
+        try:
+            shutil.rmtree(job, ignore_errors=True)
+        except BaseException:
+            if service_path and job_existed and not path_exists(job):
+                action["removed_jobs"].append(row["check_id"])
+                report_progress()
+            raise
+        if service_path and job_existed and not path_exists(job):
+            action["removed_jobs"].append(row["check_id"])
+            report_progress()
+        if _service_fence is not None and path_exists(row["job"]):
+            return {**action, "state": "pending", "reason": "job-cleanup-unconfirmed"}
     action["groups_reaped"] = not any(group_alive(row["pgid"]) for row in c.execute("SELECT pgid FROM run_processes WHERE run_id = ?", (run["id"],)).fetchall())
+    if service_path and action["groups_reaped"]:
+        report_progress()
+    if _service_fence is not None and not action["groups_reaped"]:
+        return {**action, "state": "pending", "reason": "process-cleanup-unconfirmed"}
     runs = ctx.root / "worktrees" / "runs" / run["id"]
     if runs.is_dir():
         for worktree in sorted(runs.iterdir()):
-            gitops.git(mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
-            action["removed_worktrees"].append(str(worktree))
-        shutil.rmtree(runs, ignore_errors=True)
+            if _service_fence is not None:
+                _recovery_before_effect(_service_fence, subject, lease)
+            worktree_existed = path_exists(worktree) if service_path else False
+            try:
+                gitops.git(mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
+            except BaseException:
+                if service_path and worktree_existed and not path_exists(worktree):
+                    action["removed_worktrees"].append(str(worktree))
+                    report_progress()
+                raise
+            if not service_path or (worktree_existed and not path_exists(worktree)):
+                action["removed_worktrees"].append(str(worktree))
+                if service_path:
+                    report_progress()
+            if _service_fence is not None and path_exists(worktree):
+                return {**action, "state": "pending", "reason": "worktree-cleanup-unconfirmed"}
+        if _service_fence is not None:
+            _recovery_before_effect(_service_fence, subject, lease)
+        try:
+            shutil.rmtree(runs, ignore_errors=True)
+        except BaseException:
+            if service_path and not path_exists(runs):
+                action["run_worktree_root_removed"] = True
+                report_progress()
+            raise
+        if service_path and not path_exists(runs):
+            action["run_worktree_root_removed"] = True
+            report_progress()
+        if _service_fence is not None and path_exists(runs):
+            return {**action, "state": "pending", "reason": "worktree-cleanup-unconfirmed"}
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
     gitops.git(mirror, "worktree", "prune")
+    if service_path:
+        action["mirror_pruned"] = True
+        report_progress()
+    if _service_fence is not None:
+        _recovery_before_effect(_service_fence, subject, lease)
+    released_leases = []
     with ctx.store.transaction() as tx:
-        action["released_leases"] = [row["resource"] for row in tx.execute("SELECT resource FROM leases WHERE owner = ? ORDER BY resource", (run["id"],)).fetchall()]
+        released_leases = [row["resource"] for row in tx.execute(
+            "SELECT resource FROM leases WHERE owner = ? ORDER BY resource", (run["id"],),
+        ).fetchall()]
         tx.execute("DELETE FROM leases WHERE owner = ?", (run["id"],))
         if action["groups_reaped"]:
             tx.execute("DELETE FROM run_processes WHERE run_id = ?", (run["id"],))
         tx.execute("UPDATE runs SET state = 'interrupted', reason = ?, finished = ? WHERE id = ? AND state = 'running'", ("runner lost; interrupted by recovery, no receipt is signed", ctx.store.clock(), run["id"]))
+    # SQL effects are reported only after the transaction has committed.
+    if service_path:
+        still_owned = {row["resource"] for row in c.execute(
+            "SELECT resource FROM leases WHERE owner=?", (run["id"],),
+        )}
+        action["released_leases"] = [resource for resource in released_leases if resource not in still_owned]
+        report_progress()
+    else:
+        action["released_leases"] = released_leases
+    if _service_fence is not None and not _service_fence.confirm_run(run["id"], action["groups_reaped"], lease):
+        raise Failure("stale", "recovery-fence", "run recovery transition could not be confirmed; recovery is parked", action)
     return action
 
 
-def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
+def interrupt_run(ctx, run, mirror, guest, *, _service_fence=None, lease=None, _action_sink=None):
+    """Interrupt a recovered run, retaining service-only confirmed cleanup progress."""
+    if _service_fence is None:
+        return _interrupt_run_impl(ctx, run, mirror, guest, lease=lease)
+    latest = []
+
+    def record(action):
+        latest[:] = [action]
+        if _action_sink is not None:
+            _action_sink(dict(action))
+
+    try:
+        return _interrupt_run_impl(
+            ctx, run, mirror, guest, _service_fence=_service_fence, lease=lease,
+            _action_sink=record,
+        )
+    except BaseException as exc:
+        if latest:
+            try:
+                exc.recovery_partial_action = latest[-1]
+            except Exception:
+                pass
+        raise
+
+
+def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds, *, _service_fence=None):
     if outcome not in ("landed", "not-applied"):
         raise invalid("--as: expected landed or not-applied")
     c = ctx.store.connection
@@ -881,7 +1083,9 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
     lease = acquire(ctx, target_resource(row["gate"], b, row["target"]), owner, seconds)
     repository = Path(row["repository"])
     result = {"batch": b["name"], "promotion_id": promotion_id, "as": outcome, "target": row["target"], "old": row["old"], "new": row["new"]}
+    subject = {"kind": "promotion", "id": promotion_id}
     try:
+        _recovery_before_effect(_service_fence, subject, lease)
         observed = gitops.resolve(repository, row["target"])
         result["observed"] = observed
         contains = observed is not None and gitops.git(repository, "cat-file", "-e", row["new"] + "^{commit}", ok=(0, 1, 128)).returncode == 0 and gitops.is_ancestor(repository, row["new"], observed)
@@ -889,14 +1093,20 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
             shape = contains and gitops.tree_of(repository, row["new"]) == row["tree"] and list(gitops.parents_of(repository, row["new"])) == json.loads(row["parents"])
             if not shape:
                 raise Failure("blocked", "resolution-refused", f"{row['target']} is {observed}, which does not contain the promoted commit {row['new']}; it cannot be recorded as landed", result)
+            _recovery_before_effect(_service_fence, subject, lease)
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 record = complete(ctx, tx, row, observed, "operator:landed")
+            if _service_fence is not None and (record is None or not _service_fence.confirm_promotion(promotion_id, "landed", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion resolution transition could not be confirmed; recovery is parked", result)
             result.update({"state": "landed", "promotion": record.to_dict() if record else None})
         else:
             if contains:
                 raise Failure("blocked", "resolution-refused", f"{row['target']} is {observed}, which contains the promoted commit {row['new']}; it cannot be recorded as not applied", result)
-            mark(ctx, lease, promotion_id, "not-applied", observed, "operator:not-applied")
+            _recovery_before_effect(_service_fence, subject, lease)
+            changed = mark(ctx, lease, promotion_id, "not-applied", observed, "operator:not-applied")
+            if _service_fence is not None and (not changed or not _service_fence.confirm_promotion(promotion_id, "not-applied", observed, lease)):
+                raise Failure("stale", "recovery-fence", "promotion resolution transition could not be confirmed; recovery is parked", result)
             result["state"] = "not-applied"
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", str(exc), result) from exc
@@ -905,7 +1115,8 @@ def resolve_ambiguous(ctx, b, promotion_id, outcome, owner, seconds):
     return "ok", result
 
 
-def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
+def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600, *,
+            _service_fence=None, _progress_sink=None):
     from .batches import reconcile_lane
     owner = owner or default_owner()
     c = ctx.store.connection
@@ -913,8 +1124,30 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
     if (resolve is None) != (outcome is None):
         raise invalid("--resolve and --as must be given together")
     if resolve is not None:
-        return resolve_ambiguous(ctx, b, resolve, outcome, owner, seconds)
+        return resolve_ambiguous(ctx, b, resolve, outcome, owner, seconds, _service_fence=_service_fence)
     result = {"batch": batch, "actions": [], "skipped": [], "parked": []}
+
+    def publish_progress():
+        if _progress_sink is not None:
+            status = "blocked" if result["skipped"] or result["parked"] else "pending"
+            _progress_sink(status, json.loads(json.dumps(result)))
+
+    def attach_partial(exc):
+        if _service_fence is not None:
+            try:
+                exc.recovery_partial_result = json.loads(json.dumps(result))
+            except Exception:
+                pass
+
+    def put_action(action):
+        for index, current in enumerate(result["actions"]):
+            if current.get("kind") == action.get("kind") and current.get("run_id") == action.get("run_id"):
+                result["actions"][index] = dict(action)
+                publish_progress()
+                return
+        result["actions"].append(dict(action))
+        publish_progress()
+
     authority = str(Path(b["authority"]))
     targets = {(authority, f"refs/heads/{b['staging']}", "staging"), (authority, f"refs/heads/{b['release']}", "release")}
     for row in c.execute("SELECT DISTINCT repository, target, gate FROM promotions WHERE batch = ? AND state = 'intent' AND gate != 'task'", (batch,)).fetchall():
@@ -926,10 +1159,37 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             result["skipped"].append({"target": target, "reason": str(exc)})
             continue
         held = {}
+        action_sink = []
         try:
-            result["actions"].extend(reconcile_target(ctx, lease, repository, target))
+            _recovery_before_effect(_service_fence, {"kind": "target", "id": target, "gate": gate}, lease)
+            reconcile_target(
+                ctx, lease, repository, target, _service_fence=_service_fence,
+                _service_batch=b["name"] if _service_fence is not None else None,
+                _service_authority=b["authority"] if _service_fence is not None else None,
+                _action_sink=action_sink,
+            )
+            result["actions"].extend(action_sink)
+            if action_sink:
+                publish_progress()
+        except Failure as exc:
+            result["actions"].extend(action_sink)
+            if exc.code != "recovery-fence":
+                publish_progress()
+                attach_partial(exc)
+                raise
+            if type(exc.data) is dict and exc.data.get("kind") == "promotion":
+                result["actions"].append(exc.data)
+            result["skipped"].append({"target": target, "reason": "fence-changed"})
+            publish_progress()
+        except BaseException as exc:
+            result["actions"].extend(action_sink)
+            publish_progress()
+            attach_partial(exc)
+            raise
         finally:
             release(ctx, lease, held)
+        if action_sink:
+            publish_progress()
     for lane in [row["name"] for row in c.execute("SELECT name FROM lanes WHERE batch = ? ORDER BY position", (batch,)).fetchall()]:
         try:
             lease = ctx.store.acquire(f"lane:{batch}/{lane}", owner, seconds)
@@ -937,10 +1197,32 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             result["skipped"].append({"lane": lane, "reason": str(exc)})
             continue
         held = {}
+        action_sink = []
         try:
-            result["actions"].extend(reconcile_lane(ctx, lease, b, lane, strict=False))
+            _recovery_before_effect(_service_fence, {"kind": "lane", "id": lane}, lease)
+            reconcile_lane(ctx, lease, b, lane, strict=False, _service_fence=_service_fence, _action_sink=action_sink)
+            result["actions"].extend(action_sink)
+            if action_sink:
+                publish_progress()
+        except Failure as exc:
+            result["actions"].extend(action_sink)
+            if exc.code != "recovery-fence":
+                publish_progress()
+                attach_partial(exc)
+                raise
+            if type(exc.data) is dict and exc.data.get("kind") in {"promotion", "include"}:
+                result["actions"].append(exc.data)
+            result["skipped"].append({"lane": lane, "reason": "fence-changed"})
+            publish_progress()
+        except BaseException as exc:
+            result["actions"].extend(action_sink)
+            publish_progress()
+            attach_partial(exc)
+            raise
         finally:
             release(ctx, lease, held)
+        if action_sink:
+            publish_progress()
     mirror = Path(b["mirror"])
     for run in c.execute("SELECT r.*, p.record AS plan_record FROM runs r JOIN plans p ON p.id = r.plan_id WHERE p.batch = ? AND r.state = 'running' ORDER BY r.started", (batch,)).fetchall():
         try:
@@ -949,9 +1231,51 @@ def recover(ctx, batch, resolve=None, outcome=None, owner=None, seconds=600):
             result["skipped"].append({"run_id": run["id"], "reason": str(exc)})
             continue
         held = {}
+        run_progress = []
+
+        def record_run_progress(action):
+            run_progress[:] = [dict(action)]
+            put_action(action)
+
         try:
-            result["actions"].append(interrupt_run(ctx, run, mirror, json.loads(run["plan_record"])["environment"] == "guest"))
+            _recovery_before_effect(_service_fence, {"kind": "run", "id": run["id"]}, lease)
+            action = interrupt_run(
+                ctx, run, mirror, json.loads(run["plan_record"])["environment"] == "guest",
+                _service_fence=_service_fence, lease=lease,
+                _action_sink=record_run_progress if _service_fence is not None else None,
+            )
+            if action.get("state") == "pending":
+                result["skipped"].append({"run_id": run["id"], "reason": action.get("reason", "cleanup-pending")})
+            else:
+                put_action(action)
+        except Failure as exc:
+            partial = getattr(exc, "recovery_partial_action", None)
+            if type(partial) is dict:
+                record_run_progress(partial)
+            if exc.code != "recovery-fence":
+                publish_progress()
+                attach_partial(exc)
+                raise
+            if type(partial) is not dict and type(exc.data) is dict and exc.data.get("kind") == "run":
+                # The owner's failure data is useful only when it reports a
+                # completed action; recover service-mode partials use the
+                # explicit cleanup sink above.
+                if exc.data.get("state") == "interrupted":
+                    put_action(exc.data)
+            result["skipped"].append({"run_id": run["id"], "reason": "fence-changed"})
+            publish_progress()
+        except BaseException as exc:
+            partial = getattr(exc, "recovery_partial_action", None)
+            if type(partial) is dict:
+                record_run_progress(partial)
+            result["skipped"].append({"run_id": run["id"], "reason": "cleanup-interrupted"})
+            publish_progress()
+            attach_partial(exc)
+            raise
         finally:
             release(ctx, lease, held)
     result["parked"] = [{"promotion_id": row["id"], "target": row["target"], "old": row["old"], "new": row["new"], "observed": row["observed"]} for row in c.execute("SELECT * FROM promotions WHERE batch = ? AND state = 'ambiguous' ORDER BY created", (batch,)).fetchall()]
-    return ("blocked" if result["parked"] or result["skipped"] else "ok"), result
+    status = "blocked" if result["parked"] or result["skipped"] else "ok"
+    if _progress_sink is not None:
+        _progress_sink(status, json.loads(json.dumps(result)))
+    return status, result

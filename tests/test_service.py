@@ -45,8 +45,10 @@ class AuthorityServiceTests(unittest.TestCase):
                 "approval.create", "approval.revoke", "artifact.read", "authority.discard", "authority.fence.get",
                 "authority.publish", "authority.sync", "candidate.stage", "capabilities.get",
                 "history.accept_out_of_band", "plan.create", "plan.get", "policy.trust",
+                "promotion.fence.get", "promotion.promote",
                 "provenance.baseline.set", "quality.fence.get", "receipt.check", "receipt.get",
-                "recovery.reconcile", "release.advance", "release.enqueue", "resource.list",
+                "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
+                "release.advance", "release.enqueue", "release.execute", "resource.list",
                 "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.revoke",
             ],
         )

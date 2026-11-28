@@ -91,10 +91,13 @@ reads do not create plans or runs. `receipt.check` still invokes the verifier
 on every call and only then captures that invocation's immutable result.
 
 The result reference is included on owner-produced plan creation, run start
-(including cached and failed outcomes), receipt-check results, and protected
-promotion outcomes. Promotion snapshots use `kind=promotion.result` and the
-stored plan ID as `resourceId`; every page rechecks that the plan belongs to the
-service's bound authority. Successful and failed owner results are captured
+(including cached and failed outcomes), receipt-check results, protected
+promotion outcomes, and general batch recovery outcomes (kind `recovery.result`,
+resource ID equal to the batch name). Promotion snapshots use `kind=promotion.result` and the stored plan ID as
+`resourceId`; every page rechecks that the plan belongs to the service's bound
+authority. Recovery snapshots use `kind=recovery.result` and the actual batch
+name as `resourceId`; every page rechecks that the batch belongs to the bound
+authority. Successful and failed owner results are captured
 before the durable operation terminal is written. The bounded terminal keeps
 the immutable reference and the small status/journal summary; it does not
 silently truncate full legacy output. If capture exceeds the artifact limit or
