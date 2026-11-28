@@ -3769,13 +3769,19 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "id",
-        "timestamp",
-        "principalId",
-        "operationId",
         "authorityDecision",
+        "authorityEvaluations",
+        "correlationId",
+        "event",
+        "id",
+        "method",
+        "mode",
+        "modeConfigurationDigest",
+        "modeGeneration",
+        "operationId",
         "outcome",
-        "authorityEvaluations"
+        "principalId",
+        "timestamp"
       ],
       "properties": {
         "id": {
@@ -3833,8 +3839,104 @@
           "items": {
             "$ref": "#/$defs/AuthorityEvaluation"
           }
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "modeGeneration": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeConfigurationDigest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "event": {
+          "enum": [
+            "intent",
+            "dispatch-intent",
+            "git",
+            "check-evidence",
+            "outcome"
+          ]
+        },
+        "operation": {
+          "enum": [
+            "update-ref",
+            "fetch",
+            "push",
+            "ls-remote",
+            "worktree",
+            "init",
+            "commit-tree",
+            "pack-refs",
+            "gc",
+            "prune",
+            "other"
+          ]
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^refs/[A-Za-z0-9._/-]+$"
+          }
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:)?[0-9a-f]{40}([0-9a-f]{24})?$"
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "evidenceId": {
+          "type": "string",
+          "minLength": 1
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "enforced"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "modeConfigurationDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      ]
     },
     "ExpectedFence": {
       "type": "object",
@@ -5213,8 +5315,11 @@
           "minLength": 1
         },
         "modeConfigurationDigest": {
-          "type": "string",
-          "minLength": 1
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[0-9a-f]{64}$"
         }
       },
       "allOf": [
@@ -5327,6 +5432,26 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "enforced"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "modeConfigurationDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
           }
         }
       ]

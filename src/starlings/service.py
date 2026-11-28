@@ -11,9 +11,10 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 import json
 from pathlib import Path
+import secrets
 from typing import Mapping, Protocol
 
-from . import batches, gitops, verifier
+from . import audit, batches, gitops, verifier
 from .errors import ApiError
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -259,18 +260,34 @@ class AuthorityService:
             return _failure("invalid_request", invalid)
         if request.method not in {"policy.trust"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
-        _, denial = self._authorize(request.method)
+        authority_result, denial = self._authorize(request.method)
         if denial:
-            return Response(False, error=denial)
+            try:
+                operation_id = self._record_denied(request.method)
+            except audit.AuditFailure as exc:
+                return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
+            return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
         # Shape and trusted-context validation must still hold on a retry. The
         # current ref fence runs only for a key that has not been accepted.
         shape_error = self._validate_trust_request(request, check_head=False, require_key=True)
         if shape_error is not None:
             return shape_error
         try:
+            authority = _AUTHORITY_MATRIX[request.method]["authority"]
+            authority_result = self._authorize(request.method)[0]
+            evaluation = {
+                "rule": request.method,
+                "mode": self.authority_context.mode.deployment_mode,
+                "requiredAuthority": authority,
+                "result": "not_enforced_cooperative" if authority_result == "not_enforced_cooperative" else "authorized_role",
+                "identitySource": "cooperative-local-owner",
+                "modeGeneration": self.authority_context.mode.generation,
+                "modeConfigurationDigest": self.authority_context.mode.digest,
+            }
             operation_id, validation_error = self.operations.accept(
                 request,
                 validate_new=lambda: self._validate_trust_request(request, require_key=True),
+                authority_evaluation=evaluation,
             )
             if validation_error is not None:
                 return validation_error
@@ -287,6 +304,29 @@ class AuthorityService:
         if handle is None:
             return _failure("parked_conflict", resource_ref=operation_id)
         return Response(True, {"operation": handle})
+
+    def _record_denied(self, method):
+        context = self.authority_context
+        required = _AUTHORITY_MATRIX.get(method, {}).get("authority", "any-client")
+        evaluation = {
+            "rule": method,
+            "mode": context.mode.deployment_mode,
+            "requiredAuthority": required,
+            "result": "not_enforced_cooperative" if context.mode.deployment_mode == "cooperative" and required == "uid-0" else "denied_policy" if required in {"policy_role", "service_policy"} else "denied_role",
+            "identitySource": "cooperative-local-owner",
+            "modeGeneration": context.mode.generation,
+            "modeConfigurationDigest": context.mode.digest,
+        }
+        operation_id = "denied_" + secrets.token_hex(16)
+        audit_context = audit.AuditContext(
+            "corr_" + operation_id[7:], operation_id, method,
+            context.principal_id, context.mode.deployment_mode,
+            context.mode.generation, context.mode.digest, (evaluation,),
+            authority_decision="denied",
+        )
+        audit.append(self.context.store, audit_context, "intent")
+        audit.append(self.context.store, audit_context, "outcome", outcome="denied")
+        return operation_id
 
     def submit(self, request: Request) -> Response:
         """Accept and execute one operation while returning its durable handle."""

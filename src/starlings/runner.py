@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, gitops, signer
+from . import __version__, audit, gitops, signer
 from .batches import Failure, default_owner, invalid
 from .contracts import Evidence, Receipt
 from .state import private_dir
@@ -395,6 +395,12 @@ class Run:
 
     def record_evidence(self, check, position, evidence, status, manifest, metrics, reaped):
         with self.ctx.store.transaction() as c:
+            active = audit.current()
+            if active is not None:
+                _, audit_context = active
+                audit.append(self.ctx.store, audit_context, "check-evidence", connection=c,
+                             resourceRefs=[f"run:{self.run_id}/check:{check}"],
+                             evidenceId=evidence.id, outcome=status)
             if reaped:
                 c.execute("DELETE FROM run_processes WHERE run_id = ? AND check_id = ?", (self.run_id, check))
             c.execute("INSERT INTO evidence(run_id, check_id, position, evidence_id, status, exit_code, record, files, metrics) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (self.run_id, check, position, evidence.id, status, evidence.exit_code, json.dumps(evidence.to_dict(), sort_keys=True), json.dumps(manifest, sort_keys=True), json.dumps(metrics, sort_keys=True)))
