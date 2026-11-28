@@ -178,6 +178,11 @@ def _failure_from_owner(exc):
             details["journalIds"] = [item for item in journal_ids if type(item) is str and len(item) <= 128][:32]
         if owner_code == "publish-unconfirmed":
             details["publicationState"] = "ambiguous"
+        projected = _bounded_result(owner_status or "failed", exc.data)
+        for key in ("authorityHeads", "upstreamHeads", "updated", "discarded", "firstUse",
+                    "leaseReleased", "publicationState"):
+            if key in projected:
+                details[key] = projected[key]
     return Response(False, error=ApiError.create(code, details=details,
                                                   resource_ref=(details or {}).get("journalId")))
 
@@ -231,46 +236,72 @@ def _bounded_result(status, result):
     return safe
 
 
-def _callback(service, expected):
-    authority = service.authority
+class _ServiceDispatchFence:
+    """Causal expected-value fence advanced only by confirmed owner effects."""
 
-    def check(policy, local_heads, upstream_heads):
-        release, staging = upstream.branches(policy)
-        version, digest, source = _trusted_version(service, authority, policy)
-        provenance_digest = _provenance_digest(service, authority, (f"refs/heads/{release}", f"refs/heads/{staging}"))
-        actual = {
-            "resourceVersion": version, "policyDigest": digest, "policySource": source,
-            "releaseRef": f"refs/heads/{release}",
-            "expectedLocalReleaseObjectId": local_heads[release],
-            "stagingRef": f"refs/heads/{staging}",
-            "expectedLocalStagingObjectId": local_heads[staging],
-            "expectedUpstreamReleaseObjectId": upstream_heads[release],
-            "expectedUpstreamStagingObjectId": upstream_heads[staging],
-            "provenanceDigest": provenance_digest,
+    def __init__(self, service, expected):
+        self.service = service
+        self.expected = dict(expected)
+        self.expected_local = {
+            expected["releaseRef"].removeprefix("refs/heads/"): expected["expectedLocalReleaseObjectId"],
+            expected["stagingRef"].removeprefix("refs/heads/"): expected["expectedLocalStagingObjectId"],
         }
-        local_unchanged = (
-            actual["expectedLocalReleaseObjectId"] in {
-                expected["expectedLocalReleaseObjectId"], expected["expectedUpstreamReleaseObjectId"],
-            }
-            and actual["expectedLocalStagingObjectId"] in {
-                expected["expectedLocalStagingObjectId"], expected["expectedUpstreamStagingObjectId"],
-            }
-        )
-        nonlocal_actual = {key: value for key, value in actual.items()
-                           if key not in {"expectedLocalReleaseObjectId", "expectedLocalStagingObjectId"}}
-        nonlocal_expected = {key: value for key, value in expected.items()
-                             if key not in {"expectedLocalReleaseObjectId", "expectedLocalStagingObjectId"}}
-        if not local_unchanged or nonlocal_actual != nonlocal_expected:
-            raise upstream.Failure("stale", "service-fence", "the accepted authority fence is stale; no protected reference was written")
+        self.expected_upstream = {
+            expected["releaseRef"].removeprefix("refs/heads/"): expected["expectedUpstreamReleaseObjectId"],
+            expected["stagingRef"].removeprefix("refs/heads/"): expected["expectedUpstreamStagingObjectId"],
+        }
 
-    return check
+    def __call__(self, policy, local_heads, upstream_heads, *, result=None):
+        authority = self.service.authority
+        release, staging = upstream.branches(policy)
+        version, digest, source = _trusted_version(self.service, authority, policy)
+        provenance_digest = _provenance_digest(
+            self.service, authority, (f"refs/heads/{release}", f"refs/heads/{staging}"),
+        )
+        policy_matches = (
+            version == self.expected["resourceVersion"]
+            and digest == self.expected["policyDigest"]
+            and source == self.expected["policySource"]
+            and f"refs/heads/{release}" == self.expected["releaseRef"]
+            and f"refs/heads/{staging}" == self.expected["stagingRef"]
+            and provenance_digest == self.expected["provenanceDigest"]
+        )
+        if (not policy_matches or local_heads != self.expected_local
+                or upstream_heads != self.expected_upstream):
+            observed = {
+                "authority_heads": dict(local_heads),
+                "upstream_heads": dict(upstream_heads),
+            }
+            if result is not None:
+                result.update(observed)
+            raise upstream.Failure(
+                "stale", "service-fence",
+                "the accepted authority fence changed before the next owner write; completed effects are listed",
+                result if result is not None else observed,
+            )
+
+    def local_write_succeeded(self, branch, old, new):
+        if branch not in self.expected_local or self.expected_local[branch] != old:
+            raise upstream.Failure(
+                "stale", "service-fence",
+                "an owner ref write did not match the accepted local-head progression",
+            )
+        self.expected_local[branch] = new
+
+    def remote_write_confirmed(self, old_heads, new_heads):
+        if old_heads != self.expected_upstream:
+            raise upstream.Failure(
+                "stale", "service-fence",
+                "the confirmed publication did not start from the accepted upstream heads",
+            )
+        self.expected_upstream = dict(new_heads)
 
 
 def dispatch(service, request):
     expected = request.expected
     owner = request.arguments.get("owner")
     seconds = request.arguments.get("leaseSeconds", 600)
-    check = _callback(service, expected)
+    check = _ServiceDispatchFence(service, expected)
     try:
         function = {
             "authority.sync": upstream.sync,

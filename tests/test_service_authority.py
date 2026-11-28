@@ -150,6 +150,51 @@ class AuthorityServiceMirrorTests(MirrorCase):
         self.assertEqual(mirror.head("main", mirror.authority), previous)
         self.assertTrue(moved)
 
+    def test_external_move_to_pinned_target_is_not_accepted_as_owner_progress(self):
+        mirror = self.make()
+        self.sync(mirror)
+        old_release = mirror.head("main", mirror.authority)
+        target = mirror.commit({"target.txt": "already at requested destination\n"}, branch="main")
+
+        def hook(point, info):
+            if point == "mirror-before-write" and info["operation"] == "sync" and info["branch"] == "main":
+                git(mirror.authority, "update-ref", "refs/heads/main", target, old_release)
+
+        context, client = self.open_port(mirror, hook=hook)
+        response = client.submit(self.request(client, key="mirror-external-target-001"))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "stale_candidate")
+        details = response.operation_handle["terminalOutcome"]["error"]["details"]
+        self.assertEqual(details["updated"], [])
+        self.assertEqual(details["authorityHeads"]["main"], target)
+        self.assertEqual(mirror.head("main", mirror.authority), target)
+
+    def test_late_fence_failure_reports_first_completed_sync_ref_and_journals(self):
+        mirror = self.make()
+        self.sync(mirror)
+        old_main = mirror.head("main", mirror.authority)
+        old_dev = mirror.head("dev", mirror.authority)
+        new_main = mirror.commit({"next-main.txt": "main moved\n"}, branch="main")
+        mirror.commit({"next-dev.txt": "dev moved\n"}, branch="dev")
+        moved = []
+
+        def hook(point, info):
+            if point == "mirror-after-write" and info["operation"] == "sync" and info["branch"] == "main" and not moved:
+                moved.append(mirror.commit({"raced-dev.txt": "dev moved again\n"}, branch="dev"))
+
+        context, client = self.open_port(mirror, hook=hook)
+        response = client.submit(self.request(client, key="mirror-partial-key-0001"))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "stale_candidate")
+        details = response.operation_handle["terminalOutcome"]["error"]["details"]
+        self.assertEqual(details["updated"], [{
+            "branch": "main", "oldObjectId": old_main, "newObjectId": new_main,
+        }])
+        self.assertEqual(details["authorityHeads"], {"main": new_main, "dev": old_dev})
+        self.assertEqual(len(details["journalIds"]), 2)
+        self.assertEqual(len(response.operation_handle["evidenceRefs"]), 2)
+        self.assertTrue(moved)
+
     def test_authority_scoped_reads_role_denial_and_active_window_refusal(self):
         mirror = self.make()
         self.sync(mirror)
