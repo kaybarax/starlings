@@ -621,6 +621,40 @@ class _HistoryProof:
 
     def _release_history_edge(self, target_ref, commit):
         parents = gitops.parents_of(self.repository, commit)
+        trunk_rows = []
+        pending_trunk_rows = []
+        for row in self.store.connection.execute(
+            "SELECT p.plan_id, p.old, p.state, plan.policy FROM promotions AS p "
+            "JOIN plans AS plan ON plan.id=p.plan_id "
+            "WHERE p.authority=? AND p.repository=? AND p.target=? AND p.new=? AND p.gate='release' "
+            "AND p.state IN ('intent','ambiguous','landed')",
+            (self.authority, str(self.repository), target_ref, commit),
+        ):
+            try:
+                policy = json.loads(row["policy"])
+                from . import topology
+                managed = topology.managed_topology(policy)
+            except (ValueError, TypeError, KeyError):
+                continue
+            if managed is not None and managed.topology == "trunk-only":
+                (trunk_rows if row["state"] == "landed" else pending_trunk_rows).append(row)
+        if pending_trunk_rows:
+            raise ProvenanceError(
+                "provenance-in-flight",
+                "local trunk candidate belongs to an unresolved promotion operation; resolve it before treating this head as completed history",
+                observed_head=commit,
+            )
+        if trunk_rows:
+            if len(trunk_rows) != 1:
+                raise ValueError("trunk commit has multiple landed release promotions")
+            if not parents or parents[0] != trunk_rows[0]["old"]:
+                raise ValueError("landed trunk promotion does not advance from the actual first parent")
+            previous = parents[0]
+            self.release_edge(target_ref, previous, commit)
+            # A trunk candidate may have additional unique lane parents. They
+            # are validated against the immutable candidate but are not trunk
+            # history predecessors.
+            return _HistoryEdge(previous)
         if len(parents) != 2:
             return None
         previous, staged = parents
@@ -784,6 +818,256 @@ def _validate_approval_authorization(ctx, promotion_row, plan_model, candidate, 
     return authorization
 
 
+def _verify_trunk_provider_phase(store, authority, row, window, proof_bytes, policy):
+    """Require the exact completed provider phase for a mirror trunk edge."""
+    matches = []
+    for journal in store.connection.execute(
+        "SELECT * FROM authority_journal WHERE operation='trunk-provider' ORDER BY created, id"
+    ):
+        try:
+            details = json.loads(journal["details"])
+        except (ValueError, TypeError):
+            continue
+        if type(details) is dict and details.get("operationId") == window["operation_id"]:
+            matches.append((journal, details))
+    if len(matches) != 1:
+        raise ValueError("trunk provider phase has no unique journal for the release operation")
+    journal, details = matches[0]
+    proof_sha = hashlib.sha256(proof_bytes).hexdigest()
+    try:
+        stored_proof = bytes.fromhex(details["proofBytes"])
+        from .trunk_proof import parse_landing_proof
+        parse_landing_proof(stored_proof)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("trunk provider journal proof bytes are malformed") from exc
+    if (journal["state"] != "complete"
+            or details.get("authority") != authority
+            or details.get("targetRef") != row["target"]
+            or details.get("expectedProviderOld") != row["old"]
+            or details.get("candidate") != row["new"]
+            or details.get("operationId") != window["operation_id"]
+            or details.get("proofBytes") != proof_bytes.hex()
+            or stored_proof != proof_bytes
+            or details.get("proofSha256") != proof_sha
+            or details.get("refspec") != f"{row['new']}:{row['target']}"
+            or details.get("providerState") != "landed"
+            or details.get("providerObserved") != row["new"]
+            or details.get("providerReadback") != "exact-candidate"):
+        raise ValueError("trunk provider phase journal does not confirm this exact proof and candidate")
+    local = details.get("localPhase")
+    provider = details.get("providerPhase")
+    from . import upstream
+    expected_provider_store = upstream.redact(policy["authority"]["upstream"])
+    if (local != {"store": str(authority), "targetRef": row["target"],
+                  "old": row["old"], "new": row["new"], "confirmed": True}
+            or type(provider) is not dict
+            or provider.get("targetRef") != row["target"]
+            or provider.get("old") != row["old"]
+            or provider.get("candidate") != row["new"]
+            or provider.get("store") != expected_provider_store
+            or details.get("providerUrl") != expected_provider_store):
+        raise ValueError("trunk provider phase journal lacks the exact confirmed local and provider phases")
+
+
+def _verify_landed_trunk_edge(ctx, repository, authority, target_ref, previous, commit,
+                              row, plan_row, policy):
+    """Validate a historical trunk edge without imposing staging ancestry."""
+    store = ctx.store
+    from .contracts import ApprovalPlan, ApprovalOnlyPromotion, Promotion, Receipt
+    from .verifier import assess, trusted_policy, validate_stored_plan
+    from . import trunk_candidates, topology, trunk_proof
+
+    selected = topology.managed_topology(policy)
+    if selected is None or selected.topology != "trunk-only":
+        raise ValueError("recorded release policy does not select trunk-only topology")
+    managed_target = selected.target if selected.target.startswith("refs/heads/") else f"refs/heads/{selected.target}"
+    if target_ref != managed_target:
+        raise ValueError("landed trunk promotion target differs from its recorded topology")
+
+    try:
+        promotion_value = json.loads(row["record"])
+        parents = tuple(json.loads(row["parents"]))
+        if row["proof_kind"] == "approval-authorization":
+            promotion = ApprovalOnlyPromotion(
+                promotion_value["plan_id"], promotion_value["approval_authorization_id"],
+                tuple(promotion_value["approvals"]), promotion_value["target"],
+                promotion_value["old"], promotion_value["new"], promotion_value["tree"],
+                tuple(promotion_value["parents"]), promotion_value["landed_at"],
+            )
+        elif row["proof_kind"] == "ci-receipt":
+            promotion = Promotion(
+                promotion_value["plan_id"], promotion_value["receipt_id"],
+                tuple(promotion_value["approvals"]), promotion_value["target"],
+                promotion_value["old"], promotion_value["new"], promotion_value["tree"],
+                tuple(promotion_value["parents"]), promotion_value["landed_at"],
+            )
+        else:
+            raise ValueError("trunk promotion has an unsupported proof discriminator")
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("landed trunk promotion record is malformed") from exc
+    if (row["state"] != "landed" or row["observed"] != commit
+            or row["record_id"] != promotion.id or promotion.to_dict() != promotion_value
+            or row["finished"] is None or promotion.landed_at != row["finished"]
+            or promotion.plan_id != row["plan_id"]
+            or promotion.target != target_ref or promotion.old != previous
+            or promotion.new != commit or promotion.tree != row["tree"]
+            or promotion.parents != parents):
+        raise ValueError("landed trunk promotion record conflicts with its exact journal row")
+    if previous == commit or not parents or parents[0] != previous or len(parents) != len(set(parents)):
+        raise ValueError("trunk promotion must be a real first-parent advance with unique ordered parents")
+
+    # The plan loader is the required common gate for every persisted proof
+    # consumer; its DB connection is mandatory for BoundApprovalPlan schema 2.
+    model, candidate_value, loaded_policy, compatible = validate_stored_plan(plan_row, store.connection)
+    if not compatible:
+        raise ValueError("stored trunk plan has an unsupported historical check context")
+    if loaded_policy != policy:
+        raise ValueError("stored trunk plan policy changed during historical validation")
+    candidate = Candidate(
+        candidate_value["repository"], candidate_value["authority"], candidate_value["target"],
+        candidate_value["base"], tuple(candidate_value["parents"]), candidate_value["tree"],
+        candidate_value["commit"],
+    )
+    binding = trunk_candidates.validate_plan_binding(store.connection, plan_row, model, candidate.to_dict())
+    if binding is None:
+        raise ValueError("trunk release plan has no immutable candidate binding")
+    inputs, output = binding["inputs"], binding["output"]
+    window = store.connection.execute("SELECT * FROM release_windows WHERE id=?", (inputs.window_id,)).fetchone()
+    batch = store.connection.execute("SELECT * FROM batches WHERE name=?", (row["batch"],)).fetchone()
+    if (window is None or batch is None
+            or (window["authority"], window["target"])
+            != (authority, target_ref)
+            or type(window["operation_id"]) is not str or not window["operation_id"]
+            or window["opened"] != inputs.window_opened):
+        # TrunkCandidate's content model intentionally binds inputs through
+        # inputs_id/digest; its SQL envelope carries the window identity.
+        raise ValueError("trunk candidate window or batch is missing or mismatched")
+    output_row = store.connection.execute("SELECT * FROM trunk_candidates WHERE id=?", (output.id,)).fetchone()
+    if (output_row is None or output_row["window_id"] != inputs.window_id
+            or inputs.batch != row["batch"] or inputs.authority != authority
+            or inputs.repository != candidate.repository or inputs.target != target_ref
+            or inputs.base != previous or inputs.policy_digest != model.policy_digest
+            or batch["authority"] != authority or batch["project"] != candidate.repository
+            or batch["policy_digest"] != model.policy_digest
+            or row["repository"] != str(repository)
+            or plan_row["authority"] != authority or plan_row["batch"] != row["batch"]
+            or plan_row["target"] != target_ref or plan_row["candidate_id"] != candidate.id
+            or json.loads(plan_row["candidate"]) != candidate.to_dict()
+            or output.no_op or output.candidate_ref is None):
+        raise ValueError("trunk promotion differs from its immutable candidate input/output binding")
+    if (candidate.authority, candidate.target, candidate.base, candidate.commit,
+            candidate.tree, candidate.parents) != (
+            authority, target_ref, previous, commit, row["tree"], parents):
+        raise ValueError("trunk candidate core differs from the promotion's authority, target, base or Git metadata")
+    if row["candidate_id"] != candidate.id:
+        raise ValueError("trunk promotion candidate ID differs from the canonical candidate core")
+    if (gitops.parents_of(repository, commit) != parents
+            or gitops.tree_of(repository, commit) != candidate.tree):
+        raise ValueError("actual trunk Git parents/tree differ from the immutable candidate")
+    expected_parents = [inputs.base]
+    for _, tip in inputs.lane_tips:
+        if tip != inputs.base and tip not in expected_parents:
+            expected_parents.append(tip)
+    if candidate.parents != tuple(expected_parents):
+        raise ValueError("trunk candidate parent order does not match the complete frozen lane input manifest")
+
+    plan_record = json.loads(plan_row["record"])
+    if model.to_dict() != plan_record or model.id != plan_row["id"]:
+        raise ValueError("trunk plan content ID or canonical record is invalid")
+    gate = policy["gates"]["release"]
+    if (model.gate != "release" or model.candidate_id != candidate.id
+            or (plan_row["target"], candidate.base, candidate.commit, candidate.tree)
+            != (candidate.target, previous, commit, row["tree"])
+            or isinstance(model, ApprovalPlan) and model.required_approvals != gate.get("approvals", 0)):
+        raise ValueError("trunk plan is not bound to the exact candidate and trusted release gate")
+    trusted_at_intent = store.connection.execute(
+        "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
+        (authority, row["created"]),
+    ).fetchone()
+    if (trusted_at_intent is None or trusted_at_intent["digest"] != model.policy_digest
+            or trusted_policy(ctx, model.policy_digest) != policy):
+        raise ValueError("trunk policy was not trusted at promotion intent or differs from the retained trusted policy")
+    required_approvals = policy["gates"]["release"].get("approvals", 0)
+    approval_ids = tuple(json.loads(row["approvals"]))
+    if (promotion.approvals != approval_ids or len(set(approval_ids)) != len(approval_ids)
+            or len(approval_ids) < required_approvals):
+        raise ValueError("trunk promotion does not contain the required recorded approval identities")
+    from .contracts import Approval
+    authors = set(trunk_candidates.input_authors(inputs))
+    principals = set()
+    for approval_id in approval_ids:
+        approval = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if (approval is None or approval["plan_id"] != plan_row["id"]
+                or approval["candidate_id"] != candidate.id or approval["granted_at"] > row["created"]
+                or approval["identity_kind"] != "trusted-principal"
+                or approval["by_identity"] in authors
+                or approval["by_identity"] in principals
+                or approval["expires_at"] <= row["created"]
+                or (approval["revoked_at"] is not None and approval["revoked_at"] <= row["created"])):
+            raise ValueError("trunk approvals must be distinct non-author principals valid at promotion intent")
+        principals.add(approval["by_identity"])
+        grant_value = json.loads(approval["record"])
+        grant = Approval(grant_value["plan_id"], grant_value["candidate_id"], grant_value["by"],
+                         grant_value["review"], grant_value["granted_at"], grant_value["expires_at"])
+        if (grant.id != approval_id or grant.to_dict() != grant_value
+                or (grant.plan_id, grant.candidate_id, grant.by, grant.review,
+                    grant.granted_at, grant.expires_at)
+                != (approval["plan_id"], approval["candidate_id"], approval["by_identity"],
+                    approval["review"], approval["granted_at"], approval["expires_at"])):
+            raise ValueError("trunk approval row differs from its canonical recorded grant")
+
+    if row["proof_kind"] == "approval-authorization":
+        if not isinstance(model, ApprovalPlan):
+            raise ValueError("trunk approval-only promotion is not bound to an approval plan")
+        if row["receipt_id"] is not None or row["proof_id"] != promotion.approval_authorization_id:
+            raise ValueError("trunk approval-only proof discriminator is malformed")
+        _validate_approval_authorization(ctx, row, model, candidate, policy)
+        proof_id = promotion.approval_authorization_id
+    else:
+        if row["receipt_id"] is None or row["proof_id"] != row["receipt_id"]:
+            raise ValueError("trunk CI proof discriminator is malformed")
+        receipt_row = store.connection.execute("SELECT * FROM receipts WHERE id=?", (row["receipt_id"],)).fetchone()
+        if (receipt_row is None or receipt_row["plan_id"] != plan_row["id"]
+                or receipt_row["authority"] != authority or receipt_row["outcome"] != "passed"
+                or receipt_row["issued_at"] > row["created"]):
+            raise ValueError("trunk receipt is missing or bound to another plan/authority")
+        receipt_value = json.loads(receipt_row["record"])
+        receipt = Receipt.from_dict(receipt_value)
+        if (receipt.to_dict() != receipt_value or receipt.issued_at != receipt_row["issued_at"]
+                or receipt.id != row["receipt_id"] or receipt.plan_id != plan_row["id"]
+                or receipt.candidate_id != candidate.id or receipt.target != target_ref
+                or receipt.base != previous or receipt.commit != commit or receipt.tree != candidate.tree
+                or receipt.outcome != "passed"):
+            raise ValueError("trunk receipt does not record a passing result for this exact candidate")
+        receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref, historical=True)
+        if receipt_status != "evidence-valid" or receipt_check.get("outcome") != "passed":
+            raise ValueError("trunk receipt evidence cannot be validated historically")
+        from . import signer
+        if not signer.verify_historical(ctx.root, receipt.payload(), receipt_row["signature"],
+                                        receipt.verifier["fingerprint"]):
+            raise ValueError("trunk receipt SSHSIG does not verify against its recorded verifier fingerprint")
+        from .batches import Failure
+        from .verifier import verify_weakening_intent_proof
+        try:
+            verify_weakening_intent_proof(store.connection, row)
+        except Failure as exc:
+            raise ValueError("trunk test-weakening authorization proof cannot be validated") from exc
+        proof_id = receipt.id
+
+    proof_bytes = trunk_proof.encode_landing_proof(
+        authority=authority, repository=str(repository), target=target_ref,
+        old=previous, new=commit, tree=candidate.tree, parents=parents,
+        window_id=inputs.window_id, operation_id=window["operation_id"],
+        promotion_id=row["id"], plan_id=plan_row["id"], candidate_id=candidate.id,
+        input_id=inputs.id, input_digest=inputs.id.split(":", 1)[1],
+        trunk_candidate_id=output.id, trunk_candidate_digest=output.id.split(":", 1)[1],
+        policy_digest=model.policy_digest, proof_kind=row["proof_kind"], proof_id=proof_id,
+    )
+    if policy["authority"]["mode"] == "mirror":
+        _verify_trunk_provider_phase(store, authority, row, window, proof_bytes, policy)
+    return target_ref, row["finished"]
+
+
 def verify_landed_release_edge(ctx, repository, authority, target_ref, previous, commit):
     """Validate evidence for one landed release as of its recorded intent."""
     store = ctx.store
@@ -797,6 +1081,17 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     if len(rows) != 1:
         raise ValueError("release transition has no unique landed release promotion")
     row = rows[0]
+    plan_row = store.connection.execute("SELECT * FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+    if plan_row is None:
+        raise ValueError("release plan is missing")
+    try:
+        selected = json.loads(plan_row["policy"])
+        from . import topology
+        managed = topology.managed_topology(selected)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError("retained release policy topology is malformed") from exc
+    if managed is not None and managed.topology == "trunk-only":
+        return _verify_landed_trunk_edge(ctx, repository, authority, target_ref, previous, commit, row, plan_row, selected)
     from .contracts import Approval, ApprovalOnlyPromotion, ApprovalPlan, Promotion, Receipt
     from .verifier import assess, stored_approval_plan, trusted_policy
 
@@ -851,7 +1146,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
         raise ValueError("release candidate does not match its promotion and real parents")
     if gitops.parents_of(repository, commit) != parents or gitops.tree_of(repository, commit) != candidate.tree:
         raise ValueError("actual release Git parents/tree differ from the landed candidate")
-    plan = store.connection.execute("SELECT * FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+    plan = plan_row
     if (plan is None or plan["gate"] != "release" or plan["target"] != target_ref
             or plan["candidate_id"] != candidate.id or plan["authority"] != authority
             or plan["batch"] != row["batch"] or candidate_row["batch"] != row["batch"]):

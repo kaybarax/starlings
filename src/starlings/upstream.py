@@ -21,7 +21,7 @@ import subprocess
 
 from . import audit, gitops, provenance, release_windows, signer
 from .batches import Failure, default_owner, invalid
-from .policy import PolicyError, parse
+from .policy import PolicyError, effective_targets, parse
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, current_trust, trusted_policy
 
@@ -115,6 +115,11 @@ def governing(ctx, authority, trusted_only=False, result=None):
 
 def branches(policy):
     return policy["release"], policy["staging"]
+
+
+def target_branches(policy):
+    """Resolve configured authority targets without aliasing a managed trunk."""
+    return effective_targets(policy)
 
 
 def heads(authority, policy):
