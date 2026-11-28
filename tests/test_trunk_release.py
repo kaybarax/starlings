@@ -6,6 +6,7 @@ from fixtures import git
 from starlings import provenance, release, signer
 from starlings.batches import Failure
 from starlings.policy import render
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 import test_trunk_candidates
 
 
@@ -164,6 +165,105 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM promotions").fetchone()[0], 0)
         window = ctx.store.connection.execute("SELECT state,outcome FROM release_windows").fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("closed", "failure"))
+
+    def test_real_service_fence_accepts_own_local_cas_then_provider_confirmation(self):
+        ctx, local = self.prepare()
+        mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative", "modeGeneration": "trunk-composition-service-test",
+            "modeConfigurationDigest": "sha256:" + "c" * 64,
+        })
+        authority_context = AuthorityContext(
+            mode, principal_id="trunk-composition-service-principal",
+            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+        )
+        service = AuthorityService(ctx, authority_context, local)
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        self.assertEqual(expected.data["topology"], "trunk-only")
+        self.assertEqual(expected.data["targetRef"], "refs/heads/main")
+        self.assertEqual(
+            expected.data["expectedUpstreamTargetObjectId"],
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"),
+        )
+        before = expected.data["expectedLocalTargetObjectId"]
+        provider_before = expected.data["expectedUpstreamTargetObjectId"]
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "publish", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            expected.data,
+            "trunk-composition-service-release-001",
+        ))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.operation_handle["state"], "succeeded")
+        self.assertEqual(response.data["state"], "published")
+        self.assertNotEqual(git(local, "rev-parse", "refs/heads/main"), before)
+        self.assertEqual(git(local, "rev-parse", "refs/heads/main"), response.data["commit"])
+        self.assertNotEqual(provider_before, response.data["commit"])
+        self.assertEqual(
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"),
+            response.data["commit"],
+        )
+        self.assertEqual(ctx.store.connection.execute(
+            "SELECT state FROM promotions WHERE plan_id=?", (response.data["planId"],),
+        ).fetchone()[0], "landed")
+        self.assertEqual(ctx.store.connection.execute(
+            "SELECT state FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()[0], "complete")
+        window = ctx.store.connection.execute(
+            "SELECT state,outcome FROM release_windows",
+        ).fetchone()
+        self.assertEqual((window["state"], window["outcome"]), ("closed", "success"))
+
+    def test_real_service_fence_parks_trust_version_drift_before_provider_dispatch(self):
+        ctx, local = self.prepare()
+        mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative", "modeGeneration": "trunk-composition-stale-test",
+            "modeConfigurationDigest": "sha256:" + "d" * 64,
+        })
+        authority_context = AuthorityContext(
+            mode, principal_id="trunk-composition-stale-principal",
+            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+        )
+        service = AuthorityService(ctx, authority_context, local)
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        old_provider = expected.data["expectedUpstreamTargetObjectId"]
+        provider = self.fixture.mirror.upstream
+        changed = []
+
+        def rotate_trust_version_before_dispatch(point, _facts):
+            if point == "trunk-provider-before-dispatch" and not changed:
+                with ctx.store.transaction() as tx:
+                    tx.execute(
+                        "UPDATE trusted_policies SET seq=seq+1 WHERE authority=?", (str(local),),
+                    )
+                changed.append(True)
+
+        ctx.hook = rotate_trust_version_before_dispatch
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "publish", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            expected.data,
+            "trunk-composition-stale-release-001",
+        ))
+        self.assertTrue(changed, "the test must reach the provider pre-dispatch fence")
+        self.assertFalse(response.ok)
+        self.assertEqual(
+            git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"), old_provider,
+        )
+        self.assertNotEqual(
+            git(provider, "rev-parse", "refs/heads/main"),
+            git(local, "rev-parse", "refs/heads/main"),
+        )
+        journal = ctx.store.connection.execute(
+            "SELECT state,details FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()
+        self.assertEqual(journal["state"], "complete")
+        self.assertEqual(json.loads(journal["details"])["providerReadback"], "owner-fence-refused-before-dispatch")
+        window = ctx.store.connection.execute(
+            "SELECT state,outcome FROM release_windows",
+        ).fetchone()
+        self.assertEqual((window["state"], window["outcome"]), ("ambiguous", None))
 
 
 if __name__ == "__main__":
