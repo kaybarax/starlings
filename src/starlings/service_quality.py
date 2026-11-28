@@ -349,7 +349,7 @@ def start_run(service, request):
     try:
         status, result = runner.run(
             service.context, args["planId"], force_fresh=args.get("forceFresh", False),
-            timeout=timeout, owner=operation, interrupt=execution_interrupt(),
+            timeout=timeout, owner=args.get("owner") or operation, interrupt=execution_interrupt(),
         )
     except batches.Failure as exc:
         if exc.status == "failed":

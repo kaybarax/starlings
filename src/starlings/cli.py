@@ -15,6 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
+from . import cli_client
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
 from .gitops import GitError
@@ -314,6 +315,8 @@ def perform(args, json_output=False):
         return demo.run(args.directory, json_output)
     if args.command == "authority" and args.action == "check-intent":
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
+    if args.command in ("plan", "run", "cancel", "check"):
+        return cli_client.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):
         return batch_command(args)
     root = args.directory.resolve(strict=True)
