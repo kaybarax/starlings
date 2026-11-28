@@ -60,7 +60,7 @@ class StagingQueueTests(unittest.TestCase):
                 protected_targets=protected_targets,
             )
 
-    def close_window(self, window, operation="window-queue-test"):
+    def close_window(self, window, operation="window-queue-test", outcome="success", evidence=None):
         with audit.scope(
             self.context.store, method="release.execute", operation_id=operation,
             correlation_id="corr-" + operation, principal_id="release-owner",
@@ -68,8 +68,8 @@ class StagingQueueTests(unittest.TestCase):
             configuration_digest="sha256:" + "c" * 64,
         ):
             return release_windows.close(
-                self.context.store, window["id"], window["version"], "success",
-                evidence={"observed": self.head},
+                self.context.store, window["id"], window["version"], outcome,
+                evidence=evidence or {"observed": self.head},
             )
 
     def test_window_queue_survives_reopen_and_generic_execute_cannot_bypass(self):
@@ -110,6 +110,25 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(executed.operation_handle["phase"], "release-window-queued")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
 
+    def test_queue_snapshot_is_pinned_after_more_than_32_progress_updates(self):
+        self.open_window("window-drain-pinned-origin")
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-pinned-origin"))
+        operation_id = accepted.data["operation"]["id"]
+        before = staging_queue.snapshot_for_operation(self.context.store, operation_id)
+        with self.context.store.transaction() as connection:
+            row = connection.execute("SELECT progress_json FROM operations WHERE id = ?", (operation_id,)).fetchone()
+            progress = json.loads(row["progress_json"])
+            progress.extend({"phase": "readiness-held", "at": 2000 + index, "reason": "not_ready"} for index in range(40))
+            from starlings.operations import _bounded_progress
+            connection.execute("UPDATE operations SET progress_json = ? WHERE id = ?",
+                               (json.dumps(_bounded_progress(progress), separators=(",", ":")), operation_id))
+        after = staging_queue.snapshot_for_operation(self.context.store, operation_id)
+        self.assertEqual(after, before)
+        handle = client.get_operation(operation_id).data
+        self.assertNotIn("policy", json.dumps(handle))
+        self.assertEqual(client.execute_operation(operation_id).operation_handle["phase"], "release-window-queued")
+
     def test_owner_read_seam_returns_durable_queue_in_created_then_id_order(self):
         self.open_window("window-ordering")
         self.context.store.clock = lambda: 1234.0
@@ -123,6 +142,20 @@ class StagingQueueTests(unittest.TestCase):
         ))
         self.assertEqual([entry["queueOrder"]["created"] for entry in entries], [1234.0, 1234.0])
         self.assertEqual({entry["snapshot"]["selectedLanes"][0]["id"] for entry in entries}, {"lane-a", "lane-b"})
+        window = release_windows.get(self.context.store, entries[0]["releaseWindowId"])
+        self.close_window(window, "window-ordering")
+        selected = entries[0]
+        result = client.submit(Request(
+            "release.advance",
+            {"windowId": selected["releaseWindowId"], "operationId": selected["operationId"],
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-stage-equal-clock-order",
+        ))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(client.get_operation(selected["operationId"]).data["state"], "succeeded")
+        remaining = client.get_operation(entries[1]["operationId"]).data
+        self.assertEqual(remaining["phase"], "release-window-queued")
 
     def test_private_snapshot_projection_holds_for_every_operation_phase(self):
         self.open_window()
@@ -176,6 +209,223 @@ class StagingQueueTests(unittest.TestCase):
         self.assertTrue(response.ok, response.error)
         self.assertEqual(response.operation_handle["state"], "succeeded")
         self.assertEqual(response.data["value"]["batch"], "queue-batch")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+
+    def test_release_advance_reserves_and_runs_one_linked_child_with_truthful_pending_result(self):
+        window = self.open_window("window-drain-success")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-drain-success"))
+        self.assertTrue(queued.ok)
+        parent_id = queued.data["operation"]["id"]
+        self.close_window(window, "window-drain-success")
+        advance = Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent_id,
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-drain-success",
+        )
+        response = coordinator.submit(advance)
+        self.assertTrue(response.ok, response.error)
+        parent = coordinator.get_operation(parent_id).data
+        self.assertEqual(parent["state"], "succeeded")
+        terminal = parent["terminalOutcome"]["data"]
+        self.assertTrue(terminal["candidateCreated"])
+        self.assertFalse(terminal["targetAdvanced"])
+        self.assertTrue(terminal["followupNeeded"])
+        child_id = terminal["candidateOperationId"]
+        child = coordinator.get_operation(child_id).data
+        self.assertEqual((child["method"], child["state"]), ("candidate.stage", "succeeded"))
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+        # A guessed child handle is not a public way to replay the reserved work.
+        self.assertEqual(coordinator.execute_operation(child_id).operation_handle["state"], "succeeded")
+
+    def test_release_advance_wrong_parent_fence_does_not_drain_later_queue(self):
+        window = self.open_window("window-drain-fence")
+        coordinator = self.service()
+        first = coordinator.accept_operation(self.stage_request(key="queue-stage-drain-first", lanes=["lane-a"]))
+        second = coordinator.accept_operation(self.stage_request(key="queue-stage-drain-second", lanes=["lane-b"]))
+        self.close_window(window, "window-drain-fence")
+        request = Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": second.data["operation"]["id"],
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-wrong-selected-parent",
+        )
+        refused = coordinator.submit(request)
+        self.assertFalse(refused.ok)
+        self.assertEqual(refused.error.code, "stale_candidate")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertEqual(first.data["operation"]["phase"], "release-window-queued")
+
+    def test_first_ready_skips_and_terminalizes_an_earlier_stale_queue(self):
+        window = self.open_window("window-drain-readiness-order")
+        coordinator = self.service()
+        first = coordinator.accept_operation(self.stage_request(key="queue-stage-readiness-first", lanes=["lane-a"]))
+        second = coordinator.accept_operation(self.stage_request(key="queue-stage-readiness-second", lanes=["lane-b"]))
+        with self.context.store.transaction() as connection:
+            connection.execute("UPDATE lanes SET tip = ? WHERE batch = ? AND name = ?",
+                               ("0" * 40, "queue-batch", "lane-a"))
+        self.close_window(window, "window-drain-readiness-order")
+        request = Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": second.data["operation"]["id"],
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-first-ready",
+        )
+        response = coordinator.submit(request)
+        self.assertTrue(response.ok, response.error)
+        stale = coordinator.get_operation(first.data["operation"]["id"]).data
+        self.assertEqual((stale["state"], stale["phase"]), ("parked", "readiness-held"))
+        self.assertIn("queued_selectedLanes_changed", json.dumps(stale["progress"]))
+        self.assertEqual(coordinator.get_operation(second.data["operation"]["id"]).data["state"], "succeeded")
+
+    def test_owner_entry_revalidates_selection_after_a_barriered_lane_tip_change(self):
+        window = self.open_window("window-drain-owner-race")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-owner-race"))
+        parent_id = queued.data["operation"]["id"]
+        self.close_window(window, "window-drain-owner-race")
+        changed = False
+
+        def mutate_after_selection(point, info):
+            nonlocal changed
+            if point == "release-drain-owner-entry" and not changed:
+                changed = True
+                with self.context.store.transaction() as connection:
+                    connection.execute("UPDATE lanes SET tip = ? WHERE batch = ? AND name = ?",
+                                       ("0" * 40, "queue-batch", "lane-a"))
+
+        self.context.hook = mutate_after_selection
+        response = coordinator.submit(Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent_id,
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-owner-race",
+        ))
+        self.assertFalse(response.ok)
+        parent = coordinator.get_operation(parent_id).data
+        self.assertEqual(parent["state"], "failed")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertEqual(self.fixture.head("dev"), self.head)
+
+    def test_closed_success_failure_and_reconciled_windows_each_allow_revalidated_drain(self):
+        coordinator = self.service()
+        for index, outcome in enumerate(("success", "failure", "reconciled")):
+            with self.subTest(outcome=outcome):
+                name = f"window-drain-outcome-{index}"
+                window = self.open_window(name)
+                parent = coordinator.accept_operation(self.stage_request(
+                    key=f"queue-stage-outcome-{index}", lanes=["lane-a" if index != 1 else "lane-b"],
+                )).data["operation"]["id"]
+                self.close_window(window, name, outcome=outcome,
+                                  evidence={"phase": "completed", "observed": self.head})
+                response = coordinator.submit(Request(
+                    "release.advance",
+                    {"windowId": window["id"], "operationId": parent,
+                     "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+                    {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+                    f"queue-advance-outcome-{index}",
+                ))
+                self.assertTrue(response.ok, response.error)
+                self.assertEqual(coordinator.get_operation(parent).data["state"], "succeeded")
+
+    def test_open_or_mislinked_window_cannot_authorize_a_drain(self):
+        window = self.open_window("window-drain-open")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-open-window"))
+        parent_id = queued.data["operation"]["id"]
+        advance = Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent_id,
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-open-window",
+        )
+        held = coordinator.submit(advance)
+        self.assertTrue(held.ok)
+        self.assertFalse(held.data["advanced"])
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.close_window(window, "window-drain-open")
+        wrong_link = Request(
+            "release.advance",
+            {**advance.arguments, "windowId": "window_wrong"}, advance.expected,
+            "queue-advance-wrong-window-link",
+        )
+        refused = coordinator.submit(wrong_link)
+        self.assertFalse(refused.ok)
+        self.assertEqual(refused.error.code, "stale_candidate")
+
+    def test_reservation_audit_failure_rolls_back_parent_claim_and_child(self):
+        window = self.open_window("window-drain-audit-rollback")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-audit-rollback"))
+        parent_id = queued.data["operation"]["id"]
+        self.close_window(window, "window-drain-audit-rollback")
+        before = self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0]
+        original_append = audit.append
+
+        def fail_only_child_intent(store, context, event, **fields):
+            if context.method == "candidate.stage" and event == "intent":
+                raise AuditFailure("injected child audit failure", context)
+            return original_append(store, context, event, **fields)
+
+        with patch("starlings.operations.audit.append", side_effect=fail_only_child_intent):
+            refused = coordinator.submit(Request(
+                "release.advance",
+                {"windowId": window["id"], "operationId": parent_id,
+                 "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+                {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+                "queue-advance-audit-rollback",
+            ))
+        self.assertFalse(refused.ok)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before + 1)
+        self.assertIsNone(staging_queue.drain_child_for_operation(self.context.store, parent_id))
+        self.assertEqual(coordinator.get_operation(parent_id).data["phase"], "release-window-queued")
+
+    def test_two_drainers_reserve_one_child_and_effect(self):
+        window = self.open_window("window-drain-two-connections")
+        coordinator = self.service()
+        queued = coordinator.accept_operation(self.stage_request(key="queue-stage-two-drainers"))
+        parent_id = queued.data["operation"]["id"]
+        self.close_window(window, "window-drain-two-connections")
+        barrier = threading.Barrier(2)
+        def hook(point, info):
+            if point == "release-drain-selected":
+                barrier.wait(timeout=5)
+        request_values = [Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent_id,
+             "expectedRef": self.target, "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            f"queue-advance-two-drainers-{i}",
+        ) for i in range(2)]
+        results = [None, None]
+
+        def drain_in_independent_connection(index):
+            context = self.fixture.context()
+            context.hook = hook
+            client = InProcessClient(AuthorityService(
+                context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
+                self.fixture.authority,
+            ))
+            try:
+                results[index] = client.submit(request_values[index])
+            finally:
+                context.close()
+
+        threads = [threading.Thread(target=drain_in_independent_connection, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        children = [row for row in self.context.store.connection.execute(
+            "SELECT id FROM operations WHERE method = 'candidate.stage' AND idempotency_key LIKE 'release-drain-%'")]
+        self.assertEqual(len(children), 1)
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
 
     def test_close_winning_before_stage_admission_keeps_direct_path_single(self):

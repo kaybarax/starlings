@@ -15,13 +15,14 @@ import secrets
 from typing import Mapping, Protocol
 
 from . import audit, batches, gitops, provenance, staging_queue, verifier
-from .errors import ApiError
+from .errors import ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     IdempotencyConflict,
     InvalidOperation,
     OperationManager,
     current_dispatch_admission,
+    current_release_drain,
     snapshot_request,
 )
 from .store import LeaseLost
@@ -177,6 +178,7 @@ class AuthorityService:
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
             "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
+            "release.advance",
         })
 
     def capabilities(self):
@@ -256,7 +258,7 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "provenance.baseline.set":
             return self.submit(request)
-        if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
+        if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance"}:
             return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
@@ -291,6 +293,8 @@ class AuthorityService:
             # This method is a queue-only worker request. All accepted rows are
             # parked in the durable queue and generic execute cannot dispatch it.
             return _failure("parked_conflict")
+        if request.method == "release.advance":
+            return self._advance_release(request)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def accept_operation(self, request: Request) -> Response:
@@ -302,7 +306,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method)
         if denial:
@@ -319,6 +323,7 @@ class AuthorityService:
             "history.accept_out_of_band": self._validate_out_of_band_request,
             "candidate.stage": self._validate_candidate_stage_request,
             "release.enqueue": self._validate_release_enqueue_request,
+            "release.advance": self._validate_release_advance_request,
         }[request.method]
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
@@ -433,6 +438,283 @@ class AuthorityService:
             return _failure("stale_candidate")
         return None
 
+    def _validate_release_advance_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request")
+        if set(request.arguments) != {"windowId", "operationId", "expectedRef", "expectedHead", "expectedVersion"}:
+            return _failure("invalid_request")
+        if set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}:
+            return _failure("invalid_request")
+        args, expected = request.arguments, request.expected
+        if (type(args["windowId"]) is not str or not args["windowId"]
+                or type(args["operationId"]) is not str or not args["operationId"]
+                or type(args["expectedRef"]) is not str or not args["expectedRef"]
+                or type(args["expectedHead"]) is not str or len(args["expectedHead"]) not in (40, 64)
+                or any(char not in "0123456789abcdef" for char in args["expectedHead"])
+                or type(args["expectedVersion"]) is not int or args["expectedVersion"] < 0):
+            return _failure("invalid_request")
+        if (expected["expectedRef"] != args["expectedRef"]
+                or expected["expectedObjectId"] != args["expectedHead"]
+                or expected["resourceVersion"] != args["expectedVersion"]
+                or type(expected["resourceVersion"]) is not int or expected["resourceVersion"] < 0):
+            return _failure("invalid_request")
+        if not check_head:
+            return None
+        try:
+            head = gitops.ref_value(self.authority, expected["expectedRef"])
+            baseline = provenance.get_active_baseline(self.context.store, str(self.authority), expected["expectedRef"])
+            version = baseline["version"] if baseline else 0
+            if head != expected["expectedObjectId"] or version != expected["resourceVersion"]:
+                return _failure("stale_candidate")
+        except (OSError, ValueError, TypeError):
+            return _failure("stale_candidate")
+        return None
+
+    def _advance_release(self, request):
+        """Select and drain exactly the server's first-ready queued request."""
+        from . import operations
+        if self.authority is None:
+            return _failure("unsupported")
+        authority = str(self.authority)
+        try:
+            queued = staging_queue.queued_for_drain(self.context.store, authority)
+            ready = []
+            holds = []
+            for item in queued:
+                check = staging_queue.readiness(self.context.store, authority, item)
+                if check.get("ready"):
+                    ready.append((item, check))
+                else:
+                    holds.append({"operationId": item["operationId"], "reason": check.get("reason")})
+                    if check.get("stale"):
+                        self._hold_stale_parent(item["operationId"], check.get("reason", "readiness_changed"))
+            if not ready:
+                return Response(True, {"advanced": False, "readiness": holds})
+            item, selected = ready[0]
+            args = request.arguments
+            if (args["operationId"] != item["operationId"] or args["windowId"] != selected["windowId"]
+                    or request.expected != {"resourceVersion": selected["resourceVersion"],
+                                            "expectedRef": selected["target"],
+                                            "expectedObjectId": selected["expectedHead"]}):
+                return _failure("stale_candidate", details={
+                    "reason": "selected_parent_or_current_fence_changed",
+                    "selectedOperationId": item["operationId"], "selectedWindowId": selected["windowId"],
+                    "target": selected["target"], "expectedHead": selected["expectedHead"],
+                    "resourceVersion": selected["resourceVersion"], "readiness": holds,
+                })
+            self.context.hook("release-drain-selected", {
+                "operationId": item["operationId"], "snapshotDigest": selected["snapshotDigest"],
+                "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"],
+            })
+            child_link = staging_queue.drain_child_for_operation(self.context.store, item["operationId"])
+            child_context = None
+            if child_link is not None:
+                child_id = child_link.get("operationId")
+                child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
+                if child_row is None:
+                    return _failure("parked_conflict", details={"reason": "reserved_child_missing"})
+                if child_row["state"] in {"running", "parked"}:
+                    self._mark_drain_uncertain(item["operationId"], child_link, "child_outcome_uncertain")
+                    return _failure("parked_conflict", resource_ref=child_id,
+                                    details={"reason": "child_outcome_uncertain", "childOperationId": child_id})
+                if child_row["state"] in {"succeeded", "failed"}:
+                    self._settle_drain_parent(item["operationId"], child_row, child_link)
+                    return self._drain_parent_response(item["operationId"], holds)
+                child_context = self._child_audit_context(child_row, selected)
+            else:
+                reserved = self._reserve_drain_child(item, selected, holds)
+                if isinstance(reserved, Response):
+                    return reserved
+                child_id, child_context, child_link = reserved
+            capability = staging_queue._issue_drain_capability(
+                self.context.store, item["operationId"], child_id, selected["snapshotDigest"],
+                selected["target"], selected["expectedHead"], selected["resourceVersion"],
+                self.authority_context.principal_id, child_context,
+            )
+            token = operations._release_drain.set(capability)
+            try:
+                child_response = self.execute_operation(child_id)
+            finally:
+                operations._release_drain.reset(token)
+            handle = child_response.operation_handle
+            if handle is None:
+                handle_response = self.get_operation(child_id)
+                handle = handle_response.data if handle_response.ok else None
+            if handle is None or handle["state"] in {"running", "parked"}:
+                self._mark_drain_uncertain(item["operationId"], child_link, "child_outcome_uncertain")
+                return _failure("parked_conflict", resource_ref=child_id,
+                                details={"reason": "child_outcome_uncertain", "childOperationId": child_id})
+            child_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (child_id,)).fetchone()
+            self._settle_drain_parent(item["operationId"], child_row, child_link)
+            return self._drain_parent_response(item["operationId"], holds)
+        except Exception:
+            return _failure("parked_conflict")
+
+    def _reserve_drain_child(self, item, selected, holds):
+        from . import operations
+        parent_id = item["operationId"]
+        parent_row = self.context.store.connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
+        if parent_row is None or parent_row["state"] != "accepted" or parent_row["phase"] != "release-window-queued":
+            return _failure("stale_candidate", details={"reason": "selected_parent_changed"})
+        parent_request = json.loads(parent_row["request_json"])
+        arguments = parent_request["arguments"]
+        if parent_row["method"] == "release.enqueue":
+            child_arguments = {"batch": arguments["batch"], "laneIds": [arguments["laneId"]]}
+        else:
+            child_arguments = {"batch": arguments["batch"], "laneIds": list(arguments["laneIds"])}
+        child_request = Request("candidate.stage", child_arguments, {
+            "resourceVersion": selected["resourceVersion"], "expectedRef": selected["target"],
+            "expectedObjectId": selected["expectedHead"],
+        }, "release-drain-" + secrets.token_hex(16))
+        child_eval = self._audit_evaluation("candidate.stage")
+        child_id = "op_" + secrets.token_hex(16)
+        now = self.context.store.clock()
+        link = {"operationId": child_id, "releaseWindowId": selected["windowId"],
+                "snapshotDigest": selected["snapshotDigest"], "target": selected["target"],
+                "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"],
+                "readiness": "reserved"}
+        progress = json.loads(parent_row["progress_json"])
+        progress.append({"phase": "release-window-draining", "at": now,
+                        "releaseDrainChild": link})
+        with self.context.store.transaction() as connection:
+            current = connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
+            if (current is None or current["state"] != "accepted" or current["phase"] != "release-window-queued"
+                    or current["version"] != parent_row["version"]
+                    or staging_queue.drain_child_for_operation(self.context.store, parent_id) is not None):
+                return _failure("stale_candidate", details={"reason": "parent_claim_changed"})
+            latest = staging_queue.snapshot_for_operation(self.context.store, parent_id)
+            if latest is None or latest["digest"] != selected["snapshotDigest"]:
+                return _failure("stale_candidate", details={"reason": "queue_snapshot_changed"})
+            fresh = staging_queue.readiness(self.context.store, str(self.authority), item)
+            if (not fresh.get("ready") or fresh.get("expectedHead") != selected["expectedHead"]
+                    or fresh.get("resourceVersion") != selected["resourceVersion"]):
+                return _failure("stale_candidate", details={"reason": fresh.get("reason", "readiness_changed")})
+            parent_request_current = json.loads(current["request_json"])
+            if parent_request_current != parent_request:
+                return _failure("stale_candidate", details={"reason": "parent_request_changed"})
+            child_id, _, child_context = self.operations.accept_in(
+                connection, child_request, authority_evaluation=child_eval,
+                acceptance={"phase": "accepted", "progress": [{"phase": "release-drain-child", "at": now,
+                    "releaseDrainChild": {"parentId": parent_id, "snapshotDigest": selected["snapshotDigest"],
+                                           "releaseWindowId": selected["windowId"], "target": selected["target"],
+                                           "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"]}}],
+                    "auditExpected": {"parentOperationId": parent_id, "releaseWindowId": selected["windowId"],
+                                      "snapshotDigest": selected["snapshotDigest"], "target": selected["target"],
+                                      "expectedHead": selected["expectedHead"], "resourceVersion": selected["resourceVersion"]}},
+                return_context=True,
+            )
+            link["operationId"] = child_id
+            changed = connection.execute(
+                "UPDATE operations SET progress_json = ?, updated = ?, version = version + 1 "
+                "WHERE id = ? AND state = 'accepted' AND phase = 'release-window-queued' AND version = ?",
+                (json.dumps(operations._bounded_progress(progress), separators=(",", ":")), now, parent_id, parent_row["version"]),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("queued parent claim lost its compare-and-set")
+        return child_id, child_context, link
+
+    def _child_audit_context(self, child_row, selected):
+        from . import audit
+        intent = self.context.store.connection.execute(
+            "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
+            (child_row["id"],),
+        ).fetchone()
+        record = json.loads(intent["record"]) if intent else {}
+        evaluations = tuple(record.get("authorityEvaluations", []))
+        return audit.AuditContext("corr_" + child_row["id"][3:], child_row["id"], child_row["method"],
+                                  child_row["principal_id"], child_row["service_mode"],
+                                  child_row["mode_generation"], record.get("modeConfigurationDigest"), evaluations)
+
+    def _mark_drain_uncertain(self, parent_id, link, reason):
+        from . import operations
+        with self.context.store.transaction() as connection:
+            row = connection.execute("SELECT progress_json FROM operations WHERE id = ?", (parent_id,)).fetchone()
+            if row is None:
+                return
+            progress = json.loads(row["progress_json"])
+            for item in progress:
+                child = item.get("releaseDrainChild") if type(item) is dict else None
+                if child and child.get("operationId") == link.get("operationId"):
+                    child["readiness"] = "reconciliation-required"
+                    child["reason"] = reason
+            connection.execute("UPDATE operations SET progress_json = ?, updated = ?, version = version + 1 WHERE id = ?",
+                               (json.dumps(operations._bounded_progress(progress), separators=(",", ":")),
+                                self.context.store.clock(), parent_id))
+
+    def _hold_stale_parent(self, parent_id, reason):
+        from . import operations
+        with self.context.store.transaction() as connection:
+            parent = connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
+            if parent is None or parent["state"] != "accepted" or parent["phase"] != "release-window-queued":
+                return
+            context = self._child_audit_context(parent, {})
+            now = self.context.store.clock()
+            progress = json.loads(parent["progress_json"])
+            progress.append({"phase": "readiness-held", "at": now, "reason": reason})
+            error = ServiceError.create("stale_candidate", details={"reason": reason}).to_dict()
+            terminal, encoded = operations._canonical({"ok": False, "error": error}, operations.MAX_TERMINAL_BYTES)
+            audit.append(self.context.store, context, "intent", connection=connection,
+                         expected={"reason": reason, "requestDigest": parent["request_digest"]})
+            changed = connection.execute(
+                "UPDATE operations SET state = 'parked', phase = 'readiness-held', terminal_json = ?, progress_json = ?, "
+                "updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted' AND phase = 'release-window-queued'",
+                (encoded.decode("ascii"), json.dumps(operations._bounded_progress(progress), separators=(",", ":")),
+                 now, parent_id),
+            ).rowcount
+            if changed == 1:
+                audit.append(self.context.store, context, "outcome", connection=connection, outcome="parked")
+
+    def _settle_drain_parent(self, parent_id, child_row, link):
+        from . import operations
+        with self.context.store.transaction() as connection:
+            parent = connection.execute("SELECT * FROM operations WHERE id = ?", (parent_id,)).fetchone()
+            if parent is None or parent["state"] in {"succeeded", "failed", "parked"}:
+                return
+            child_outcome = json.loads(child_row["terminal_json"]) if child_row["terminal_json"] else None
+            if child_outcome is None or child_row["state"] not in {"succeeded", "failed"}:
+                return
+            state = "succeeded" if child_outcome.get("ok") is True else "failed"
+            outcome = {"ok": state == "succeeded", "data": {
+                "candidateOperationId": child_row["id"], "candidateOutcome": child_outcome,
+                "candidateCreated": bool(child_outcome.get("ok") is True and
+                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") in {"ok", "pending"}),
+                "targetAdvanced": bool(child_outcome.get("ok") is True and
+                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") == "ok"),
+                "followupNeeded": bool(child_outcome.get("ok") is True and
+                    isinstance(child_outcome.get("data"), dict) and child_outcome["data"].get("status") == "pending"),
+                "stagedBy": child_row["principal_id"],
+            }} if state == "succeeded" else {"ok": False, "error": child_outcome.get("error")}
+            _, encoded = operations._canonical(outcome, operations.MAX_TERMINAL_BYTES)
+            progress = json.loads(parent["progress_json"])
+            progress.append({"phase": "release-drain-complete", "at": self.context.store.clock(),
+                             "releaseDrainChild": {"operationId": child_row["id"], "state": child_row["state"],
+                                                   "readiness": "complete"}})
+            changed = connection.execute(
+                "UPDATE operations SET state = ?, phase = ?, terminal_json = ?, progress_json = ?, updated = ?, version = version + 1 "
+                "WHERE id = ? AND state = 'accepted'",
+                (state, "release-drain-complete", encoded.decode("ascii"),
+                 json.dumps(operations._bounded_progress(progress), separators=(",", ":")),
+                 self.context.store.clock(), parent_id),
+            ).rowcount
+            if changed == 1:
+                parent_context = self._child_audit_context(parent, {"snapshotDigest": link.get("snapshotDigest")})
+                audit.append(self.context.store, parent_context, "intent", connection=connection,
+                             expected={"childOperationId": child_row["id"],
+                                       "snapshotDigest": link.get("snapshotDigest"),
+                                       "releaseWindowId": link.get("releaseWindowId")})
+                audit.append(self.context.store, parent_context, "outcome", connection=connection,
+                             outcome="succeeded" if state == "succeeded" else "failed")
+
+    def _drain_parent_response(self, parent_id, holds):
+        handle = self.operations.get(parent_id)
+        if handle is None:
+            return _failure("parked_conflict")
+        if handle["state"] == "failed" and handle["terminalOutcome"]:
+            error = handle["terminalOutcome"].get("error")
+            return Response(False, error=from_stored(error),
+                            operation_handle=handle)
+        return Response(True, {"parentOperation": handle, "readiness": holds}, operation_handle=handle)
+
     def _admit_operation_dispatch(self, connection, row, request_value, audit_context):
         if row["method"] != "candidate.stage":
             return None
@@ -441,14 +723,21 @@ class AuthorityService:
         if validation is not None:
             return {"terminal": OperationManager._response_value(validation)}
         authority = str(self.authority)
-        metadata = staging_queue.acceptance_metadata(
-            self.context.store, connection, request, row["id"], row["created"], authority,
-            mode_generation=row["mode_generation"],
-            mode_configuration_digest=audit_context.configuration_digest,
-            requester=row["principal_id"],
-        )
-        if metadata["phase"] == "release-window-queued":
-            return {"queued": metadata}
+        drain_capability = current_release_drain()
+        if drain_capability is not None:
+            if not staging_queue.validate_drain_capability(
+                self.context.store, drain_capability, row["id"], request.expected,
+            ):
+                return {"terminal": {"ok": False, "error": ServiceError.create("stale_candidate").to_dict()}}
+        else:
+            metadata = staging_queue.acceptance_metadata(
+                self.context.store, connection, request, row["id"], row["created"], authority,
+                mode_generation=row["mode_generation"],
+                mode_configuration_digest=audit_context.configuration_digest,
+                requester=row["principal_id"],
+            )
+            if metadata["phase"] == "release-window-queued":
+                return {"queued": metadata}
         batch_row = connection.execute("SELECT staging FROM batches WHERE name = ?", (request.arguments["batch"],)).fetchone()
         target = f"refs/heads/{batch_row['staging']}"
         reserved = staging_queue.reserve_stage_lease(
@@ -457,6 +746,9 @@ class AuthorityService:
             mode_generation=row["mode_generation"],
             mode_configuration_digest=audit_context.configuration_digest,
             audit_context=audit_context,
+            drain_capability=drain_capability,
+            expected_head=request.expected["expectedObjectId"],
+            resource_version=request.expected["resourceVersion"],
         )
         if reserved.get("queue"):
             queued = staging_queue.acceptance_metadata(
@@ -487,10 +779,18 @@ class AuthorityService:
             staging_queue.release_unstarted_admission(admission, store=self.context.store)
             return _failure("parked_conflict")
         try:
+            drain_capability = current_release_drain()
+            if drain_capability is not None:
+                self.context.hook("release-drain-owner-entry", {
+                    "parent": drain_capability.parent_id, "child": audit_context.operation_id,
+                })
+                if not staging_queue.validate_drain_owner(self.context.store, str(self.authority), drain_capability):
+                    return _failure("stale_candidate")
             status, result = batches.stage(
                 self.context, request.arguments["batch"], request.arguments["laneIds"],
                 owner=audit_context.operation_id, allow_unprotected=False,
                 _admitted_lease=lease, _expected_head=request.expected["expectedObjectId"],
+                _drain_capability=drain_capability,
             )
         except batches.Failure as exc:
             code = "stale_candidate" if exc.status == "stale" else ("invalid_request" if exc.status == "invalid" else "parked_conflict")

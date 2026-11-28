@@ -751,7 +751,7 @@ def apply_resolution(ctx, b, old, tips, names, resolution, review, result):
 
 def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
           allow_unprotected=False, *, _release_permit=None, _admitted_lease=None,
-          _expected_head=None):
+          _expected_head=None, _drain_capability=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
@@ -790,7 +790,13 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                     ctx.store, str(authority), _release_permit, connection=connection,
                 )
                 from . import staging_queue
-                staging_queue.require_no_backlog(connection, str(authority))
+                baseline = provenance.get_active_baseline(ctx.store, str(authority), target)
+                staging_queue.require_no_backlog(
+                    connection, str(authority), drain_capability=_drain_capability,
+                    store=ctx.store, child_id=owner, target=target,
+                    expected_head=_expected_head,
+                    resource_version=baseline["version"] if baseline else 0,
+                )
             lease = _admitted_lease
         else:
             def admit(connection):
@@ -798,7 +804,13 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                     ctx.store, str(authority), _release_permit, connection=connection,
                 )
                 from . import staging_queue
-                staging_queue.require_no_backlog(connection, str(authority))
+                baseline = provenance.get_active_baseline(ctx.store, str(authority), target)
+                staging_queue.require_no_backlog(
+                    connection, str(authority), drain_capability=_drain_capability,
+                    store=ctx.store, child_id=owner, target=target,
+                    expected_head=_expected_head,
+                    resource_version=baseline["version"] if baseline else 0,
+                )
             lease = ctx.store.acquire(
                 f"target:{authority}:{target}", owner, seconds,
                 admission_check=admit,
