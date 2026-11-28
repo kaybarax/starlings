@@ -54,6 +54,10 @@ def append(store, context, event, *, connection=None, **fields):
         "intent": {"expected", "requestDigest"},
         "dispatch-intent": {"expected", "requestDigest"},
         "outcome": {"outcome"},
+        "provenance-baseline": {
+            "targetRef", "baselineRecordId", "previousBaselineRecordId",
+            "version", "changed", "reason", "outcome",
+        },
         "git": {"operation", "refs", "digest", "status"},
         "check-evidence": {"resourceRefs", "evidenceId", "outcome"},
     }

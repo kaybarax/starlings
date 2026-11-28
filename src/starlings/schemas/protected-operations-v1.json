@@ -188,7 +188,7 @@
       "method": "provenance.baseline.set",
       "authority": "uid-0",
       "rationale": "Tier A ST-D27 reserves the provenance baseline for uid 0.",
-      "requestSchema": "admin"
+      "requestSchema": "provenance_baseline"
     },
     {
       "method": "recovery.reconcile",

@@ -14,7 +14,7 @@ from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, verifier
+from . import audit, batches, gitops, provenance, verifier
 from .errors import ApiError
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -23,6 +23,7 @@ from .operations import (
     OperationManager,
     snapshot_request,
 )
+from .store import LeaseLost
 
 
 class ServiceConfigurationError(ValueError):
@@ -170,7 +171,10 @@ class AuthorityService:
 
     @property
     def supported_methods(self):
-        return frozenset({"capabilities.get", "resource.list", "policy.trust"})
+        return frozenset({
+            "capabilities.get", "resource.list", "policy.trust",
+            "provenance.baseline.set",
+        })
 
     def capabilities(self):
         mode = self.authority_context.mode
@@ -182,7 +186,7 @@ class AuthorityService:
             "capabilityIds": ["authority.service.in_process.v1", "authority.operations.durable.v1"],
             "supportedMethods": sorted(self.supported_methods),
             "deferredFeatures": [
-                "idempotency", "audit_events", "release_windows",
+                "release_windows",
                 "socket_transport", "mcp_adapter"
             ],
         }
@@ -250,6 +254,8 @@ class AuthorityService:
             return _failure("unsupported", "authority.mode.configure is unavailable in cooperative mode")
         if isinstance(request, Request) and request.method == "policy.trust":
             return self.submit(request)
+        if isinstance(request, Request) and request.method == "provenance.baseline.set":
+            return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
@@ -273,6 +279,8 @@ class AuthorityService:
             return Response(False, error=denial)
         if request.method == "policy.trust":
             return self._trust(request, authority_result)
+        if request.method == "provenance.baseline.set":
+            return self._set_baseline(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def accept_operation(self, request: Request) -> Response:
@@ -284,7 +292,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method)
         if denial:
@@ -295,14 +303,19 @@ class AuthorityService:
             return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
         # Shape and trusted-context validation must still hold on a retry. The
         # current ref fence runs only for a key that has not been accepted.
-        shape_error = self._validate_trust_request(request, check_head=False, require_key=True)
+        validator = (
+            self._validate_baseline_request
+            if request.method == "provenance.baseline.set"
+            else self._validate_trust_request
+        )
+        shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
             return shape_error
         try:
             evaluation = self._audit_evaluation(request.method)
             operation_id, validation_error = self.operations.accept(
                 request,
-                validate_new=lambda: self._validate_trust_request(request, require_key=True),
+                validate_new=lambda: validator(request, require_key=True),
                 authority_evaluation=evaluation,
             )
             if validation_error is not None:
@@ -419,6 +432,118 @@ class AuthorityService:
             if observed != expected_head:
                 return _failure("stale_candidate", "expected authority ref head is stale", "refresh_candidate_and_replan")
         return None
+
+    def _validate_baseline_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request")
+        if set(request.arguments) != {"targetRef", "reason"}:
+            return _failure("invalid_request")
+        if set(request.expected) != {
+            "resourceVersion", "expectedRef", "expectedObjectId",
+            "expectedBaselineRecordId",
+        }:
+            return _failure("invalid_request")
+        if self.authority is None:
+            return _failure("unsupported")
+        target_ref = request.arguments["targetRef"]
+        reason = request.arguments["reason"]
+        expected = request.expected
+        if type(target_ref) is not str or expected["expectedRef"] != target_ref:
+            return _failure("invalid_request")
+        if type(reason) is not str or not reason.strip() or len(reason) > 1024 or any(ord(char) < 32 for char in reason):
+            return _failure("invalid_request")
+        try:
+            provenance._authority_ref(str(self.authority), target_ref)
+        except (TypeError, ValueError):
+            return _failure("invalid_request")
+        version = expected["resourceVersion"]
+        record_id = expected["expectedBaselineRecordId"]
+        object_id = expected["expectedObjectId"]
+        if type(version) is not int or version < 0:
+            return _failure("invalid_request")
+        if (version == 0) != (record_id is None):
+            return _failure("invalid_request")
+        if record_id is not None:
+            if type(record_id) is not str or not record_id.startswith("baseline-provenance:"):
+                return _failure("invalid_request")
+            try:
+                provenance.digest(record_id.split(":", 1)[1], "expected baseline record id")
+            except ValueError:
+                return _failure("invalid_request")
+        if type(object_id) is not str or len(object_id) not in (40, 64) or any(char not in "0123456789abcdef" for char in object_id):
+            return _failure("invalid_request")
+        if not check_head:
+            return None
+        try:
+            active = provenance.get_active_baseline(
+                self.context.store, str(self.authority), target_ref,
+            )
+            observed = gitops.ref_value(self.authority, target_ref)
+        except (ValueError, OSError):
+            return _failure("invalid_request")
+        if observed != object_id:
+            return _failure("stale_candidate")
+        actual_version = active["version"] if active is not None else 0
+        actual_record = active["record"]["id"] if active is not None else None
+        if (actual_version, actual_record) != (version, record_id):
+            return _failure("stale_candidate")
+        return None
+
+    def _set_baseline(self, request, authority_result):
+        validation = self._validate_baseline_request(request)
+        if validation is not None:
+            return validation
+        expected = request.expected
+        target_ref = request.arguments["targetRef"]
+        reason = request.arguments["reason"]
+        context = audit.current()
+        if context is None or context[0] is not self.context.store or context[1].method != request.method:
+            return _failure("parked_conflict")
+        audit_context = context[1]
+        lease = None
+        try:
+            lease = self.context.store.acquire(
+                f"target:{self.authority}:{target_ref}", audit_context.operation_id, 600,
+            )
+            with self.context.store.transaction() as connection:
+                self.context.store.check(connection, lease)
+                previous = provenance.get_active_baseline(
+                    self.context.store, str(self.authority), target_ref,
+                )
+                selected = provenance.set_active_baseline(
+                    self.context.store, self.authority, str(self.authority),
+                    target_ref, expected["expectedObjectId"],
+                    expected_version=expected["resourceVersion"],
+                    expected_record_id=expected["expectedBaselineRecordId"],
+                    connection=connection,
+                )
+                audit.append(
+                    self.context.store, audit_context, "provenance-baseline",
+                    connection=connection, targetRef=target_ref,
+                    baselineRecordId=selected["record"]["id"],
+                    previousBaselineRecordId=previous["record"]["id"] if previous else None,
+                    version=selected["version"], changed=selected["changed"],
+                    reason=reason,
+                    outcome="selected" if selected["changed"] else "unchanged",
+                )
+        except ValueError as exc:
+            if any(marker in str(exc) for marker in ("changed", "refresh", "does not equal")):
+                return _failure("stale_candidate")
+            return _failure("invalid_request")
+        except audit.AuditFailure:
+            raise
+        except Exception:
+            return _failure("parked_conflict")
+        finally:
+            if lease is not None:
+                try:
+                    self.context.store.release(lease)
+                except LeaseLost:
+                    pass
+        return Response(True, {
+            "record": selected["record"], "version": selected["version"],
+            "changed": selected["changed"], "authorityResult": authority_result,
+        })
 
     def _trust(self, request, authority_result):
         validation = self._validate_trust_request(request)

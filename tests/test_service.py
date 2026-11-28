@@ -39,11 +39,13 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(result.data["serviceMode"], "cooperative")
         self.assertEqual(
             result.data["supportedMethods"],
-            ["capabilities.get", "policy.trust", "resource.list"],
+            ["capabilities.get", "policy.trust", "provenance.baseline.set", "resource.list"],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
         self.assertNotIn("durable_operations", result.data["deferredFeatures"])
-        self.assertNotIn("provenance.baseline.set", result.data["supportedMethods"])
+        self.assertNotIn("idempotency", result.data["deferredFeatures"])
+        self.assertNotIn("audit_events", result.data["deferredFeatures"])
+        self.assertIn("provenance.baseline.set", result.data["supportedMethods"])
 
     def test_resource_list_reads_current_owner_state(self):
         batches.prepare(self.context, "batch1", ["lane1"], self.fixture.authority)
@@ -160,7 +162,7 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
 
     def test_unimplemented_protected_operations_fail_closed_before_writes(self):
-        for method in ("authority.mode.configure", "provenance.baseline.set", "release.open"):
+        for method in ("authority.mode.configure", "release.open"):
             with self.subTest(method=method):
                 result = self.client.call(Request(method))
                 self.assertFalse(result.ok)

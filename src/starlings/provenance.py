@@ -1,8 +1,8 @@
 """Immutable, content-addressed records for integration baselines and candidates.
 
-These helpers are internal storage primitives. They do not expose a baseline
-mutation through the service or CLI; the protected baseline operation is a
-later milestone. A staged candidate records the exact target head it was built
+These helpers are internal storage primitives. Baseline records are immutable;
+the protected service operation selects one through a separately versioned
+active pointer. A staged candidate records the exact target head it was built
 on and proves its Git first parent against the object database before storing.
 """
 
@@ -253,6 +253,110 @@ def get_baseline(store, authority, target_ref, baseline_head):
     if value != record.to_dict() or value["id"] != record.id:
         raise ValueError("stored baseline provenance record is malformed or has a conflicting content ID")
     return value
+
+
+def get_active_baseline(store, authority, target_ref):
+    """Return the explicit active baseline selection, validating all bindings."""
+    row = store.connection.execute(
+        "SELECT active.record_id, active.version, active.updated, baseline.authority, "
+        "baseline.target_ref, baseline.baseline_head, baseline.record_json "
+        "FROM provenance_active_baselines AS active "
+        "LEFT JOIN provenance_baselines AS baseline ON baseline.record_id = active.record_id "
+        "WHERE active.authority=? AND active.target_ref=?",
+        (authority, target_ref),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["authority"] != authority or row["target_ref"] != target_ref:
+        raise ValueError("active baseline pointer conflicts with its authority or target binding")
+    value = json.loads(row["record_json"])
+    record = BaselineProvenance(authority, target_ref, row["baseline_head"])
+    if value != record.to_dict() or value.get("id") != row["record_id"]:
+        raise ValueError("active baseline record is malformed or has a conflicting content ID")
+    return {
+        "record": value,
+        "version": row["version"],
+        "updated": row["updated"],
+    }
+
+
+def set_active_baseline(
+    store, repository, authority, target_ref, baseline_head, *,
+    expected_version, expected_record_id, connection=None,
+):
+    """Append the verified baseline and CAS the explicit active pointer.
+
+    A missing pointer is version 0 with no expected record. Replacements must
+    name both the exact version and record they observed. No caller may infer
+    the selected baseline from historical record order.
+    """
+    if type(expected_version) is not int or expected_version < 0:
+        raise ValueError("expected baseline version must be a nonnegative integer")
+    if expected_record_id is not None:
+        if (type(expected_record_id) is not str
+                or not expected_record_id.startswith("baseline-provenance:")):
+            raise ValueError("expected baseline record id is invalid")
+        digest(expected_record_id.split(":", 1)[1], "expected baseline record id")
+    if (expected_version == 0) != (expected_record_id is None):
+        raise ValueError("an empty baseline selection requires version 0 and no record id")
+
+    # The service holds the shared target lease across selection and commit.
+    # Recheck the branch inside the transaction in case it moved before that
+    # lease was acquired.
+    BaselineProvenance(authority, target_ref, baseline_head)
+    if gitops.resolve(repository, baseline_head) != baseline_head:
+        raise ValueError("baseline head is not an actual commit in the authority object database")
+    if gitops.ref_value(repository, target_ref) != baseline_head:
+        raise ValueError("baseline head does not equal the authority target ref")
+
+    with _transaction(store, connection) as tx:
+        if gitops.ref_value(repository, target_ref) != baseline_head:
+            raise ValueError("baseline head changed before active selection")
+        stored = record_baseline(
+            store, repository, authority, target_ref, baseline_head, connection=tx,
+        )
+        current = tx.execute(
+            "SELECT record_id, version FROM provenance_active_baselines "
+            "WHERE authority=? AND target_ref=?",
+            (authority, target_ref),
+        ).fetchone()
+        if current is None:
+            if expected_version != 0 or expected_record_id is not None:
+                raise ValueError("active baseline selection changed; refresh and retry")
+            now = store.clock()
+            tx.execute(
+                "INSERT INTO provenance_active_baselines(authority, target_ref, record_id, version, updated) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (authority, target_ref, stored.id, now),
+            )
+            return {"record": stored.to_dict(), "version": 1, "updated": now, "changed": True}
+
+        # Validate the pointer target even when a caller is about to replace it;
+        # a corrupt cross-authority pointer must never be silently overwritten.
+        active = tx.execute(
+            "SELECT authority, target_ref FROM provenance_baselines WHERE record_id=?",
+            (current["record_id"],),
+        ).fetchone()
+        if active is None or active["authority"] != authority or active["target_ref"] != target_ref:
+            raise ValueError("active baseline pointer conflicts with its authority or target binding")
+        if current["version"] != expected_version or current["record_id"] != expected_record_id:
+            raise ValueError("active baseline selection changed; refresh and retry")
+        if current["record_id"] == stored.id:
+            selected = get_active_baseline(store, authority, target_ref)
+            return {**selected, "changed": False}
+        next_version = expected_version + 1
+        changed = tx.execute(
+            "UPDATE provenance_active_baselines SET record_id=?, version=?, updated=? "
+            "WHERE authority=? AND target_ref=? AND version=? AND record_id=?",
+            (stored.id, next_version, store.clock(), authority, target_ref,
+             expected_version, expected_record_id),
+        ).rowcount
+        if changed != 1:
+            raise ValueError("active baseline selection changed; refresh and retry")
+        return {
+            "record": stored.to_dict(), "version": next_version,
+            "updated": store.clock(), "changed": True,
+        }
 
 
 def get_staged_candidate(store, authority, target_ref, candidate_id):

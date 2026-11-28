@@ -1820,14 +1820,15 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/admin"
+              "$ref": "#/$defs/provenance_baseline"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedBaselineFence",
               "required": [
                 "resourceVersion",
                 "expectedRef",
-                "expectedObjectId"
+                "expectedObjectId",
+                "expectedBaselineRecordId"
               ]
             },
             "delegationToken": {
@@ -3875,6 +3876,7 @@
             "dispatch-intent",
             "git",
             "check-evidence",
+            "provenance-baseline",
             "outcome"
           ]
         },
@@ -3913,6 +3915,33 @@
         "evidenceId": {
           "type": "string",
           "minLength": 1
+        },
+        "targetRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "baselineRecordId": {
+          "type": "string",
+          "pattern": "^baseline-provenance:[0-9a-f]{64}$"
+        },
+        "previousBaselineRecordId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^baseline-provenance:[0-9a-f]{64}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         }
       },
       "allOf": [
@@ -3960,6 +3989,41 @@
         "candidateId": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "ExpectedBaselineFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId",
+        "expectedBaselineRecordId"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedBaselineRecordId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^baseline-provenance:[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -4487,6 +4551,25 @@
         "approverPrincipalId": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "provenance_baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "targetRef",
+        "reason"
+      ],
+      "properties": {
+        "targetRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         }
       }
     },
