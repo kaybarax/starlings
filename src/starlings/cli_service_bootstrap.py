@@ -426,7 +426,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
         from .cli import default_state
         state_dir = default_state(args.directory)
     if state_dir is None:
-        _fail("--state-dir or an existing project policy with a valid project name is required")
+        _fail("--state-dir or STARLINGS_STATE_DIR is required (or provide an existing project policy with a valid project name)")
     state_dir = Path(state_dir).absolute()
 
     if access == "read":
