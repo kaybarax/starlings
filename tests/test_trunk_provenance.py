@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 
 from fixtures import Mirror, git
-from starlings import audit, gitops, promotion, provenance, release_windows, trunk_candidates, trunk_proof, verifier
-from starlings.contracts import ApprovalAuthorization, ApprovalOnlyPromotion, Candidate
+from starlings import audit, gitops, promotion, provenance, release_windows, runner, signer, trunk_candidates, trunk_proof, verifier
+from starlings.contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Candidate, Promotion
 from starlings.policy import parse, render
 
 
@@ -174,6 +174,102 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
                      json.dumps(details, sort_keys=True), now, now + 1),
                 )
         return ctx, repository, window, inputs, output, plan_row, candidate, auth, promoted
+
+    def _create_ci_landed(self, *, duplicate_principal=False):
+        policy = parse(self.mirror.policy)
+        policy["authority"] = {"mode": "local-bare"}
+        policy["gates"]["release"]["approvals"] = 2
+        self.mirror.policy = render(policy)
+        from test_trunk_candidates import TrunkCandidateFlowTests
+        now = 1700000000.0
+        ctx = TrunkCandidateFlowTests._context(
+            self, (("lane-a", self.tip_a), ("lane-b", self.tip_b)),
+            scope="full", approvals=2, clock=lambda: now,
+        )
+        self.addCleanup(ctx.close)
+        signer.init(ctx.root)
+        operation_id = "trunk-ci-release-op"
+        correlation_id = "trunk-ci-release-corr"
+        with audit.scope(ctx.store, method="release.execute", operation_id=operation_id, correlation_id=correlation_id):
+            window, permit, target_lease = TrunkCandidateFlowTests._window(
+                self, ctx, operation_id, correlation_id,
+            )
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            output, _ = trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            _, plan_result = verifier.plan(ctx, "trunk-batch", "release", release_permit=permit)
+            plan_id = plan_result["plan_id"]
+            plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            plan_model, candidate_value, _, valid = verifier.validate_stored_plan(plan_row, ctx.store.connection)
+            self.assertTrue(valid)
+            self.assertEqual(json.loads(plan_row["policy"])["gates"]["release"]["approvals"], 2)
+            # Approval grants and the CI run exercise their real owner gates;
+            # release-window write admission remains bound to its operation lease.
+            ctx.store.release(target_lease)
+
+            first = promotion.approve_principal(
+                ctx, plan_id, "independent:one", 86400, "review:one", owner=operation_id,
+                _release_permit=permit,
+            )[1]
+            approvals = [first["approval_id"]]
+            if duplicate_principal:
+                duplicate = Approval(plan_id, candidate_value["id"], "independent:one", "review:forged-second",
+                                     now, now + 86400)
+                with ctx.store.transaction() as tx:
+                    tx.execute(
+                        "INSERT INTO approvals(id,plan_id,candidate_id,by_identity,review,granted_at,expires_at,revoked_at,record,identity_kind) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,'trusted-principal')",
+                        (duplicate.id, plan_id, candidate_value["id"], "independent:one", "review:forged-second",
+                         now, now + 86400, None, json.dumps(duplicate.to_dict(), sort_keys=True)),
+                    )
+                approvals.append(duplicate.id)
+            else:
+                second = promotion.approve_principal(
+                    ctx, plan_id, "independent:two", 86400, "review:two", owner=operation_id,
+                    _release_permit=permit,
+                )[1]
+                approvals.append(second["approval_id"])
+
+            run_status, run_result = runner.run(ctx, plan_id)
+            self.assertEqual(run_status, "ok", getattr(run_result, "message", run_result))
+            receipt_id = run_result["receipt_id"]
+            check_status, check_result = verifier.check(ctx, receipt_id, target=candidate_value["target"])
+            self.assertEqual(check_status, "ok", getattr(check_result, "message", check_result))
+            receipt = ctx.store.connection.execute("SELECT * FROM receipts WHERE id=?", (receipt_id,)).fetchone()
+            self.assertEqual(receipt["outcome"], "passed")
+            self.assertEqual(receipt["signature"][:6], "-----B")
+            historical_status, historical_check = verifier.assess(
+                ctx, receipt_id, target=candidate_value["target"], historical=True,
+            )
+            self.assertEqual((historical_status, historical_check["outcome"]), ("evidence-valid", "passed"))
+
+            release_windows.close(ctx.store, window["id"], window["version"], "success",
+                                  evidence={"fixture": "real signed CI receipt; promotion row is a verification fixture"},
+                                  permit=permit)
+
+        candidate = Candidate(
+            candidate_value["repository"], candidate_value["authority"], candidate_value["target"],
+            candidate_value["base"], tuple(candidate_value["parents"]), candidate_value["tree"],
+            candidate_value["commit"],
+        )
+        created, finished = now, now + 1
+        promoted = Promotion(
+            plan_id, receipt_id, tuple(approvals), candidate.target, candidate.base, candidate.commit,
+            candidate.tree, candidate.parents, finished,
+        )
+        repository = Path(ctx.store.connection.execute(
+            "SELECT mirror FROM batches WHERE name='trunk-batch'",
+        ).fetchone()[0])
+        with ctx.store.transaction() as tx:
+            tx.execute(
+                "INSERT INTO promotions(id,batch,gate,plan_id,receipt_id,proof_kind,proof_id,candidate_id,approvals,authority,repository,target,old,new,tree,parents,sources,state,observed,record_id,record,created,finished) "
+                "VALUES (?,?, 'release', ?,?,'ci-receipt',?,?,?,?,?,?,?,?,?,?,?,'landed',?,?,?, ?,?)",
+                ("promotion-ci-fixture-1", "trunk-batch", plan_id, receipt_id, receipt_id,
+                 candidate.id, json.dumps(approvals), str(self.mirror.upstream), str(repository),
+                 candidate.target, candidate.base, candidate.commit, candidate.tree,
+                 json.dumps(candidate.parents), "{}", candidate.commit, promoted.id,
+                 json.dumps(promoted.to_dict(), sort_keys=True), created, finished),
+            )
+        return ctx, repository, candidate.to_dict()
 
     def test_landed_local_bare_trunk_edge_uses_real_candidate_and_closed_window(self):
         ctx, repository, _, _, _, _, candidate, _, _ = self._create_landed()
@@ -409,6 +505,24 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binding digests"):
             provenance.verify_landed_release_edge(
                 ctx, repository, str(self.mirror.upstream), candidate["target"], inputs.base, candidate["commit"],
+            )
+
+    def test_ci_signed_trunk_receipt_accepts_two_distinct_historical_approval_principals(self):
+        ctx, repository, candidate = self._create_ci_landed()
+        status, check = verifier.assess(ctx, ctx.store.connection.execute(
+            "SELECT receipt_id FROM promotions WHERE id='promotion-ci-fixture-1'",
+        ).fetchone()[0], target=candidate["target"], historical=True)
+        self.assertEqual((status, check["outcome"]), ("evidence-valid", "passed"))
+        result = provenance.verify_landed_release_edge(
+            ctx, repository, str(self.mirror.upstream), candidate["target"], candidate["base"], candidate["commit"],
+        )
+        self.assertEqual(result[0], candidate["target"])
+
+    def test_ci_signed_trunk_receipt_rejects_distinct_approval_ids_from_one_principal(self):
+        ctx, repository, candidate = self._create_ci_landed(duplicate_principal=True)
+        with self.assertRaisesRegex(ValueError, "distinct non-author principals"):
+            provenance.verify_landed_release_edge(
+                ctx, repository, str(self.mirror.upstream), candidate["target"], candidate["base"], candidate["commit"],
             )
 
 

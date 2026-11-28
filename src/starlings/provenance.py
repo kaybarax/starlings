@@ -976,9 +976,9 @@ def _verify_landed_trunk_edge(ctx, repository, authority, target_ref, previous, 
         raise ValueError("trunk plan content ID or canonical record is invalid")
     gate = policy["gates"]["release"]
     if (model.gate != "release" or model.candidate_id != candidate.id
-            or (model.target, model.base, model.commit, model.tree)
-            != (candidate.target, candidate.base, candidate.commit, candidate.tree)
-            or model.required_approvals != gate.get("approvals", 0)):
+            or (plan_row["target"], candidate.base, candidate.commit, candidate.tree)
+            != (candidate.target, previous, commit, row["tree"])
+            or isinstance(model, ApprovalPlan) and model.required_approvals != gate.get("approvals", 0)):
         raise ValueError("trunk plan is not bound to the exact candidate and trusted release gate")
     trusted_at_intent = store.connection.execute(
         "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
@@ -993,15 +993,19 @@ def _verify_landed_trunk_edge(ctx, repository, authority, target_ref, previous, 
             or len(approval_ids) < required_approvals):
         raise ValueError("trunk promotion does not contain the required recorded approval identities")
     from .contracts import Approval
+    authors = set(trunk_candidates.input_authors(inputs))
+    principals = set()
     for approval_id in approval_ids:
         approval = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
         if (approval is None or approval["plan_id"] != plan_row["id"]
                 or approval["candidate_id"] != candidate.id or approval["granted_at"] > row["created"]
                 or approval["identity_kind"] != "trusted-principal"
-                or approval["by_identity"] in set(model.authors)
+                or approval["by_identity"] in authors
+                or approval["by_identity"] in principals
                 or approval["expires_at"] <= row["created"]
                 or (approval["revoked_at"] is not None and approval["revoked_at"] <= row["created"])):
-            raise ValueError("a trunk approval was not valid for this candidate at promotion intent")
+            raise ValueError("trunk approvals must be distinct non-author principals valid at promotion intent")
+        principals.add(approval["by_identity"])
         grant_value = json.loads(approval["record"])
         grant = Approval(grant_value["plan_id"], grant_value["candidate_id"], grant_value["by"],
                          grant_value["review"], grant_value["granted_at"], grant_value["expires_at"])
