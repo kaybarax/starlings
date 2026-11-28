@@ -168,8 +168,6 @@ class PortPlanIntegrationTests(VerifierCase):
     def port_policy(self, timeout=5, task_scope="none"):
         from test_verifier import parse, render, standard_policy
         policy_data = parse(standard_policy()) | {"schema": 2}
-        policy_data["checks"]["journey"] = ["python3", "-c", "pass"]
-        policy_data["artifacts"] = {}
         policy_data["port"] = {"schema": 1, "argv": ["python3", "checks/port.py"]}
         policy_data["limits"]["timeout_seconds"] = timeout
         if task_scope != "none":
@@ -177,12 +175,18 @@ class PortPlanIntegrationTests(VerifierCase):
         return render(policy_data)
 
     def inventory_fixture(self, *, task_scope="none"):
+        from test_verifier import parse, render
+        policy_data = parse(self.port_policy(task_scope=task_scope))
+        # These new inventory-only fixtures exercise the port independently of
+        # the standard journey artifact contract retained by existing tests.
+        policy_data["checks"]["journey"] = ["python3", "-c", "pass"]
+        policy_data["artifacts"] = {}
         files = {
             "checks/port.py": project_inventory_port_source(),
             "tests/cases/one.case": "enabled\n",
             "tests/cases/optional.case": "disabled\n",
         }
-        fixture = self.make(self.port_policy(task_scope=task_scope), files=files)
+        fixture = self.make(render(policy_data), files=files)
         self.ready(fixture)
         return fixture
 
