@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -529,9 +530,40 @@ class RecoveryTests(PromotionCase):
             signer.init(ctx.root)
         self.stage(f, {"ledger.txt": "total = 1\n"})
         plan = self.plan(f)
+        service_record = f.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 1,
+            "authority": str(f.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "recovery-test-v1",
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         env = {**os.environ, "PYTHONPATH": SRC}
+        env.pop("STARLINGS_TEST_GUEST_IMAGE", None)
+        env.pop("STARLINGS_TEST_GUEST_ROOT", None)
         process = subprocess.Popen([sys.executable, "-m", "starlings", "run", plan["plan_id"], "--state-dir", str(f.state), "--directory", str(f.project), "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        tv.wait_for(lambda: (pids / "ready").exists())
+        try:
+            tv.wait_for(lambda: (pids / "ready").exists())
+        except BaseException as exc:
+            for name in ("leader", "child"):
+                pid_file = pids / name
+                if not pid_file.exists():
+                    continue
+                try:
+                    pid = int(pid_file.read_text())
+                    if name == "leader":
+                        os.killpg(pid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+            if process.poll() is None:
+                process.kill()
+            stdout, stderr = process.communicate(timeout=30)
+            raise AssertionError(
+                "run child did not reach the held-check ready marker "
+                f"(exit={process.returncode}, stdout={stdout!r}, stderr={stderr!r})"
+            ) from exc
         process.kill()
         process.communicate(timeout=30)
         leader, child = int((pids / "leader").read_text()), int((pids / "child").read_text())
