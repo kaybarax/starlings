@@ -32,7 +32,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_invalid_matrix(self):
         cases = [
-            (("schema",), True), (("schema",), 2), (("extra",), 1),
+            (("schema",), True), (("schema",), 3), (("extra",), 1),
             (("project",), ""), (("staging",), "main"), (("release",), "bad..ref"),
             (("limits", "cpu_slots"), True), (("limits", "memory_mib"), 0),
             (("limits", "timeout_seconds"), -1), (("limits", "max_guests"), 1.5),

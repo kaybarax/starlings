@@ -1,5 +1,6 @@
 import json
 import itertools
+import os
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import threading
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import audit
+from starlings import audit, store
 from starlings.audit import AuditFailure
 from starlings.operations import IdempotencyConflict, OperationManager
 from starlings.service import (
@@ -124,21 +125,37 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(retry.data["operation"]["state"], "accepted")
 
     def test_accepted_schema8_operation_migrates_then_remains_gettable_and_executable(self):
-        accepted = self.client.accept_operation(self.request())
+        request = self.request()
+        accepted = self.client.accept_operation(request)
         operation_id = accepted.data["operation"]["id"]
         database = self.fixture.state / "starlings.db"
+        accepted_row = dict(self.context.store.connection.execute(
+            "SELECT id, method, principal_id, service_mode, mode_generation, request_digest, request_json, "
+            "state, phase, progress_json, terminal_json, evidence_json, created, updated, version "
+            "FROM operations WHERE id = ?", (operation_id,),
+        ).fetchone())
         self.context.close()
-        connection = sqlite3.connect(database)
-        connection.execute("DROP INDEX operations_idempotency_key_unique")
-        connection.execute("DROP TRIGGER audit_events_no_update")
-        connection.execute("DROP TRIGGER audit_events_no_delete")
-        connection.execute("DROP TABLE audit_events")
-        connection.execute("ALTER TABLE operations DROP COLUMN idempotency_key")
-        connection.execute("UPDATE schema_version SET version = 8")
-        connection.execute("DELETE FROM schema_migrations")
+        schema8_database = database.with_suffix(".schema8")
+        connection = sqlite3.connect(schema8_database)
+        for statement in store.SCHEMA_V8.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (8, 'initialize-schema-8')")
+        connection.execute("INSERT INTO schema_version(version) VALUES (8)")
+        connection.execute(
+            "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, request_digest, request_json, "
+            "state, phase, progress_json, terminal_json, evidence_json, created, updated, version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(accepted_row[key] for key in (
+                "id", "method", "principal_id", "service_mode", "mode_generation", "request_digest", "request_json",
+                "state", "phase", "progress_json", "terminal_json", "evidence_json", "created", "updated", "version",
+            )),
+        )
         connection.commit()
         connection.close()
+        os.chmod(schema8_database, 0o600)
+        schema8_database.replace(database)
         self.context = self.fixture.context()
         service = AuthorityService(self.context, cooperative_context(), self.fixture.authority)
         client = InProcessClient(service)
@@ -158,7 +175,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(evaluation["requiredAuthority"], "uid-0")
         self.assertEqual(evaluation["result"], "not_enforced_cooperative")
         self.assertNotIn("peerUid", evaluation)
-        self.assertEqual(dispatch["expected"], self.request().expected)
+        self.assertEqual(dispatch["expected"], request.expected)
         self.assertEqual(dispatch["requestDigest"], completed.operation_handle["requestDigest"])
 
     def test_key_conflicts_for_principal_method_or_digest_do_not_disclose_handle(self):
