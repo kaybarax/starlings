@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from fixtures import Fixture
 from starlings import batches, signer, verifier
-from starlings.policy import preset, render
+from starlings.policy import parse, preset, render
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 
 
@@ -107,6 +107,33 @@ class QualityServiceTests(unittest.TestCase):
         self.assertNotIn("record", client.call(Request("plan.get", {"resourceId": plan_id})).data)
         stale = Request("plan.create", dict(request.arguments), dict(request.expected, expectedObjectId="0" * 40), "plan-quality-key-02")
         self.assertEqual(client.submit(stale).error.code, "stale_candidate")
+
+    def test_plan_create_dispatch_rejects_trust_aba_after_acceptance_and_replay_is_stable(self):
+        fixture = self.make()
+        context, client = self.open(fixture)
+        request, _ = self.plan_request(client)
+        accepted = client.accept_operation(request)
+        self.assertTrue(accepted.ok, accepted.error)
+        operation_id = accepted.data["operation"]["id"]
+        old_commit = fixture.head("dev")
+        old_digest = context.store.connection.execute(
+            "SELECT digest FROM trusted_policies ORDER BY seq DESC LIMIT 1",
+        ).fetchone()[0]
+        changed = parse((fixture.project / "starlings.toml").read_text())
+        changed["project"] = "fixture-project-b"
+        new_commit = fixture.external_commit("dev", "starlings.toml", render(changed))
+        new_trust = verifier.trust(context, str(fixture.authority), new_commit, "review:policy-b", old_digest)[1]
+        verifier.trust(context, str(fixture.authority), old_commit, "review:policy-a-again", new_trust["digest"])
+        result = client.execute_operation(operation_id)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "stale_candidate")
+        self.assertEqual(result.operation_handle["state"], "failed")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM plans").fetchone()[0], 0)
+        replay = client.submit(request)
+        self.assertFalse(replay.ok)
+        self.assertEqual(replay.operation_handle["id"], operation_id)
+        self.assertEqual(replay.operation_handle["state"], "failed")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM plans").fetchone()[0], 0)
 
     def test_run_start_exact_replay_cached_run_and_force_fresh_are_distinct(self):
         fixture = self.make()

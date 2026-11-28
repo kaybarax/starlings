@@ -205,7 +205,10 @@ def validate_plan_request(service, request, *, check_fence=True, require_key=Fal
 
 
 def create_plan(service, request):
-    invalid = validate_plan_request(service, request, check_fence=False)
+    # Dispatch follows durable acceptance, so repeat the complete mutable
+    # trust/candidate/ref fence here. Exact accepted retries bypass dispatch in
+    # OperationManager and still recover their original handle.
+    invalid = validate_plan_request(service, request, check_fence=True)
     if invalid:
         return invalid
     args, expected = request.arguments, request.expected
