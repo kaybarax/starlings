@@ -75,7 +75,7 @@ class TrunkBatchPreparationTests(unittest.TestCase):
     def test_unexplained_trunk_advance_is_parked_before_refresh(self):
         source, ctx = self.prepare_context()
         self.addCleanup(ctx.close)
-        before = self.select_baseline(ctx, "main")
+        self.select_baseline(ctx, "main")
         with tempfile.TemporaryDirectory(prefix="starlings-trunk-advance-") as temporary:
             clone = Path(temporary) / "clone"
             git(Path(temporary), "clone", "--quiet", "--branch", "main", str(self.fixture.upstream), str(clone))
