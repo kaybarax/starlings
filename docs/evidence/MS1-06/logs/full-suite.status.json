@@ -1,0 +1,9 @@
+{
+  "commit": "0eff7ad7732a4df723dfcd532063f8bd01f0ff9f",
+  "command": "PYTHONPATH=src:tests python3 -m unittest discover -s tests -v",
+  "exit_code": 0,
+  "duration_seconds": 163.58,
+  "stdout_file": "logs/full-suite.stdout.txt",
+  "stderr_file": "logs/full-suite.stderr.txt",
+  "status_source": "sanitized copy of private captured status; source paths made relative; original files retained privately"
+}
