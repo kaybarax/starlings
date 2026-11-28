@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from starlings import audit, batches, gitops, promotion, provenance, release_windows, store, upstream
@@ -203,6 +204,16 @@ class ReleaseWindowStateTests(unittest.TestCase):
             with self.assertRaises(release_windows.WindowConflict):
                 with self.store.transaction() as connection:
                     release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+
+    def test_stale_permit_is_rejected_after_authorized_window_close(self):
+        opened = self.start("op-closed-permit")
+        def close_then_reuse(permit):
+            release_windows.close(self.store, opened["id"], opened["version"], "success",
+                                  evidence={"result": "complete"}, permit=permit)
+            with self.store.transaction() as connection:
+                release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-closed-permit", close_then_reuse, opened)
 
     def test_begin_and_writer_admission_serialize_both_sides_of_the_race(self):
         authority = "authority-A"
@@ -474,6 +485,170 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
             self.assertTrue(response.ok, response.error)
             self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
             self.assertIsNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+
+    def test_coordinator_reconciles_publish_only_from_matching_journal_and_fresh_remote_heads(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish reconcile\n"})
+        self.ready(mirror)
+        close = release_windows.close
+
+        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
+            if outcome == "success":
+                raise RuntimeError("simulated crash before terminal close")
+            return close(store, window_id, expected_version, outcome, **kwargs)
+
+        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
+            with self.assertRaises(RuntimeError):
+                self.release(mirror, "publish")
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            head = gitops.ref_value(mirror.authority, window["target"])
+            lease = ctx.store.connection.execute(
+                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+            ).fetchone()
+            ctx.store.clock = lambda: lease["expires"] + 1
+            service = AuthorityService(
+                ctx,
+                AuthorityContext(
+                    ModeConfiguration.bootstrap({
+                        "deploymentMode": "cooperative", "modeGeneration": "1",
+                        "modeConfigurationDigest": "sha256:" + "a" * 64,
+                    }),
+                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+                ),
+                mirror.authority,
+            )
+            response = service.call(Request(
+                "recovery.reconcile",
+                {"resourceType": "release-window", "windowId": window["id"],
+                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                 "evidenceRef": "test:published-journal"},
+                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
+            ))
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
+            self.assertEqual(response.data["evidence"]["resolution"], "published")
+            self.assertIsNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+
+    def test_coordinator_keeps_publish_intent_ambiguous_when_fresh_remote_is_pre_state(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "unknown publish\n"})
+        self.ready(mirror)
+        actual_run, actual_heads = upstream.run, upstream.heads
+        state = {"push": False}
+
+        def uncertain_push(repository, *args):
+            if args and args[0] == "push":
+                state["push"] = True
+                return SimpleNamespace(returncode=1, stdout="", stderr="lost push response")
+            return actual_run(repository, *args)
+
+        def fail_owner_readback(authority, policy):
+            if state["push"]:
+                state["push"] = False
+                raise upstream.Failure("failed", "upstream", "injected unavailable owner readback")
+            return actual_heads(authority, policy)
+
+        with patch("starlings.upstream.run", side_effect=uncertain_push), patch(
+                "starlings.upstream.heads", side_effect=fail_owner_readback):
+            refused = self.release(mirror, "publish", "failed")
+        self.assertEqual(refused.code, "publish-unconfirmed")
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            head = gitops.ref_value(mirror.authority, window["target"])
+            lease = ctx.store.connection.execute(
+                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+            ).fetchone()
+            ctx.store.clock = lambda: lease["expires"] + 1
+            service = AuthorityService(
+                ctx,
+                AuthorityContext(
+                    ModeConfiguration.bootstrap({
+                        "deploymentMode": "cooperative", "modeGeneration": "1",
+                        "modeConfigurationDigest": "sha256:" + "a" * 64,
+                    }),
+                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+                ),
+                mirror.authority,
+            )
+            response = service.call(Request(
+                "recovery.reconcile",
+                {"resourceType": "release-window", "windowId": window["id"],
+                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                 "evidenceRef": "test:ambiguous-publish"},
+                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
+            ))
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual((response.data["state"], response.data["outcome"]), ("ambiguous", "ambiguous"))
+            self.assertIsNotNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+
+    def test_coordinator_reconciles_known_publish_refusal_from_failed_journal_and_pre_heads(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish refused\n"})
+        self.ready(mirror)
+        actual_run = upstream.run
+
+        def refuse_push(repository, *args):
+            if args and args[0] == "push":
+                return SimpleNamespace(returncode=1, stdout="", stderr="known refusal")
+            return actual_run(repository, *args)
+
+        with patch("starlings.upstream.run", side_effect=refuse_push):
+            refused = self.release(mirror, "publish", "failed")
+        self.assertEqual(refused.code, "publish-refused")
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            head = gitops.ref_value(mirror.authority, window["target"])
+            lease = ctx.store.connection.execute(
+                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+            ).fetchone()
+            ctx.store.clock = lambda: lease["expires"] + 1
+            service = AuthorityService(
+                ctx,
+                AuthorityContext(
+                    ModeConfiguration.bootstrap({
+                        "deploymentMode": "cooperative", "modeGeneration": "1",
+                        "modeConfigurationDigest": "sha256:" + "a" * 64,
+                    }),
+                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+                ),
+                mirror.authority,
+            )
+            journal = ctx.store.connection.execute(
+                "SELECT state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created DESC LIMIT 1",
+            ).fetchone()
+            self.assertIsNotNone(journal)
+            details = json.loads(journal["details"])
+            self.assertEqual(journal["state"], "failed")
+            self.assertEqual(details["operationId"], window["operation_id"])
+            self.assertEqual(details["correlationId"], window["correlation_id"])
+            self.assertEqual(details["expected"], frozen["inputs"]["refs"]["upstream"])
+            self.assertEqual(gitops.ref_value(mirror.authority, "refs/heads/dev"), frozen["inputs"]["refs"]["authority"]["refs/heads/dev"])
+            publish_policy = upstream.governing(ctx, mirror.authority, trusted_only=True)
+            publish_staging = bool(publish_policy["authority"].get("publish_staging", False))
+            self.assertEqual(details["publish_staging"], publish_staging)
+            expected_refspecs = [f"{frozen['inputs']['candidate']['commit']}:refs/heads/main"]
+            if publish_staging:
+                expected_refspecs.append(f"{frozen['inputs']['candidate']['commit']}:refs/heads/dev")
+            self.assertEqual(details["refspecs"], expected_refspecs)
+            classified = service._classify_publish_window(
+                window, frozen["inputs"], frozen["inputs"]["candidate"]["commit"], head,
+                frozen["digest"], "test:failed-publish-journal",
+            )
+            self.assertIsNotNone(classified, {"details": details, "refs": frozen["inputs"]["refs"]})
+            response = service.call(Request(
+                "recovery.reconcile",
+                {"resourceType": "release-window", "windowId": window["id"],
+                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                 "evidenceRef": "test:failed-publish-journal"},
+                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
+            ))
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
+            self.assertEqual(response.data["evidence"]["resolution"], "not-published")
 
     def test_release_capability_allows_own_journaled_writes_and_refuses_competitors(self):
         mirror = self.make()

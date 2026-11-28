@@ -15,7 +15,7 @@ from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, verifier
+from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier
 from .errors import ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -378,13 +378,16 @@ class AuthorityService:
         binding = release_windows._window_binding(store, store.connection.execute(
             "SELECT * FROM release_windows WHERE id = ?", (window["id"],),
         ).fetchone())
-        if (owner_lease is None or owner_lease["owner"] != window["operation_id"]
-                or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding["tokenDigest"]
-                or binding["resource"] != "release-window:" + window["id"]
+        if (binding["resource"] != "release-window:" + window["id"]
                 or binding["requestDigest"] != window["request_digest"]
                 or binding["target"] != window["target"]
+                or binding["owner"] != window["operation_id"]
                 or binding["authorityDigest"] != hashlib.sha256(window["authority"].encode("utf-8")).hexdigest()
                 or binding["correlationId"] != window["correlation_id"]):
+            return _failure("parked_conflict", details={"reason": "release_lease_binding_missing_or_replaced"})
+        if owner_lease is not None and (
+                owner_lease["owner"] != window["operation_id"]
+                or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding["tokenDigest"]):
             return _failure("parked_conflict", details={"reason": "release_lease_binding_missing_or_replaced"})
         if owner_lease is not None and owner_lease["expires"] > store.clock():
             return _failure("parked_conflict", details={"reason": "release_owner_lease_live"})
@@ -419,7 +422,14 @@ class AuthorityService:
               and not promotions):
             evidence = {"resolution": "not-applied", "target": window["target"], "observed": expected["expectedObjectId"],
                         "inputDigest": frozen["digest"], "evidenceRef": args["evidenceRef"]}
+        elif mode == "publish":
+            if any(row["state"] == "landed" and row["new"] == candidate for row in promotions):
+                evidence = self._classify_publish_window(window, inputs, candidate, expected["expectedObjectId"], frozen["digest"], args["evidenceRef"])
+            else:
+                evidence = None
         else:
+            evidence = None
+        if evidence is None:
             permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
             updated = release_windows.mark_ambiguous(
                 store, window["id"], expected["resourceVersion"], reconciler=permit,
@@ -436,6 +446,71 @@ class AuthorityService:
         )
         return Response(True, {"windowId": closed["id"], "state": closed["state"], "outcome": closed["outcome"],
                                "version": closed["version"], "evidence": evidence})
+
+    def _classify_publish_window(self, window, inputs, candidate, local_head, input_digest, evidence_ref):
+        """Classify publication only from a matching journal and fresh remote heads; never write or retry."""
+        try:
+            policy = upstream.governing(self.context, self.authority, trusted_only=True)
+            release_branch, staging_branch = upstream.branches(policy)
+            release_ref, staging_ref = f"refs/heads/{release_branch}", f"refs/heads/{staging_branch}"
+            if window["target"] != release_ref or candidate != local_head:
+                return None
+            local_staging = gitops.ref_value(self.authority, staging_ref)
+            frozen_refs = inputs.get("refs", {}).get("upstream", {})
+            pre = {release_branch: frozen_refs.get(release_branch), staging_branch: frozen_refs.get(staging_branch)}
+            if not all(type(value) is str and len(value) in (40, 64) for value in pre.values()):
+                return None
+            observed_tuple = upstream.heads(self.authority, policy)
+            observed = {release_branch: observed_tuple[0], staging_branch: observed_tuple[1]}
+            publish_staging = bool(policy["authority"].get("publish_staging", False))
+            post = {release_branch: candidate, staging_branch: candidate if publish_staging else pre[staging_branch]}
+            local_pre_staging = inputs.get("refs", {}).get("authority", {}).get(staging_ref)
+            local_post_staging = candidate if publish_staging else local_pre_staging
+            if type(local_pre_staging) is not str:
+                return None
+            journal_rows = self.context.store.connection.execute(
+                "SELECT id, state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created",
+            ).fetchall()
+            matching = []
+            for row in journal_rows:
+                details = json.loads(row["details"])
+                if details.get("authority") == str(self.authority) and details.get("commit") == candidate:
+                    if (details.get("operationId") != window["operation_id"]
+                            or details.get("correlationId") != window["correlation_id"]):
+                        return None
+                    matching.append((row, details))
+            if len(matching) > 1:
+                return None
+            if not matching and observed == pre and local_staging == local_pre_staging:
+                push_events = self.context.store.connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'",
+                    (window["operation_id"],),
+                ).fetchall()
+                if any(json.loads(event["record"]).get("operation") == "push" for event in push_events):
+                    return None
+                return {"resolution": "not-published", "target": window["target"], "localHead": local_head,
+                        "upstreamHeads": observed, "inputDigest": input_digest, "evidenceRef": evidence_ref}
+            if not matching:
+                return None
+            row, details = matching[0]
+            expected_refspecs = [f"{candidate}:refs/heads/{release_branch}"]
+            if publish_staging:
+                expected_refspecs.append(f"{candidate}:refs/heads/{staging_branch}")
+            if (details.get("expected") != pre or details.get("publish_staging") is not publish_staging
+                    or details.get("refspecs") != expected_refspecs):
+                return None
+            if (row["state"] in {"intent", "ambiguous", "complete"} and observed == post
+                    and local_staging == local_post_staging):
+                return {"resolution": "published", "journalId": row["id"], "journalState": row["state"],
+                        "target": window["target"], "localHead": local_head, "upstreamHeads": observed,
+                        "inputDigest": input_digest, "evidenceRef": evidence_ref}
+            if row["state"] == "failed" and observed == pre and local_staging == local_pre_staging:
+                return {"resolution": "not-published", "journalId": row["id"], "journalState": row["state"],
+                        "target": window["target"], "localHead": local_head, "upstreamHeads": observed,
+                        "inputDigest": input_digest, "evidenceRef": evidence_ref}
+        except Exception:
+            return None
+        return None
 
     def accept_operation(self, request: Request) -> Response:
         """Durably accept a supported mutation without starting its owner."""

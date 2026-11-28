@@ -73,6 +73,39 @@ def _check_reconcile_permit(store, permit):
     return context
 
 
+def _check_abandoned_fences(connection, store, current):
+    """Validate the immutable owner binding and ensure protected target substeps are idle."""
+    binding = _window_binding(store, current)
+    if (binding.get("resource") != "release-window:" + current["id"]
+            or binding.get("owner") != current["operation_id"]
+            or binding.get("requestDigest") != current["request_digest"]
+            or binding.get("target") != current["target"]
+            or binding.get("correlationId") != current["correlation_id"]
+            or binding.get("authorityDigest") != hashlib.sha256(current["authority"].encode("utf-8")).hexdigest()
+            or type(binding.get("tokenDigest")) is not str or len(binding["tokenDigest"]) != 64
+            or type(binding.get("deadline")) not in (int, float)
+            or type(binding.get("seconds")) is not int or not 0 < binding["seconds"] <= 86400):
+        raise WindowConflict("release window has an invalid immutable operation lease binding")
+    now = store.clock()
+    owner_lease = connection.execute(
+        "SELECT owner, token, expires FROM leases WHERE resource = ?", (binding["resource"],),
+    ).fetchone()
+    if owner_lease is not None:
+        if (owner_lease["owner"] != binding["owner"]
+                or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding["tokenDigest"]):
+            raise WindowConflict("the release operation lease was replaced; reconciliation requires manual review")
+        if owner_lease["expires"] > now:
+            raise WindowConflict("a live release owner cannot be reconciled")
+    resources = binding.get("protectedTargets")
+    if type(resources) is not list or not resources or any(type(resource) is not str for resource in resources):
+        raise WindowConflict("release window has no supported protected-target lease binding; manual review is required")
+    for resource in resources:
+        lease = connection.execute("SELECT owner, expires FROM leases WHERE resource = ?", (resource,)).fetchone()
+        if lease is not None and lease["expires"] > now:
+            raise WindowConflict("a live protected target substep prevents window reconciliation")
+    return binding
+
+
 def mark_ambiguous(store, window_id, expected_version, *, reconciler, evidence):
     """Record an unresolved observed outcome without releasing the queue fence."""
     encoded = _json(evidence)
@@ -83,10 +116,7 @@ def mark_ambiguous(store, window_id, expected_version, *, reconciler, evidence):
             raise StaleWindowVersion(f"release window {window_id} changed before reconciliation")
         if current["state"] == "closed":
             raise WindowConflict("closed release window cannot be marked ambiguous")
-        lease = connection.execute("SELECT expires FROM leases WHERE resource = ? AND owner = ?",
-                                   ("release-window:" + window_id, current["operation_id"])).fetchone()
-        if lease is not None and lease["expires"] > store.clock():
-            raise WindowConflict("a live release owner cannot be reconciled")
+        _check_abandoned_fences(connection, store, current)
         claim = store.acquire_in(connection, "release-window-reconcile:" + window_id, context.operation_id, 30)
         if current["state"] == "ambiguous":
             connection.execute("DELETE FROM leases WHERE resource = ? AND token = ?", (claim["resource"], claim["token"]))
@@ -172,6 +202,8 @@ def require_write_admission(store, authority, permit=None, *, connection=None):
         (authority,),
     ).fetchone()
     if row is None:
+        if permit is not None:
+            raise WindowConflict("the release permit's window is no longer unresolved")
         return
     event = audit.current()
     context = event[1] if event is not None and event[0] is store else None
@@ -416,6 +448,7 @@ def begin(store, authority, target, *, operation_id, correlation_id, request_dig
             "target": target,
             "requestDigest": request_digest,
             "correlationId": correlation_id,
+            "protectedTargets": list(protected_targets),
         }
         evidence = _json({"phase": "release-started"})
         audit.append(store, context, "intent", expected={
@@ -423,6 +456,7 @@ def begin(store, authority, target, *, operation_id, correlation_id, request_dig
             "authorityDigest": hashlib.sha256(authority.encode("utf-8")).hexdigest(),
             "target": target, "state": "open", "resourceVersion": 1,
             "requestDigest": request_digest,
+            "protectedTargets": list(protected_targets),
             "leaseBinding": binding,
         }, connection=connection)
         connection.execute(
@@ -518,11 +552,7 @@ def close(store, window_id, expected_version, outcome, *, evidence, permit=None,
             raise StaleWindowVersion(f"release window {window_id} is version {current['version']}, not {expected_version}")
         if outcome == "reconciled":
             _check_reconcile_permit(store, reconciler)
-            lease = connection.execute("SELECT expires FROM leases WHERE resource = ? AND owner = ?",
-                                       ("release-window:" + window_id, current["operation_id"])).fetchone()
-            now_for_lease = store.clock()
-            if lease is not None and lease["expires"] > now_for_lease:
-                raise WindowConflict("a live release owner cannot be reconciled")
+            _check_abandoned_fences(connection, store, current)
             claim = store.acquire_in(connection, "release-window-reconcile:" + window_id, context.operation_id, 30)
         else:
             _require_permit(connection, store, current, permit)

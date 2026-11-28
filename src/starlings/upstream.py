@@ -271,6 +271,12 @@ def journal(ctx, operation, state, details, journal_id=None):
     c = ctx.store.connection
     now = ctx.store.clock()
     if journal_id is None:
+        details = dict(details)
+        active = audit.current()
+        if active is not None and active[0] is ctx.store:
+            audit_context = active[1]
+            details["operationId"] = audit_context.operation_id
+            details["correlationId"] = audit_context.correlation_id
         journal_id = "authority-" + secrets.token_hex(16)
         c.execute("INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES (?, ?, ?, ?, ?, ?)", (journal_id, operation, state, json.dumps(details, sort_keys=True), now, now))
     else:

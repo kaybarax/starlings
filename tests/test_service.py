@@ -238,6 +238,7 @@ class AuthorityServiceTests(unittest.TestCase):
             window = release_windows.begin(
                 self.context.store, authority, target, operation_id=context.operation_id,
                 correlation_id=context.correlation_id, request_digest="a" * 64, seconds=120,
+                protected_targets=(f"target:{authority}:refs/heads/main", f"target:{authority}:refs/heads/dev"),
             )
         arguments = {"resourceType": "release-window", "windowId": window["id"],
                      "requestDigest": "a" * 64, "inputDigest": None, "evidenceRef": "operator:ticket-1"}
@@ -261,6 +262,23 @@ class AuthorityServiceTests(unittest.TestCase):
         ).fetchone()["expires"]
         now = [expiry + 1]
         self.context.store.clock = lambda: now[0]
+        self.context.store.connection.execute(
+            "UPDATE leases SET token = 'replacement' WHERE resource = ?", (window["_lease"]["resource"],),
+        )
+        replaced = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertFalse(replaced.ok)
+        self.assertEqual(replaced.error.code, "parked_conflict")
+        self.assertEqual(release_windows.get(self.context.store, window["id"])["state"], "open")
+        self.context.store.connection.execute(
+            "UPDATE leases SET token = ? WHERE resource = ?", (window["_lease"]["token"], window["_lease"]["resource"]),
+        )
+        target_lease = self.context.store.acquire(f"target:{authority}:refs/heads/main", "live-substep", 120)
+        abandoned = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertFalse(abandoned.ok)
+        self.assertEqual(abandoned.error.code, "parked_conflict")
+        self.assertEqual(release_windows.get(self.context.store, window["id"])["state"], "open")
+        now[0] = target_lease["expires"] + 1
+        self.context.store.connection.execute("DELETE FROM leases WHERE resource = ?", (window["_lease"]["resource"],))
         abandoned = coordinator.call(Request("recovery.reconcile", arguments, expected))
         self.assertTrue(abandoned.ok, abandoned.error)
         self.assertEqual((abandoned.data["state"], abandoned.data["outcome"], abandoned.data["version"]),
