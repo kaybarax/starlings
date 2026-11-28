@@ -1,0 +1,62 @@
+# Service result artifact contract (provisional)
+
+The cooperative service may freeze a domain result at the owner boundary as an
+immutable content-addressed artifact. A reference contains `schema`, `profile`,
+`kind`, `resourceId`, `authorityScope`, `digest`, and `byteLength`. The digest
+is SHA-256 over the exact canonical ASCII JSON envelope, which includes all
+reference identity fields and the complete payload. Reassembly must verify the
+declared byte length and digest before interpreting the payload.
+
+## Profile and contents
+
+The initial profile is named `legacy_cooperative`. It preserves path-bearing
+historical cooperative CLI result data, including the local authority identity
+and run log, artifact, receipt, and signature paths where the owner returned
+them. That name makes the compatibility boundary explicit. Enforced mode must
+deny this profile before opening artifact storage. A later pathless public
+profile requires a separately versioned contract and documented replacements;
+these artifacts do not establish pathless parity.
+
+Snapshots contain public structured owner results (including complete Plan,
+Candidate, Receipt, check evidence, comparisons, retry contract and attempt
+records when present). They do not contain raw database rows, signer keys,
+signature bytes, or internal service configuration. Receipt checks are always
+fresh owner evaluations; a check artifact records one completed invocation and
+is never used as a cache for later checks.
+
+## Bounds and reads
+
+An artifact is at most 32 MiB. A larger owner result fails explicitly with a
+bounded `parked_conflict` response whose `details.reason` is
+`artifact_too_large`; producer data is never silently truncated. Pages contain
+at most 32 KiB of canonical bytes (less than 44 KiB after base64 encoding), so
+page responses fit below the 64 KiB terminal operation limit with their
+metadata. Terminal results carry only the small typed reference.
+
+Each read checks the caller's trusted authority scope, exact kind and resource
+identity, profile and mode, the complete reference digest/length, and a
+dedicated HMAC cursor bound to those fields and its byte offset. Reads verify
+the entire artifact digest on every page. Memory use is bounded by the 32 MiB
+artifact limit plus one page; the full-hash-per-page check trades extra local
+I/O for simple per-page integrity. Files are content addressed, create-only,
+opened without following symlinks, and checked as regular files.
+
+The cursor key is created only by a producer, stored separately from receipt
+signing material with owner-only permissions, and never created by a read.
+Artifacts are retained indefinitely: there is no safe deletion rule until
+operation-reference retention and garbage collection are specified. Producers
+may therefore consume additional local disk over time; the per-artifact bound
+does not claim a cumulative storage cap. A process stop during atomic creation
+can leave an unreferenced temporary file; no automatic cleanup currently runs.
+
+The authority scope is an opaque digest of trusted authority identity and
+deployment mode/generation and profile. It deliberately does not include the
+logical principal, so separately authorized principals in one authority can
+read the same immutable result. Service authorization and resource ownership
+must still be established on every exposed read; the opaque reference and
+cursor alone grant no access.
+
+The page helper is implemented for owner integration but is not yet registered
+as a `ClientPort`/protected operation, and no thin CLI is routed through it.
+This contract and its fixture tests do not claim routed CLI compatibility or
+complete the MS1-30/API-33 gates.
