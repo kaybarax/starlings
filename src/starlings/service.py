@@ -247,7 +247,7 @@ class AuthorityService:
                         configured = None
                     if configured == "uid-0":
                         return "uid-0"
-        if (method in {"promotion.promote", "release.execute"} and isinstance(request, Request)
+        if (method in {"promotion.promote", "release.execute", "candidate.stage"} and isinstance(request, Request)
                 and request.arguments.get("allowUnprotected") is True):
             return "uid-0"
         return entry["authority"]
@@ -795,11 +795,26 @@ class AuthorityService:
     def _validate_candidate_stage_request(self, request, *, check_head=True, require_key=False):
         if require_key and request.idempotency_key is None:
             return _failure("invalid_request")
-        if set(request.arguments) != {"batch", "laneIds"} or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}:
+        allowed = {"batch", "laneIds", "resolution", "review", "allowUnprotected", "owner", "leaseSeconds"}
+        if set(request.arguments) - allowed or not {"batch", "laneIds"}.issubset(request.arguments) or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}:
             return _failure("invalid_request")
         batch, lanes = request.arguments["batch"], request.arguments["laneIds"]
         if (type(batch) is not str or not batch or type(lanes) is not list or not lanes
                 or any(type(lane) is not str or not lane for lane in lanes) or len(set(lanes)) != len(lanes)):
+            return _failure("invalid_request")
+        if "resolution" in request.arguments and (type(request.arguments["resolution"]) is not str or not request.arguments["resolution"].strip()):
+            return _failure("invalid_request")
+        if "review" in request.arguments and (type(request.arguments["review"]) is not str or not request.arguments["review"].strip()):
+            return _failure("invalid_request")
+        if "review" in request.arguments and "resolution" not in request.arguments:
+            return _failure("invalid_request")
+        if "allowUnprotected" in request.arguments and type(request.arguments["allowUnprotected"]) is not bool:
+            return _failure("invalid_request")
+        owner = request.arguments.get("owner")
+        if "owner" in request.arguments and (type(owner) is not str or not owner.strip() or len(owner) > 128):
+            return _failure("invalid_request")
+        seconds = request.arguments.get("leaseSeconds", 600)
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
             return _failure("invalid_request")
         row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
         if row is None or self.authority is None or row["authority"] != str(self.authority):
@@ -1245,7 +1260,7 @@ class AuthorityService:
         target = f"refs/heads/{batch_row['staging']}"
         reserved = staging_queue.reserve_stage_lease(
             connection, self.context.store, authority=authority, target=target,
-            owner=row["id"], seconds=600, principal_id=row["principal_id"],
+            owner=row["id"], seconds=request.arguments.get("leaseSeconds", 600), principal_id=row["principal_id"],
             mode_generation=row["mode_generation"],
             mode_configuration_digest=audit_context.configuration_digest,
             audit_context=audit_context,
@@ -1281,6 +1296,7 @@ class AuthorityService:
         if lease is None:
             staging_queue.release_unstarted_admission(admission, store=self.context.store)
             return _failure("parked_conflict")
+        owner_entered = False
         try:
             drain_capability = current_release_drain()
             if drain_capability is not None:
@@ -1289,21 +1305,54 @@ class AuthorityService:
                 })
                 if not staging_queue.validate_drain_owner(self.context.store, str(self.authority), drain_capability):
                     return _failure("stale_candidate")
+            owner_entered = True
             status, result = batches.stage(
                 self.context, request.arguments["batch"], request.arguments["laneIds"],
-                owner=audit_context.operation_id, allow_unprotected=False,
+                owner=audit_context.operation_id,
+                seconds=request.arguments.get("leaseSeconds", 600),
+                resolution=request.arguments.get("resolution"),
+                review=request.arguments.get("review"),
+                allow_unprotected=request.arguments.get("allowUnprotected", False),
                 _admitted_lease=lease, _expected_head=request.expected["expectedObjectId"],
                 _drain_capability=drain_capability,
             )
+            from .service_compat_results import result_summary, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
+                self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
+                status=status, result=result,
+            )
+            if capture_error is not None:
+                return _failure("parked_conflict", details={
+                    "ownerStatus": status, "resultCaptureError": capture_error,
+                })
         except batches.Failure as exc:
+            if not owner_entered:
+                raise
             code = "stale_candidate" if exc.status == "stale" else ("invalid_request" if exc.status == "invalid" else "parked_conflict")
-            return _failure(code)
+            from .service_compat_results import owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
+                self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
+                status=exc.status, error=owner_failure(exc),
+            )
+            details = {"ownerStatus": exc.status, "ownerCode": exc.code}
+            if artifact is not None:
+                details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
+            return _failure(code, details=details)
         finally:
             # The owner normally releases the lease in its own finally. This
             # exact-token cleanup also covers failures before its lease guard
             # (for example hook policy refusal); it cannot delete a replacement.
             staging_queue.release_unstarted_admission(admission, store=self.context.store)
-        return Response(True, {"status": status, "value": result})
+        value = result_summary(result)
+        # `owner` remains an operational trace label. The staging admission
+        # lease is server-owned by the durable operation ID.
+        value["ownerLabel"] = request.arguments.get("owner")
+        data = {"status": status, "value": value}
+        if artifact is not None:
+            data["resultArtifact"] = artifact
+        return Response(True, data)
 
     def _cleanup_dispatch_admission(self, admission):
         staging_queue.release_unstarted_admission(admission, store=self.context.store)
@@ -1463,9 +1512,11 @@ class AuthorityService:
             return _failure("invalid_request")
         if require_key and request.idempotency_key is None:
             return _failure("invalid_request", f"{request.method} requires an idempotency key")
-        allowed = {"resourceId", "candidateId", "gate", "reviewRef", "expiresIn", "reason"}
+        allowed = {"resourceId", "candidateId", "gate", "reviewRef", "expiresIn", "reason", "owner", "leaseSeconds"}
         required = {"resourceId", "candidateId", "gate"}
         if set(request.arguments) - allowed or not required.issubset(request.arguments):
+            return _failure("invalid_request")
+        if request.method == "approval.create" and {"owner", "leaseSeconds"}.intersection(request.arguments):
             return _failure("invalid_request")
         if set(request.expected) != {"expectedRef", "expectedHead"}:
             return _failure("invalid_request")
@@ -1485,6 +1536,14 @@ class AuthorityService:
             return _failure("invalid_request")
         if "reason" in args and (type(args["reason"]) is not str or not args["reason"].strip()):
             return _failure("invalid_request")
+        owner = args.get("owner")
+        if request.method == "approval.revoke" and "owner" in args and (
+            type(owner) is not str or not owner.strip() or len(owner) > 128
+        ):
+            return _failure("invalid_request")
+        seconds = args.get("leaseSeconds", 600)
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
+            return _failure("invalid_request")
         if self.authority is None:
             return _failure("unsupported")
         if check_head:
@@ -1502,6 +1561,20 @@ class AuthorityService:
             if request.method == "approval.create":
                 if candidate.get("commit") != head:
                     return _failure("stale_candidate")
+                if json.loads(plan["record"]).get("kind") != "approval-plan":
+                    current = audit.current()
+                    if current is not None:
+                        if (current[0] is not self.context.store
+                                or current[1].method != "approval.create"
+                                or current[1].principal_id != self.authority_context.principal_id
+                                or not any(
+                                    item.get("rule") == "approval.create"
+                                    and item.get("result") in {
+                                        "authorized_role", "authorized_policy", "not_enforced_cooperative",
+                                    }
+                                    for item in current[1].authority_evaluations
+                                )):
+                            return _failure("policy_denied")
             else:
                 batch = batches.load_batch(self.context.store.connection, plan["batch"])
                 repository = promotion.repository_for(batch, plan["gate"])
@@ -1518,6 +1591,17 @@ class AuthorityService:
         if audit_context is None or audit_context[0] is not self.context.store or audit_context[1].method != request.method:
             return _failure("parked_conflict")
         operation = audit_context[1]
+        if operation.principal_id != self.authority_context.principal_id:
+            return _failure("policy_denied")
+        if request.method == "approval.create":
+            plan_id = args["resourceId"]
+        else:
+            grant = self.context.store.connection.execute(
+                "SELECT plan_id FROM approvals WHERE id=?", (args["resourceId"],),
+            ).fetchone()
+            plan_id = grant["plan_id"] if grant is not None else None
+        if type(plan_id) is not str:
+            return _failure("stale_candidate")
         try:
             if request.method == "approval.create":
                 status, result = promotion.approve_principal(
@@ -1526,22 +1610,45 @@ class AuthorityService:
                 )
             else:
                 status, result = promotion.revoke(
-                    self.context, args["resourceId"], owner=operation.operation_id,
+                    self.context, args["resourceId"], owner=args.get("owner") or operation.operation_id,
+                    seconds=args.get("leaseSeconds", 600),
                     expected_ref=request.expected["expectedRef"],
                     expected_head=request.expected["expectedHead"],
                 )
         except batches.Failure as exc:
-            return _failure("stale_candidate" if exc.status == "stale" else "policy_denied" if exc.status == "blocked" else "invalid_request")
+            from .service_compat_results import owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
+                self, request.method, plan_id, operation.operation_id,
+                status=exc.status, error=owner_failure(exc),
+            )
+            details = {"ownerStatus": exc.status, "ownerCode": exc.code}
+            if artifact is not None:
+                details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
+            return _failure("stale_candidate" if exc.status == "stale" else "policy_denied" if exc.status == "blocked" else "invalid_request", details=details)
         except audit.AuditFailure:
             raise
         except Exception:
             return _failure("parked_conflict")
-        return Response(True, {**result, "authorityResult": authority_result})
+        from .service_compat_results import result_summary, try_capture_owner_result
+        artifact, capture_error = try_capture_owner_result(
+            self, request.method, plan_id, operation.operation_id,
+            status=status, result=result,
+        )
+        if capture_error is not None:
+            return _failure("parked_conflict", details={
+                "ownerStatus": status, "resultCaptureError": capture_error,
+            })
+        data = {**result_summary(result), "authorityResult": authority_result}
+        if artifact is not None:
+            data["resultArtifact"] = artifact
+        return Response(True, data)
 
     def _validate_trust_request(self, request, *, check_head=True, require_key=False):
         if require_key and request.idempotency_key is None:
             return _failure("invalid_request", "policy.trust requires an idempotency key")
-        allowed = {"commitId", "reviewRef", "supersedes"}
+        allowed = {"commitId", "reviewRef", "supersedes", "owner", "leaseSeconds"}
         if set(request.arguments) - allowed or not {"commitId", "reviewRef"}.issubset(request.arguments):
             return _failure("invalid_request", "policy.trust arguments have an invalid shape")
         if set(request.expected) != {"expectedRef", "expectedObjectId"}:
@@ -1558,6 +1665,12 @@ class AuthorityService:
         supersedes = request.arguments.get("supersedes")
         if supersedes is not None and type(supersedes) is not str:
             return _failure("invalid_request", "supersedes must be a string when provided")
+        owner = request.arguments.get("owner")
+        if "owner" in request.arguments and (type(owner) is not str or not owner.strip() or len(owner) > 128):
+            return _failure("invalid_request", "owner must be a nonempty operational label of at most 128 characters")
+        seconds = request.arguments.get("leaseSeconds", 600)
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
+            return _failure("invalid_request", "leaseSeconds must be an integer from 1 through 86400")
         if check_head:
             try:
                 observed = gitops.ref_value(self.authority, ref)
@@ -1902,6 +2015,10 @@ class AuthorityService:
         commit = request.arguments["commitId"]
         review = request.arguments["reviewRef"]
         supersedes = request.arguments.get("supersedes")
+        current = audit.current()
+        if current is None or current[0] is not self.context.store or current[1].method != request.method:
+            return _failure("parked_conflict")
+        operation = current[1]
         try:
             status, value = verifier.trust(
                 self.context,
@@ -1909,11 +2026,35 @@ class AuthorityService:
                 commit,
                 review,
                 supersedes=supersedes,
+                owner=request.arguments.get("owner") or operation.operation_id,
+                seconds=request.arguments.get("leaseSeconds", 600),
             )
         except batches.Failure as exc:
             code = "policy_denied" if exc.status == "denied" else "invalid_request"
-            return _failure(code, "policy.trust was rejected by the policy owner")
-        return Response(True, {"status": status, "value": value, "authorityResult": authority_result})
+            from .service_compat_results import authority_resource_id, owner_failure, try_capture_owner_result
+            artifact, capture_error = try_capture_owner_result(
+                self, request.method, authority_resource_id(self), operation.operation_id,
+                status=exc.status, error=owner_failure(exc),
+            )
+            details = {"ownerStatus": exc.status, "ownerCode": exc.code}
+            if artifact is not None:
+                details["resultArtifact"] = artifact
+            if capture_error is not None:
+                details["resultCaptureError"] = capture_error
+            return _failure(code, details=details)
+        from .service_compat_results import authority_resource_id, result_summary, try_capture_owner_result
+        artifact, capture_error = try_capture_owner_result(
+            self, request.method, authority_resource_id(self), operation.operation_id,
+            status=status, result=value,
+        )
+        if capture_error is not None:
+            return _failure("parked_conflict", details={
+                "ownerStatus": status, "resultCaptureError": capture_error,
+            })
+        data = {"status": status, "value": result_summary(value), "authorityResult": authority_result}
+        if artifact is not None:
+            data["resultArtifact"] = artifact
+        return Response(True, data)
 
     def _list_resources(self, request):
         if set(request.arguments) != {"batch", "resourceType"} or request.expected:
