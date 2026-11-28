@@ -327,6 +327,9 @@ def perform(args, json_output=False):
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
     if args.command in ("plan", "run", "cancel", "check"):
         return cli_client.perform(args)
+    if args.command in ("promote", "recover"):
+        from . import cli_promotion_recovery
+        return cli_promotion_recovery.perform(args)
     if args.command == "inspect":
         return cli_inspection.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):

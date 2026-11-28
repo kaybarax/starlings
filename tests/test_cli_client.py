@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +19,9 @@ from starlings.policy import preset, render
 from starlings.cli_service_bootstrap import BootstrapError, _configuration, _legacy_02_proven, _private_state
 from starlings.store import MIGRATION_NAMES, SCHEMA_VERSION
 from starlings.cli_client import _complete
+from starlings.cli_service_bootstrap import local_quality_client
+from starlings.service import Request
+from test_cooperative_bootstrap import rewind_current_store_to_raw_schema6
 
 
 def quality_policy(command=None):
@@ -281,6 +285,104 @@ class CliClientTests(unittest.TestCase):
         path.symlink_to(alias)
         with self.assertRaises(BootstrapError):
             _configuration(fixture.state, version, ledger)
+
+    def test_schema2_quality_client_uses_one_role_snapshot_and_audits_before_operation(self):
+        config = {
+            "schema": 2,
+            "authority": str(self.fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "cli-quality-roles-v2",
+            "cooperativeRoles": ["policy_role", "coordinator", "staging"],
+        }
+        path = self.fixture.state / "starlings-service.json"
+        path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+        code, result = self.cli("plan", "b1", "--gate", "staging")
+        self.assertEqual(code, 0, result)
+        connection = migrations.readonly_connection(self.fixture.state / "starlings.db")
+        try:
+            rows = connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            ).fetchall()
+        finally:
+            connection.close()
+        grants = [json.loads(row[0]) for row in rows if json.loads(row[0]).get("method") == "role.grant"]
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(grants[0]["modeConfigurationDigest"],
+                         "sha256:" + hashlib.sha256(
+                             json.dumps(config, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=True).encode("ascii")).hexdigest())
+        self.assertEqual(grants[0]["expected"]["roles"], sorted(config["cooperativeRoles"]))
+
+    def _valid_receipt(self):
+        with self.fixture.context() as context:
+            plan = verifier.plan(context, "b1", "staging")[1]
+            run = runner.run(context, plan["plan_id"])[1]
+            return run["receipt_id"]
+
+    def _assert_role_free_client(self, client):
+        service = client._service
+        self.assertEqual(service.authority_context.roles, frozenset())
+        for method in ("promotion.promote", "recovery.reconcile"):
+            _, denial = service._authorize(method, Request(method, {}))
+            self.assertIsNotNone(denial, method)
+            self.assertEqual(denial.code, "policy_denied", method)
+        decision, denial = service._authorize("role.grant", Request("role.grant", {}))
+        self.assertIsNone(denial)
+        self.assertEqual(decision, "not_enforced_cooperative")
+        unsupported = client.call(Request("role.grant", {}))
+        self.assertFalse(unsupported.ok)
+        self.assertEqual(unsupported.error.code, "unsupported")
+
+    def test_legacy_receipt_check_does_not_activate_role_bridge_or_yield_roles(self):
+        receipt = self._valid_receipt()
+        config = self.fixture.state / "starlings-service.json"
+        config.unlink()
+        rewind_current_store_to_raw_schema6(self.fixture)
+
+        code, result = self.cli("check", receipt)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["data"]["status"], "valid")
+        self.assertFalse(config.exists())
+        self.assertFalse((self.fixture.state / ".starlings-cooperative-bootstrap.lock").exists())
+
+        with self.fixture.context() as context:
+            grant_records = [json.loads(row[0]) for row in context.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            )]
+        self.assertEqual(sum(record.get("method") == "role.grant" for record in grant_records), 0)
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "check", receipt) as client:
+            self._assert_role_free_client(client)
+
+    def test_unactivated_schema2_receipt_check_is_role_free_and_side_effect_bounded(self):
+        receipt = self._valid_receipt()
+        config = {
+            "schema": 2,
+            "authority": str(self.fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "unactivated-read-v2",
+            "cooperativeRoles": ["policy_role", "coordinator", "staging"],
+        }
+        path = self.fixture.state / "starlings-service.json"
+        path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+        original = path.read_bytes()
+
+        code, result = self.cli("check", receipt)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["data"]["status"], "valid")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.fixture.state / ".starlings-cooperative-bootstrap.lock").exists())
+        with self.fixture.context() as context:
+            grant_records = [json.loads(row[0]) for row in context.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            )]
+        self.assertEqual(sum(record.get("method") == "role.grant" for record in grant_records), 0)
+
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "check", receipt) as client:
+            self._assert_role_free_client(client)
 
     def test_nonterminal_operation_keeps_structured_handle_without_fake_success(self):
         handle = {"id": "operation-test", "state": "running", "terminalOutcome": None}
