@@ -601,7 +601,14 @@ class MigrationTests(unittest.TestCase):
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
         added = ("run_processes", "task_candidates", "approvals", "promotions", "include_intents", "authorities", "diagnostic_runs", "authority_journal", "operations", "audit_events", "release_windows", "provenance_baselines", "staged_candidate_provenance", "release_window_inputs", "provenance_active_baselines", "provenance_parks", "provenance_park_resolutions")
         verifier_tables = ("trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts")
-        statements = [item.replace("'parked', 'pending', 'included'", "'parked', 'included'") for item in store._schema_statements(store.SCHEMA) if item.strip() and not item.lstrip().upper().startswith(("CREATE TRIGGER", "CREATE UNIQUE INDEX RELEASE_WINDOWS_ONE_ACTIVE_AUTHORITY_TARGET", "CREATE INDEX PROVENANCE_PARKS_TARGET")) and not any(f"EXISTS {name}(" in item for name in added)]
+        # Legacy migration fixtures must use the immutable pre-operation schema
+        # snapshot. Building old stores by filtering today's schema can retain
+        # current triggers whose referenced tables did not exist at that version.
+        statements = [
+            item.replace("'parked', 'pending', 'included'", "'parked', 'included'")
+            for item in store._schema_statements(store.SCHEMA_V7)
+            if item.strip() and not any(f"EXISTS {name}(" in item for name in added)
+        ]
         if version == 1:
             statements = [item for item in statements if not any(f"EXISTS {name}(" in item for name in verifier_tables)]
         connection = sqlite3.connect(path)
