@@ -7,11 +7,27 @@ read an existing authority row; they never reconcile, initialize, or drain work.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import re
 
 from . import release_windows
 from .service import Response, ServiceError, _failure
+
+
+@contextmanager
+def read_snapshot(store):
+    """Use the caller's transaction or own a deferred read for one request."""
+    with store._operation_lock:
+        connection = store.connection
+        if connection.in_transaction:
+            yield
+            return
+        connection.execute("BEGIN")
+        try:
+            yield
+        finally:
+            connection.execute("ROLLBACK")
 
 
 _SAFE_KEYS = frozenset({

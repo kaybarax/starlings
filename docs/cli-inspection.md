@@ -23,6 +23,12 @@ queue, reconciles a window, restores state, creates an operation, or evaluates a
 receipt. Frozen inputs, raw paths, request bodies, artifact contents, secrets,
 leases and authority filesystem paths are not returned.
 
+Each inspection request through the typed service uses one SQLite read snapshot.
+The CLI includes schema validation and authority binding in that snapshot. A
+direct in-process caller's existing transaction supplies the snapshot when
+present. Commits from another connection after a snapshot is established are
+visible to subsequent requests.
+
 The in-process CLI adapter is available only for cooperative configuration.
 An enforced configuration continues to require its authenticated service
 connector; this command does not claim native enforcement proof.

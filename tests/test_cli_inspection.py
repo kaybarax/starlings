@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from fixtures import Fixture, environment, git
 from starlings import audit, batches, gitops, release_windows, signer, verifier
@@ -388,6 +389,110 @@ class CliInspectionTests(unittest.TestCase):
                 process.communicate(timeout=30)
             if writer is not None:
                 writer.close()
+
+    def test_direct_client_active_selector_uses_one_snapshot_then_reports_ambiguity(self):
+        first_id = self._window("direct-first", "refs/heads/direct-first")
+        second_target = "refs/heads/direct-second"
+        second_id = self._window("direct-second", second_target, foreign=True)
+        original = release_windows.active_for_authority
+        with self.fixture.context() as reader, self.fixture.context() as writer:
+            client = InProcessClient(self._service(reader))
+
+            def commit_during_lookup(store, authority):
+                # The first row's new version only exists with two active
+                # windows. Returning it as the sole active row mixes snapshots.
+                with writer.store.transaction() as connection:
+                    connection.execute("UPDATE release_windows SET version = 2 WHERE id = ?", (first_id,))
+                    connection.execute("UPDATE release_windows SET authority = ?, opened = opened + 1 WHERE id = ?",
+                                       (authority, second_id))
+                return original(store, authority)
+
+            with patch.object(release_windows, "active_for_authority", commit_during_lookup):
+                selected = client.call(Request("release_window.active.get", {}))
+            self.assertTrue(selected.ok, selected.error)
+            self.assertEqual((selected.data["id"], selected.data["version"]), (first_id, 1))
+            self.assertFalse(reader.store.connection.in_transaction)
+
+            before = self._domain_snapshot(writer)
+            ambiguous = client.call(Request("release_window.active.get", {}))
+            self.assertFalse(ambiguous.ok)
+            self.assertEqual(ambiguous.error.details["reason"], "active_window_ambiguous")
+            self.assertFalse(reader.store.connection.in_transaction)
+            exact = client.call(Request("release_window.get", {"windowId": first_id}))
+            self.assertTrue(exact.ok, exact.error)
+            self.assertEqual((exact.data["state"], exact.data["version"]), ("open", 2))
+            target = client.call(Request("release_window.active.get", {"target": second_target}))
+            self.assertTrue(target.ok, target.error)
+            self.assertEqual((target.data["id"], target.data["target"]), (second_id, second_target))
+            self.assertEqual(self._domain_snapshot(writer), before)
+            with patch.object(release_windows, "get", side_effect=RuntimeError("injected lookup failure")):
+                failed = client.call(Request("release_window.get", {"windowId": first_id}))
+            self.assertEqual(failed.error.code, "parked_conflict")
+            self.assertFalse(reader.store.connection.in_transaction)
+            self.assertEqual(reader.store.connection.total_changes, 0)
+            self._close_window(reader, first_id)
+
+    def test_direct_client_operation_reads_handle_and_binding_in_one_snapshot(self):
+        operation_id = self._accept_plan_operation()
+        request = Request("operation.get", {"resourceId": operation_id})
+        with self.fixture.context() as reader, self.fixture.context() as writer:
+            service = self._service(reader)
+            client = InProcessClient(service)
+            accepted = client.call(request)
+            self.assertTrue(accepted.ok, accepted.error)
+            get = service.operations.get
+
+            def complete_during_lookup(handle):
+                result = self._service(writer).execute_operation(handle)
+                self.assertTrue(result.ok, result.error)
+                return get(handle)
+
+            with patch.object(service.operations, "get", complete_during_lookup):
+                self.assertEqual(client.call(request), accepted)
+            self.assertFalse(reader.store.connection.in_transaction)
+            completed = client.call(request)
+            self.assertTrue(completed.ok, completed.error)
+            self.assertEqual(completed.data["state"], "succeeded")
+
+            def change_binding_during_lookup(handle):
+                with writer.store.transaction() as connection:
+                    connection.execute("UPDATE batches SET authority = ? WHERE name = 'b1'",
+                                       (str(self.fixture.root / "foreign-authority.git"),))
+                return get(handle)
+
+            with patch.object(service.operations, "get", change_binding_during_lookup):
+                self.assertEqual(client.call(request), completed)
+            self.assertFalse(reader.store.connection.in_transaction)
+            before = self._domain_snapshot(writer)
+            foreign = client.call(request)
+            missing = client.call(Request("operation.get", {"resourceId": "unknown-operation"}))
+            self.assertFalse(foreign.ok)
+            self.assertEqual(foreign, missing)
+            self.assertEqual(reader.store.connection.total_changes, 0)
+            self.assertEqual(self._domain_snapshot(writer), before)
+            self.assertFalse(reader.store.connection.in_transaction)
+
+    def test_direct_client_leaves_caller_transaction_open(self):
+        window_id = self._window("outer-transaction", "refs/heads/outer-transaction")
+        request = Request("release_window.get", {"windowId": window_id})
+        with self.fixture.context() as reader, self.fixture.context() as observer:
+            client = InProcessClient(self._service(reader))
+            with reader.store.transaction() as connection:
+                connection.execute("UPDATE release_windows SET version = 2 WHERE id = ?", (window_id,))
+                before = connection.total_changes
+                exact = client.call(request)
+                self.assertTrue(exact.ok, exact.error)
+                self.assertEqual(exact.data["version"], 2)
+                self.assertTrue(connection.in_transaction)
+                with patch.object(release_windows, "get", side_effect=RuntimeError("injected lookup failure")):
+                    failed = client.call(request)
+                self.assertEqual(failed.error.code, "parked_conflict")
+                self.assertTrue(connection.in_transaction)
+                self.assertEqual(connection.total_changes, before)
+                observed = InProcessClient(self._service(observer)).call(request)
+                self.assertTrue(observed.ok, observed.error)
+                self.assertEqual(observed.data["version"], 1)
+            self.assertEqual(InProcessClient(self._service(observer)).call(request).data["version"], 2)
 
     def test_release_window_public_inspection_is_bound_and_does_not_mutate_state(self):
         active_id = self._window("active", "refs/heads/active")
