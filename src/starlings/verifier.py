@@ -527,6 +527,19 @@ def task_candidate(c, b, candidate_id):
     return candidate, row["ref"], {"lane": row["lane"], "task": row["task"]}
 
 
+def stored_approval_plan(row):
+    """Load the exact content-addressed approval plan pinned by its row."""
+    value = json.loads(row["record"])
+    plan = ApprovalPlan(
+        value["candidate_id"], value["policy_digest"], value["gate"], value["target"],
+        value["base"], value["commit"], value["tree"], value["required_approvals"],
+        tuple(value["authors"]),
+    )
+    if plan.id != row["id"] or plan.to_dict() != value:
+        raise ValueError("approval plan content ID or canonical record is invalid")
+    return plan
+
+
 def approval_authors(ctx, b, gate, candidate, frozen):
     """Resolve contributors only from Starlings assignments and reviewed provenance."""
     c = ctx.store.connection
@@ -551,13 +564,14 @@ def approval_authors(ctx, b, gate, candidate, frozen):
         # The release candidate is based on the exact staged head recorded in its
         # second parent. All contributors must be represented by verified staged
         # candidate records and current canonical task assignments.
+        repository = Path(b["authority"])
         staging = "refs/heads/" + b["staging"]
         staged_head = candidate.parents[1] if len(candidate.parents) > 1 else None
         if staged_head is None:
             raise Failure("blocked", "attribution-required", "release candidate has no recorded staging parent")
         try:
             verified = provenance.verify_staged_history(
-                ctx.store, Path(b["authority"]), b["authority"], staging, staged_head,
+                ctx.store, repository, b["authority"], staging, staged_head,
                 required=True, ctx=ctx,
             )
         except provenance.ProvenanceError as exc:
@@ -572,17 +586,28 @@ def approval_authors(ctx, b, gate, candidate, frozen):
             (b["authority"], staging),
         ).fetchall():
             accepted = transition["accepted_head"]
-            if (gitops.is_ancestor(Path(b["authority"]), accepted, staged_head)
-                    and not gitops.is_ancestor(Path(b["authority"]), accepted, candidate.parents[0])):
+            if (gitops.is_ancestor(repository, accepted, staged_head)
+                    and not gitops.is_ancestor(repository, accepted, candidate.parents[0])):
                 raise Failure("blocked", "attribution-required", "release includes reviewed external content without canonical author principal attribution")
         for row in c.execute(
-            "SELECT candidate_commit, assembly_record_json FROM staged_candidate_provenance WHERE authority=? AND target_ref=?",
+            "SELECT candidate_commit, candidate_id FROM staged_candidate_provenance WHERE authority=? AND target_ref=?",
             (b["authority"], staging),
         ).fetchall():
             commit = row["candidate_commit"]
-            if (gitops.is_ancestor(Path(b["authority"]), commit, staged_head)
-                    and not gitops.is_ancestor(Path(b["authority"]), commit, candidate.parents[0])):
-                assembly = json.loads(row["assembly_record_json"])
+            if (gitops.is_ancestor(repository, commit, staged_head)
+                    and not gitops.is_ancestor(repository, commit, candidate.parents[0])):
+                try:
+                    source = provenance.get_staged_candidate(ctx.store, b["authority"], staging, row["candidate_id"])
+                    if source is None:
+                        raise ValueError("staged source record is missing")
+                    source_candidate = source["candidate"]
+                    if (source_candidate["commit"] != commit
+                            or gitops.parents_of(repository, commit) != tuple(source_candidate["parents"])
+                            or gitops.tree_of(repository, commit) != source_candidate["tree"]):
+                        raise ValueError("staged source differs from its recorded commit, parents or tree")
+                except (ValueError, TypeError, KeyError, gitops.GitError) as exc:
+                    raise Failure("blocked", "attribution-required", f"release staged source evidence is invalid: {exc}") from exc
+                assembly = source["assembly"]
                 if assembly.get("resolutions"):
                     raise Failure("blocked", "attribution-required", "release includes a staging resolution without canonical resolver principal attribution")
                 task_sources.update((assembly.get("batch"), entry[0], entry[2]) for entry in assembly.get("entries", []))

@@ -11,7 +11,7 @@ from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
 from .store import LeaseHeld, LeaseLost
-from .verifier import assess, consumed_approvals, current_trust, dead_approvals
+from .verifier import assess, consumed_approvals, current_trust, dead_approvals, stored_approval_plan
 
 OPEN = ("intent", "ambiguous")
 
@@ -368,17 +368,16 @@ def sources(c, b, plan_row, candidate):
 def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, release_permit):
     """Run the standard journalled CAS using a no-CI authorization proof."""
     c = ctx.store.connection
-    plan_record = json.loads(plan_row["record"])
-    if plan_record.get("kind") != "approval-plan":
-        raise invalid("approval-only promotion requires an approval-plan record")
+    try:
+        plan = stored_approval_plan(plan_row)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Failure("invalid", "invalid-approval-plan", f"approval-only promotion has an invalid plan: {exc}") from exc
     b = load_batch(c, plan_row["batch"])
     gate, target = plan_row["gate"], plan_row["target"]
     candidate = json.loads(plan_row["candidate"])
-    if plan_record.get("candidate_id") != candidate.get("id"):
-        raise Failure("invalid", "invalid-approval-plan", "approval plan candidate binding is malformed")
-    if (plan_record.get("target"), plan_record.get("base"), plan_record.get("commit"), plan_record.get("tree")) != (
-        candidate.get("target"), candidate.get("base"), candidate.get("commit"), candidate.get("tree"),
-    ):
+    if (plan.gate != gate or plan.target != target or plan.candidate_id != candidate.get("id")
+            or (plan.target, plan.base, plan.commit, plan.tree)
+            != (candidate.get("target"), candidate.get("base"), candidate.get("commit"), candidate.get("tree"))):
         raise Failure("invalid", "invalid-approval-plan", "approval plan does not bind the exact candidate")
     repository = repository_for(b, gate)
     landed = c.execute(
@@ -417,8 +416,8 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
                 candidate["parents"][1] if len(candidate.get("parents", [])) > 1 else None,
                 required=True,
             )
-        required = plan_record["required_approvals"]
-        authors = set(plan_record["authors"])
+        required = plan.required_approvals
+        authors = set(plan.authors)
         reasons, verify, found = sources(c, b, plan_row, candidate)
         result["sources"] = found
         if reasons:
@@ -445,7 +444,7 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
             trusted = current_trust(tx, plan_row["authority"])
-            if trusted is None or trusted["digest"] != plan_record["policy_digest"]:
+            if trusted is None or trusted["digest"] != plan.policy_digest:
                 raise Failure("stale", "policy-changed", "the approval plan's trusted policy changed; nothing was written", result)
             current_plan = tx.execute("SELECT record,candidate,target FROM plans WHERE id=?", (plan_row["id"],)).fetchone()
             if current_plan is None or current_plan["record"] != plan_row["record"] or current_plan["candidate"] != plan_row["candidate"] or current_plan["target"] != target:
@@ -472,14 +471,14 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
             if tx.execute("SELECT 1 FROM promotions WHERE repository=? AND target=? AND state IN ('intent','ambiguous')", (repository, target)).fetchone():
                 raise Failure("blocked", "ambiguous-landing", f"{target} has an unresolved promotion; run starlings recover", result)
             authorization = ApprovalAuthorization(
-                plan_row["id"], candidate["id"], target, old, new, plan_record["policy_digest"], required,
+                plan_row["id"], candidate["id"], target, old, new, plan.policy_digest, required,
                 tuple((row["id"], row["by_identity"], row["review"]) for row in selected_live[:required]),
                 intent_at,
             )
             tx.execute(
                 "INSERT INTO approval_authorizations(id,plan_id,candidate_id,target,base,commit_sha,policy_digest,required,approvals,intent_at,record,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (authorization.id, plan_row["id"], candidate["id"], target, old, new,
-                 plan_record["policy_digest"], required, json.dumps(approvals), intent_at,
+                 plan.policy_digest, required, json.dumps(approvals), intent_at,
                  json.dumps(authorization.to_dict(), sort_keys=True), intent_at),
             )
             tx.execute(

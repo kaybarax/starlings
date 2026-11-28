@@ -729,32 +729,20 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
     }
 
 
-def _validate_approval_authorization(ctx, promotion_row, plan_row, plan_model, candidate, batch, target_ref, previous, commit):
+def _validate_approval_authorization(ctx, promotion_row, plan_model, candidate, policy):
     """Validate an approval-only landing against grants live at intent time."""
-    from .contracts import Approval, ApprovalAuthorization
-    from .verifier import approval_authors, trusted_policy
+    from .contracts import ApprovalAuthorization
 
     store = ctx.store
-    value = json.loads(plan_row["record"])
-    batch_row = store.connection.execute("SELECT * FROM batches WHERE name=?", (plan_row["batch"],)).fetchone()
-    if batch_row is None:
-        raise ValueError("approval-only plan batch attribution is missing")
-    authors = approval_authors(ctx, batch_row, plan_row["gate"], candidate, {})
-    if tuple(sorted(authors)) != tuple(sorted(plan_model.authors)):
-        raise ValueError("approval-only plan author attribution differs from canonical assignments")
-    if (plan_model.id != plan_row["id"] or plan_model.to_dict() != value
-            or plan_model.gate != plan_row["gate"] or plan_model.target != target_ref
-            or plan_model.base != previous or plan_model.commit != commit
-            or plan_model.candidate_id != candidate.id):
-        raise ValueError("approval-only plan record is not bound to the landed candidate")
-    trust = store.connection.execute(
-        "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
-        (promotion_row["authority"], promotion_row["created"]),
-    ).fetchone()
-    if trust is None or trust["digest"] != plan_model.policy_digest:
-        raise ValueError("approval-only policy was not trusted at promotion intent")
-    if trusted_policy(ctx, plan_model.policy_digest) != json.loads(plan_row["policy"]):
-        raise ValueError("approval-only plan policy differs from the retained trusted policy")
+    # The exact plan was derived from verified Starlings sources by the planner.
+    # Its content ID, checked by the caller and bound by the intent below,
+    # freezes the authors when current staging baselines or assignments change.
+    authors = plan_model.authors
+    gate = policy["gates"]["release"]
+    if ((plan_model.target, plan_model.base, plan_model.commit, plan_model.tree)
+            != (candidate.target, candidate.base, candidate.commit, candidate.tree)
+            or gate["scope"] != "none" or plan_model.required_approvals != gate.get("approvals", 0)):
+        raise ValueError("approval-only plan record is not bound to the landed candidate and trusted gate")
     auth_row = store.connection.execute(
         "SELECT * FROM approval_authorizations WHERE id=?", (promotion_row["proof_id"],),
     ).fetchone()
@@ -770,14 +758,14 @@ def _validate_approval_authorization(ctx, promotion_row, plan_row, plan_model, c
     intent_at = promotion_row["created"]
     if (authorization.to_dict() != auth_value or authorization.id != auth_row["id"]
             or authorization.id != promotion_row["proof_id"]
-            or authorization.plan_id != plan_row["id"] or authorization.candidate_id != candidate.id
-            or authorization.target != target_ref or authorization.base != previous
-            or authorization.commit != commit or authorization.policy_digest != plan_model.policy_digest
+            or authorization.plan_id != plan_model.id or authorization.candidate_id != candidate.id
+            or authorization.target != candidate.target or authorization.base != candidate.base
+            or authorization.commit != candidate.commit or authorization.policy_digest != plan_model.policy_digest
             or authorization.required != plan_model.required_approvals
-            or authorization.intent_at != intent_at or auth_row["created"] != intent_at
-            or auth_row["plan_id"] != plan_row["id"] or auth_row["candidate_id"] != candidate.id
-            or auth_row["target"] != target_ref or auth_row["base"] != previous
-            or auth_row["commit_sha"] != commit or auth_row["policy_digest"] != plan_model.policy_digest
+            or authorization.intent_at != intent_at or auth_row["intent_at"] != intent_at or auth_row["created"] != intent_at
+            or auth_row["plan_id"] != plan_model.id or auth_row["candidate_id"] != candidate.id
+            or auth_row["target"] != candidate.target or auth_row["base"] != candidate.base
+            or auth_row["commit_sha"] != candidate.commit or auth_row["policy_digest"] != plan_model.policy_digest
             or auth_row["required"] != authorization.required
             or tuple(json.loads(auth_row["approvals"])) != tuple(item[0] for item in approvals)):
         raise ValueError("approval authorization proof differs from the promotion intent")
@@ -790,18 +778,8 @@ def _validate_approval_authorization(ctx, promotion_row, plan_row, plan_model, c
         principals.add(principal)
         grant = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
         if (grant is None or grant["identity_kind"] != "trusted-principal"
-                or grant["plan_id"] != plan_row["id"] or grant["candidate_id"] != candidate.id
-                or grant["by_identity"] != principal or grant["review"] != review
-                or grant["granted_at"] > intent_at or grant["expires_at"] <= intent_at
-                or (grant["revoked_at"] is not None and grant["revoked_at"] <= intent_at)):
-            raise ValueError("an approval was not a live independent trusted-principal grant at intent")
-        grant_value = json.loads(grant["record"])
-        grant_model = Approval(
-            grant_value["plan_id"], grant_value["candidate_id"], grant_value["by"],
-            grant_value["review"], grant_value["granted_at"], grant_value["expires_at"],
-        )
-        if grant_model.id != approval_id or grant_model.to_dict() != grant_value:
-            raise ValueError("trusted approval row differs from its canonical grant record")
+                or grant["by_identity"] != principal or grant["review"] != review):
+            raise ValueError("approval authorization differs from its recorded trusted-principal grant")
     return authorization
 
 
@@ -819,7 +797,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
         raise ValueError("release transition has no unique landed release promotion")
     row = rows[0]
     from .contracts import Approval, ApprovalOnlyPromotion, ApprovalPlan, Plan, Promotion, Receipt
-    from .verifier import assess, trusted_policy
+    from .verifier import assess, stored_approval_plan, trusted_policy
 
     parents = tuple(json.loads(row["parents"]))
     promotion_value = json.loads(row["record"])
@@ -891,11 +869,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     ).fetchone()
     plan_record = json.loads(plan["record"])
     if plan_record.get("kind") == "approval-plan":
-        plan_model = ApprovalPlan(
-            plan_record["candidate_id"], plan_record["policy_digest"], plan_record["gate"],
-            plan_record["target"], plan_record["base"], plan_record["commit"], plan_record["tree"],
-            plan_record["required_approvals"], tuple(plan_record["authors"]),
-        )
+        plan_model = stored_approval_plan(plan)
     else:
         plan_model = Plan(
             plan_record["candidate_id"], plan_record["policy_digest"],
@@ -937,7 +911,7 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     if row["proof_kind"] == "approval-authorization":
         if not isinstance(plan_model, ApprovalPlan) or row["receipt_id"] is not None or row["proof_id"] != promotion.approval_authorization_id:
             raise ValueError("approval-only promotion proof discriminator is malformed")
-        _validate_approval_authorization(ctx, row, plan, plan_model, candidate, batch, target_ref, previous, commit)
+        _validate_approval_authorization(ctx, row, plan_model, candidate, policy)
         return f"refs/heads/{policy['staging']}", row["finished"]
     if row["proof_kind"] != "ci-receipt" or row["receipt_id"] is None or row["proof_id"] != row["receipt_id"]:
         raise ValueError("CI promotion proof discriminator is malformed")
