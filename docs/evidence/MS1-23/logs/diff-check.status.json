@@ -1,0 +1,4 @@
+{
+  "command": "git diff --check e83ae759fa727c14902978f6de79bcbb1af74284..HEAD",
+  "exit_code": 0
+}

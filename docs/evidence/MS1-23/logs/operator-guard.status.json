@@ -1,0 +1,6 @@
+{
+  "command": "STARLINGS_DENYLIST=<external-operator-denylist> PYTHONPATH=src:tests python3 -m unittest test_no_private_terms -v",
+  "exit_code": 0,
+  "count": 14,
+  "skipped": 0
+}

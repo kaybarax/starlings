@@ -1,0 +1,6 @@
+{
+  "command": "PYTHONPATH=src:tests python3 -m unittest test_port_binding test_verifier test_check_adapter_protocol test_release_windows -v",
+  "exit_code": 0,
+  "count": 48,
+  "skipped": 1
+}
