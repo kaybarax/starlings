@@ -98,10 +98,11 @@ class QualificationSpecTests(unittest.TestCase):
             original = service_record.read_bytes()
             record = json.loads(original)
             self.assertEqual(record, {
-                "schema": 1,
+                "schema": 2,
                 "authority": str(driver.authority.resolve()),
                 "deploymentMode": "cooperative",
                 "modeGeneration": "tool-owned-driver-v1",
+                "cooperativeRoles": ["coordinator", "policy_role", "staging"],
             })
             self.assertEqual(service_record.stat().st_mode & 0o777, 0o600)
             self.assertEqual(driver.state.stat().st_mode & 0o077, 0)

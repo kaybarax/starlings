@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture
-from starlings import store
+from starlings import batches, store
 from starlings.cli_service_bootstrap import BootstrapError, _private_state, _startup_bundle
 from starlings.cooperative_bootstrap import (
     COOPERATIVE_ROLE_VOCABULARY,
@@ -54,6 +55,10 @@ class CooperativeBootstrapTests(unittest.TestCase):
         path.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")))
         path.chmod(0o600)
         return path
+
+    def _prepare_batch(self):
+        with self.fixture.context() as context:
+            batches.prepare(context, "b1", ["lane"], str(self.fixture.authority))
 
     def test_schema2_roles_are_closed_and_digest_covers_the_snapshot(self):
         with self.fixture.context():
@@ -113,6 +118,7 @@ class CooperativeBootstrapTests(unittest.TestCase):
             _startup_bundle(self.fixture.state, version, ledger)
 
     def test_explicit_schema2_audit_is_idempotent_and_generation_reuse_fails(self):
+        self._prepare_batch()
         with self.fixture.context() as context:
             record = {
                 "schema": 2,
@@ -125,10 +131,14 @@ class CooperativeBootstrapTests(unittest.TestCase):
             _, version, ledger = _private_state(self.fixture.state)
             bundle = _startup_bundle(self.fixture.state, version, ledger)
             activate_configured_role_snapshot(
-                state_dir=self.fixture.state, store=context.store, expected_bundle=bundle,
+                state_dir=self.fixture.state, command="plan", resource_id="b1",
+                expected_authority=self.fixture.authority, store=context.store,
+                expected_bundle=bundle,
             )
             activate_configured_role_snapshot(
-                state_dir=self.fixture.state, store=context.store, expected_bundle=bundle,
+                state_dir=self.fixture.state, command="plan", resource_id="b1",
+                expected_authority=self.fixture.authority, store=context.store,
+                expected_bundle=bundle,
             )
             grants = context.store.connection.execute(
                 "SELECT operation_id,record FROM audit_events WHERE event='intent'",
@@ -142,7 +152,8 @@ class CooperativeBootstrapTests(unittest.TestCase):
             changed_bundle = _startup_bundle(self.fixture.state, version, ledger)
             with self.assertRaises(ValueError):
                 activate_configured_role_snapshot(
-                    state_dir=self.fixture.state, store=context.store,
+                    state_dir=self.fixture.state, command="plan", resource_id="b1",
+                    expected_authority=self.fixture.authority, store=context.store,
                     expected_bundle=changed_bundle,
                 )
             self.assertEqual(context.store.connection.execute(
@@ -150,6 +161,7 @@ class CooperativeBootstrapTests(unittest.TestCase):
             ).fetchone()[0], 1)
 
     def test_explicit_schema2_audit_failure_denies_activation(self):
+        self._prepare_batch()
         with self.fixture.context() as context:
             record = {
                 "schema": 2,
@@ -164,7 +176,8 @@ class CooperativeBootstrapTests(unittest.TestCase):
             with patch("starlings.cooperative_bootstrap.audit.append", side_effect=OSError("injected")):
                 with self.assertRaises(OSError):
                     activate_configured_role_snapshot(
-                        state_dir=self.fixture.state, store=context.store,
+                        state_dir=self.fixture.state, command="plan", resource_id="b1",
+                        expected_authority=self.fixture.authority, store=context.store,
                         expected_bundle=bundle,
                     )
             self.assertEqual(context.store.connection.execute(
@@ -253,6 +266,37 @@ class CooperativeBootstrapTests(unittest.TestCase):
                 expected_authority=self.fixture.authority, store=state,
             )
         self.assertEqual(json.loads((self.fixture.state / "starlings-service.json").read_text()), record)
+
+    def test_legacy_bridge_retries_crash_after_noreplace_link_without_duplicate_grant(self):
+        _write_raw_schema6(self.fixture)
+        state = store.Store(self.fixture.state / "starlings.db")
+        self.addCleanup(state.close)
+        original_link = os.link
+
+        def link_then_interrupt(*args, **kwargs):
+            original_link(*args, **kwargs)
+            raise OSError("injected crash after no-replace link")
+
+        with patch("starlings.cooperative_bootstrap.os.link", side_effect=link_then_interrupt):
+            with self.assertRaises(ValueError):
+                activate_legacy_owner_bridge(
+                    state_dir=self.fixture.state, command="plan", resource_id="legacy-batch",
+                    expected_authority=self.fixture.authority, store=state,
+                )
+
+        config = self.fixture.state / "starlings-service.json"
+        self.assertEqual(config.stat().st_nlink, 2)
+        bundle = activate_legacy_owner_bridge(
+            state_dir=self.fixture.state, command="plan", resource_id="legacy-batch",
+            expected_authority=self.fixture.authority, store=state,
+        )
+        self.assertEqual(config.stat().st_nlink, 1)
+        self.assertEqual(bundle.roles, LEGACY_BRIDGE_ROLES)
+        intents = state.connection.execute(
+            "SELECT record FROM audit_events WHERE event='intent'",
+        ).fetchall()
+        records = [json.loads(row["record"]) for row in intents]
+        self.assertEqual(sum(record.get("method") == "role.grant" for record in records), 1)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -14,17 +15,61 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from fixtures import Fixture, environment
-from starlings import batches, gitops
+from starlings import batches, gitops, store
 from test_service_promotion import _policy, _ready
 
 
-def _service_config(fixture, authority=None, mode="cooperative"):
+def _rewind_to_raw_schema6(fixture):
+    """Build a schema-6 fixture from real old-table rows, dropping later tables."""
+    database = fixture.state / "starlings.db"
+    temporary = fixture.state / ".starlings-schema6-fixture.db"
+    source = sqlite3.connect(database)
+    source.row_factory = sqlite3.Row
+    target = sqlite3.connect(temporary)
+    try:
+        target.execute("PRAGMA foreign_keys=OFF")
+        for statement in store._schema_statements(store.SCHEMA_V7):
+            target.execute(statement)
+        target.execute("INSERT INTO schema_version(version) VALUES (6)")
+        target_tables = {row[0] for row in target.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'",
+        )}
+        source_tables = {row[0] for row in source.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'",
+        )}
+        for table in sorted((target_tables & source_tables) - {"schema_version", "schema_migrations"}):
+            destination_columns = {row[1] for row in target.execute(f'PRAGMA table_info("{table}")')}
+            source_columns = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
+            columns = sorted(destination_columns & source_columns)
+            if not columns:
+                continue
+            quoted = ",".join('"' + name + '"' for name in columns)
+            rows = source.execute(f'SELECT {quoted} FROM "{table}"').fetchall()
+            for row in rows:
+                placeholders = ",".join("?" for _ in columns)
+                target.execute(f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders})',
+                               tuple(row[column] for column in columns))
+        target.commit()
+    finally:
+        target.close()
+        source.close()
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(database) + suffix)
+        if path.exists():
+            path.unlink()
+    temporary.replace(database)
+    database.chmod(0o600)
+
+
+def _service_config(fixture, authority=None, mode="cooperative", roles=None):
     config = {
-        "schema": 1,
+        "schema": 2 if roles is not None else 1,
         "authority": str(authority or fixture.authority),
         "deploymentMode": mode,
         "modeGeneration": "cli-promotion-recovery-v1",
     }
+    if roles is not None:
+        config["cooperativeRoles"] = roles
     path = fixture.state / "starlings-service.json"
     path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
     path.chmod(0o600)
@@ -114,6 +159,65 @@ class CliPromotionRecoveryTests(unittest.TestCase):
         self.assertEqual(code, batches.EXIT["ok"], result)
         self.assertEqual(result["data"]["proof_kind"], "approval-authorization")
         self.assertEqual(result["data"]["state"], "landed")
+
+    def test_schema2_staging_role_promotes_through_clientport_with_audited_grant(self):
+        fixture, plan = self.fixture()
+        roles = ["policy_role", "staging"]
+        _service_config(fixture, roles=roles)
+        code, result = self.cli(
+            fixture, "promote", plan["plan_id"], "--receipt", plan["receipt_id"],
+            "--allow-unprotected", "--owner", "cli-owner-label",
+        )
+        self.assertEqual(code, batches.EXIT["ok"], result)
+        self.assertEqual(result["data"]["state"], "landed")
+        with fixture.context() as ctx:
+            rows = ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            ).fetchall()
+        grants = [json.loads(row["record"]) for row in rows
+                  if json.loads(row["record"]).get("method") == "role.grant"]
+        self.assertEqual(len(grants), 1)
+        grant = grants[0]
+        self.assertEqual(grant["expected"]["roles"], roles)
+        self.assertEqual(grant["authorityEvaluations"][0]["requiredAuthority"], "uid-0")
+        self.assertEqual(grant["authorityEvaluations"][0]["result"], "not_enforced_cooperative")
+        self.assertNotIn("peerUid", grant["authorityEvaluations"][0])
+
+    def test_schema2_coordinator_role_reconciles_through_public_recover(self):
+        fixture, _plan = self.fixture()
+        _service_config(fixture, roles=["policy_role", "coordinator"])
+        code, result = self.cli(fixture, "recover", "b1")
+        self.assertEqual(code, batches.EXIT["ok"], result)
+        self.assertTrue(result["ok"])
+
+    def test_positive_legacy_bridge_runs_before_public_recover_and_only_once(self):
+        fixture = Fixture(policy=_policy())
+        self.addCleanup(fixture.close)
+        _ready(fixture)
+        _rewind_to_raw_schema6(fixture)
+        code, result = self.cli(fixture, "recover", "b1")
+        self.assertEqual(code, batches.EXIT["ok"], result)
+        self.assertTrue(result["ok"])
+        config_path = fixture.state / "starlings-service.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(config["schema"], 2)
+        self.assertEqual(set(config["cooperativeRoles"]), {"policy_role", "coordinator", "staging"})
+        self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
+        with fixture.context() as ctx:
+            rows = ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            ).fetchall()
+        grants = [json.loads(row["record"]) for row in rows
+                  if json.loads(row["record"]).get("method") == "role.grant"]
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(grants[0]["authorityEvaluations"][0]["result"], "not_enforced_cooperative")
+        again_code, again = self.cli(fixture, "recover", "b1")
+        self.assertEqual(again_code, batches.EXIT["ok"], again)
+        with fixture.context() as ctx:
+            records = [json.loads(row[0]) for row in ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            )]
+        self.assertEqual(sum(record.get("method") == "role.grant" for record in records), 1)
 
     def test_public_cli_reconstructs_exact_promotion_owner_error_from_typed_artifact(self):
         fixture, plan = self.fixture()

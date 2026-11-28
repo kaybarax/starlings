@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -281,6 +282,34 @@ class CliClientTests(unittest.TestCase):
         path.symlink_to(alias)
         with self.assertRaises(BootstrapError):
             _configuration(fixture.state, version, ledger)
+
+    def test_schema2_quality_client_uses_one_role_snapshot_and_audits_before_operation(self):
+        config = {
+            "schema": 2,
+            "authority": str(self.fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "cli-quality-roles-v2",
+            "cooperativeRoles": ["policy_role", "coordinator", "staging"],
+        }
+        path = self.fixture.state / "starlings-service.json"
+        path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+        code, result = self.cli("plan", "b1", "--gate", "staging")
+        self.assertEqual(code, 0, result)
+        connection = migrations.readonly_connection(self.fixture.state / "starlings.db")
+        try:
+            rows = connection.execute(
+                "SELECT record FROM audit_events WHERE event='intent'",
+            ).fetchall()
+        finally:
+            connection.close()
+        grants = [json.loads(row[0]) for row in rows if json.loads(row[0]).get("method") == "role.grant"]
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(grants[0]["modeConfigurationDigest"],
+                         "sha256:" + hashlib.sha256(
+                             json.dumps(config, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=True).encode("ascii")).hexdigest())
+        self.assertEqual(grants[0]["expected"]["roles"], sorted(config["cooperativeRoles"]))
 
     def test_nonterminal_operation_keeps_structured_handle_without_fake_success(self):
         handle = {"id": "operation-test", "state": "running", "terminalOutcome": None}

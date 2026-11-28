@@ -15,9 +15,14 @@ import sqlite3
 from . import batches, migrations
 from .cli_service_bootstrap import (
     BootstrapError,
-    _configuration,
+    _startup_bundle,
     _private_state,
     _authority_path,
+)
+from .cooperative_bootstrap import (
+    PRINCIPAL_ID,
+    activate_configured_role_snapshot,
+    activate_legacy_owner_bridge,
 )
 from .service import AuthorityContext, AuthorityService, InProcessClient
 
@@ -71,7 +76,8 @@ def local_mutation_client(args, command, resource_id):
         raise BootstrapError("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
     database, schema_version, ledger = _private_state(state_dir)
-    mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+    startup = _startup_bundle(state_dir, schema_version, ledger)
+    configured_authority = startup.authority
 
     actual_authority = _readonly_resource_authority(database, command, resource_id)
     if configured_authority is not None and configured_authority != actual_authority:
@@ -84,10 +90,21 @@ def local_mutation_client(args, command, resource_id):
             )
             if context_authority != actual_authority:
                 raise BootstrapError("startup authority does not match the authority bound to this stored resource")
+            if startup.mode.source == "legacy_compat_default":
+                startup = activate_legacy_owner_bridge(
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                )
+            elif startup.configuration_schema == 2:
+                startup = activate_configured_role_snapshot(
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                    expected_bundle=startup,
+                )
             authority_context = AuthorityContext(
-                mode,
-                principal_id="cooperative-local-owner",
-                roles=frozenset({"policy_role"}),
+                startup.mode,
+                principal_id=PRINCIPAL_ID,
+                roles=startup.roles,
                 local_state_owner=True,
             )
             service = AuthorityService(context, authority_context, actual_authority)

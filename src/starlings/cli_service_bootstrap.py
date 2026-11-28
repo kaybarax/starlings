@@ -217,10 +217,22 @@ def _startup_bundle(state_dir, version, ledger):
 def _resource_authority_row(connection, command, resource_id):
     if command == "plan":
         row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
+    elif command == "promote":
+        row = connection.execute(
+            "SELECT p.authority AS plan_authority, b.authority AS batch_authority "
+            "FROM plans p JOIN batches b ON b.name=p.batch WHERE p.id=?",
+            (resource_id,),
+        ).fetchone()
+        if (row is None or type(row["plan_authority"]) is not str
+                or row["plan_authority"] != row["batch_authority"]):
+            _fail("the requested plan is not registered to one local authority")
+        row = {"authority": row["plan_authority"]}
     elif command == "run":
         row = connection.execute(
             "SELECT p.authority FROM plans p WHERE p.id=?", (resource_id,),
         ).fetchone()
+    elif command == "recover":
+        row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
     elif command == "cancel":
         row = connection.execute(
             "SELECT p.authority FROM runs r JOIN plans p ON p.id=r.plan_id WHERE r.id=?", (resource_id,),
@@ -278,7 +290,9 @@ def local_quality_client(args, command, resource_id):
                 )
             elif startup.configuration_schema == 2:
                 startup = activate_configured_role_snapshot(
-                    state_dir=state_dir, store=context.store, expected_bundle=startup,
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                    expected_bundle=startup,
                 )
             # The cooperative 0.2 owner could plan, run and verify its local
             # checks. This role means only the single OS state owner in the

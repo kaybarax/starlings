@@ -296,7 +296,8 @@ def _bootstrap_operation_id(generation: str) -> str:
     return "bootstrap_" + hashlib.sha256(generation.encode("utf-8")).hexdigest()
 
 
-def activate_configured_role_snapshot(*, state_dir, store, expected_bundle):
+def activate_configured_role_snapshot(*, state_dir, command, resource_id,
+                                      expected_authority, store, expected_bundle):
     """Durably audit an explicit schema-2 role snapshot before client yield."""
     from . import cli_service_bootstrap as bootstrap
 
@@ -304,12 +305,15 @@ def activate_configured_role_snapshot(*, state_dir, store, expected_bundle):
     bootstrap._private_state(state_dir)
     lock_fd = _acquire_bootstrap_lock(state_dir)
     try:
-        _, version, ledger = bootstrap._private_state(state_dir)
+        database, version, ledger = bootstrap._private_state(state_dir)
+        actual_authority = bootstrap._readonly_resource_authority(database, command, resource_id)
+        if actual_authority != Path(expected_authority):
+            raise ValueError("registered resource authority changed during startup")
         config_path = state_dir / bootstrap.CONFIG_NAME
         if not (config_path.exists() or config_path.is_symlink()):
             raise ValueError("explicit cooperative role configuration disappeared")
         actual_bundle = bootstrap._startup_bundle(state_dir, version, ledger)
-        if actual_bundle != expected_bundle:
+        if actual_bundle != expected_bundle or actual_bundle.authority != actual_authority:
             raise ValueError("cooperative role configuration changed during startup")
         record = bootstrap._read_config(config_path)
         if type(record) is not dict or record.get("schema") != 2:
