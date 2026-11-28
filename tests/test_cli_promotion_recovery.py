@@ -286,6 +286,35 @@ class CliPromotionRecoveryTests(unittest.TestCase):
         self.assertEqual(request["arguments"]["owner"], "recover-error-owner")
         self.assertEqual(request["arguments"]["leaseSeconds"], 79)
 
+    def test_public_cli_recover_does_not_duplicate_shaped_owner_data_as_partial_progress(self):
+        fixture, _plan = self.fixture()
+        _service_config(fixture, roles=["policy_role", "coordinator"])
+        owner_data = {
+            "batch": "b1",
+            "actions": [{"kind": "owner-data-only"}],
+            "skipped": [],
+            "parked": [],
+        }
+        failure = batches.Failure(
+            "blocked", "owner-shaped-error-data", "original owner message", owner_data,
+        )
+        with patch("starlings.service_recovery.promotion.recover", side_effect=failure):
+            code, envelope = self.cli_inline(fixture, "recover", "b1")
+        self.assertEqual(code, batches.EXIT["blocked"])
+        self.assertEqual(envelope["error"], {
+            "code": "owner-shaped-error-data",
+            "message": "original owner message",
+            "data": owner_data,
+        })
+        self.assertNotIn("recoveryResult", envelope)
+
+    def test_recovery_error_data_comparison_preserves_json_type_distinctions(self):
+        from starlings.cli_promotion_recovery import _same_json_value
+
+        self.assertTrue(_same_json_value({"value": [1, True]}, {"value": [1, True]}))
+        self.assertFalse(_same_json_value({"value": True}, {"value": 1}))
+        self.assertFalse(_same_json_value({"value": [1]}, {"value": [1.0]}))
+
     def test_public_cli_recover_omits_owner_data_when_error_artifact_omits_it(self):
         fixture, _plan = self.fixture()
         _service_config(fixture, roles=["policy_role", "coordinator"])

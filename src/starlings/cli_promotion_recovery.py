@@ -50,6 +50,31 @@ def _has_confirmed_recovery_progress(value):
     )
 
 
+def _same_json_value(left, right):
+    """Compare artifact JSON values without Python's bool/int equality alias."""
+    try:
+        left_bytes = json.dumps(
+            left, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+        ).encode("ascii")
+        right_bytes = json.dumps(
+            right, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+        ).encode("ascii")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    return left_bytes == right_bytes
+
+
+def _distinct_confirmed_recovery_result(payload, owner_error):
+    recovery_result = payload["data"]
+    if not _has_confirmed_recovery_progress(recovery_result):
+        return None
+    if type(owner_error) is dict and "data" in owner_error:
+        same = _same_json_value(recovery_result, owner_error["data"])
+        if same is not False:
+            return None
+    return recovery_result
+
+
 def _plain(value):
     if isinstance(value, Mapping):
         return {key: _plain(item) for key, item in value.items()}
@@ -207,17 +232,16 @@ def _raise_recovery_error(client, response, batch):
                 and type(owner_error.get("code")) is str
                 and type(owner_error.get("message")) is str
                 and set(owner_error) <= {"status", "code", "message", "data"}):
-            recovery_result = payload["data"]
-            has_confirmed_progress = _has_confirmed_recovery_progress(recovery_result)
+            recovery_result = _distinct_confirmed_recovery_result(payload, owner_error)
             owner_data = owner_error.get("data")
             raise RecoveryOwnerFailure(
                 owner_error["status"], owner_error["code"], owner_error["message"],
-                owner_data, recovery_result if has_confirmed_progress else None,
+                owner_data, recovery_result,
                 data_present="data" in owner_error,
             )
         _raise_service_error(
             response,
-            recovery_result=payload["data"] if _has_confirmed_recovery_progress(payload["data"]) else None,
+            recovery_result=_distinct_confirmed_recovery_result(payload, owner_error),
         )
     _raise_service_error(response)
 

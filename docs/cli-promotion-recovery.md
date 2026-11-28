@@ -59,8 +59,9 @@ They are not represented as legacy owner failures.
 Recovery owner-failure artifacts preserve the owner status, code, message, and
 optional data separately from the full partial recovery result. The CLI keeps
 `error.data` exactly as captured from the owner, including scalar or list
-values or omission. When the artifact also contains distinct
-confirmed progress, schema-1 JSON includes it as an additive top-level
+values or omission. When the artifact also contains confirmed progress whose
+complete JSON value differs from the original owner data, schema-1 JSON
+includes it as an additive top-level
 `recoveryResult` sibling; partial actions are never merged into the original
 error data. Unknown owner exceptions remain generic parked service errors.
 
