@@ -85,10 +85,11 @@ def snapshot_request(request):
 class OperationManager:
     """Persist handles and make a single compare-and-set owner dispatch."""
 
-    def __init__(self, store, authority_context, dispatcher):
+    def __init__(self, store, authority_context, dispatcher, audit_evaluator=None):
         self.store = store
         self.authority_context = authority_context
         self.dispatcher = dispatcher
+        self.audit_evaluator = audit_evaluator
 
     def accept(self, request, validate_new=None, authority_evaluation=None):
         detached, digest, request_json = snapshot_request(request)
@@ -155,6 +156,29 @@ class OperationManager:
                     (operation_id,),
                 ).fetchone()
                 evaluations = tuple(json.loads(accepted_record["record"]).get("authorityEvaluations", [])) if accepted_record else ()
+                accepted_event = json.loads(accepted_record["record"]) if accepted_record else None
+                if accepted_event and accepted_event.get("modeConfigurationDigest") != self.authority_context.mode.digest:
+                    now = self.store.clock()
+                    progress = json.loads(row["progress_json"])
+                    progress.append({"phase": "reconciliation-required", "reason": "mode_configuration_changed", "at": now})
+                    connection.execute(
+                        "UPDATE operations SET state = 'parked', phase = 'reconciliation-required', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
+                        (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                    )
+                    context_value = audit.AuditContext(
+                        "corr_" + operation_id[3:], operation_id, row["method"],
+                        row["principal_id"], row["service_mode"], row["mode_generation"],
+                        accepted_event.get("modeConfigurationDigest"), evaluations,
+                    )
+                    audit.append(self.store, context_value, "outcome", connection=connection, outcome="reconciliation-required")
+                    return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
+                if not evaluations:
+                    if self.audit_evaluator is None:
+                        raise audit.AuditFailure("legacy protected operation has no trusted audit evaluator")
+                    evaluation = self.audit_evaluator(row["method"])
+                    if evaluation is None:
+                        raise audit.AuditFailure("legacy protected operation cannot be evaluated")
+                    evaluations = (evaluation,)
                 context_value = audit.AuditContext(
                     "corr_" + operation_id[3:], operation_id, row["method"],
                     row["principal_id"], row["service_mode"], row["mode_generation"],
@@ -170,8 +194,9 @@ class OperationManager:
                 if claimed != 1:
                     current = connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
                     return self._resource(current) if current is not None else None
-                audit.append(self.store, context_value, "dispatch-intent", connection=connection)
                 request_value = json.loads(row["request_json"])
+                audit.append(self.store, context_value, "dispatch-intent", connection=connection,
+                             expected=request_value["expected"], requestDigest=row["request_digest"])
         # The running CAS is committed before crossing the owner boundary. If
         # the process stops here, get() reports the uncertainty and never replays.
         try:

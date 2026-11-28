@@ -159,4 +159,3 @@ class AuditFoundationTests(unittest.TestCase):
                 for row in rows:
                     grouped.setdefault(row["operation_id"], set()).add(row["correlation_id"])
                 self.assertEqual(grouped, {"op_1": {"corr_1"}, "op_2": {"corr_2"}})
-

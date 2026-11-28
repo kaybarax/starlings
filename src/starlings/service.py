@@ -164,7 +164,8 @@ class AuthorityService:
                 "direct in-process entry is disabled for an enforced authority"
             )
         self.operations = OperationManager(
-            self.context.store, self.authority_context, self._dispatch
+            self.context.store, self.authority_context, self._dispatch,
+            self._audit_evaluation,
         )
 
     @property
@@ -199,6 +200,31 @@ class AuthorityService:
         if authority not in self.authority_context.roles:
             return None, ServiceError.create("policy_denied")
         return "authorized_cooperative", None
+
+    def _audit_evaluation(self, method):
+        """Use the service's same matrix and authority decision for audit data."""
+        entry = _AUTHORITY_MATRIX.get(method)
+        if entry is None:
+            return None
+        decision, denial = self._authorize(method)
+        authority = entry["authority"]
+        if decision == "not_enforced_cooperative":
+            result = decision
+        elif denial is not None:
+            result = "denied_policy" if authority in {"policy_role", "service_policy"} else "denied_role"
+            if self.authority_context.mode.deployment_mode == "cooperative" and authority == "uid-0":
+                result = "not_enforced_cooperative"
+        else:
+            result = "authorized_policy" if authority in {"policy_role", "service_policy"} else "authorized_role"
+        return {
+            "rule": method,
+            "mode": self.authority_context.mode.deployment_mode,
+            "requiredAuthority": authority,
+            "result": result,
+            "identitySource": "cooperative-local-owner",
+            "modeGeneration": self.authority_context.mode.generation,
+            "modeConfigurationDigest": self.authority_context.mode.digest,
+        }
 
     @staticmethod
     def _validate_request(request):
@@ -273,17 +299,7 @@ class AuthorityService:
         if shape_error is not None:
             return shape_error
         try:
-            authority = _AUTHORITY_MATRIX[request.method]["authority"]
-            authority_result = self._authorize(request.method)[0]
-            evaluation = {
-                "rule": request.method,
-                "mode": self.authority_context.mode.deployment_mode,
-                "requiredAuthority": authority,
-                "result": "not_enforced_cooperative" if authority_result == "not_enforced_cooperative" else "authorized_role",
-                "identitySource": "cooperative-local-owner",
-                "modeGeneration": self.authority_context.mode.generation,
-                "modeConfigurationDigest": self.authority_context.mode.digest,
-            }
+            evaluation = self._audit_evaluation(request.method)
             operation_id, validation_error = self.operations.accept(
                 request,
                 validate_new=lambda: self._validate_trust_request(request, require_key=True),
@@ -307,16 +323,9 @@ class AuthorityService:
 
     def _record_denied(self, method):
         context = self.authority_context
-        required = _AUTHORITY_MATRIX.get(method, {}).get("authority", "any-client")
-        evaluation = {
-            "rule": method,
-            "mode": context.mode.deployment_mode,
-            "requiredAuthority": required,
-            "result": "not_enforced_cooperative" if context.mode.deployment_mode == "cooperative" and required == "uid-0" else "denied_policy" if required in {"policy_role", "service_policy"} else "denied_role",
-            "identitySource": "cooperative-local-owner",
-            "modeGeneration": context.mode.generation,
-            "modeConfigurationDigest": context.mode.digest,
-        }
+        evaluation = self._audit_evaluation(method)
+        if evaluation is None:
+            raise audit.AuditFailure("denied operation has no protected-operation evaluation")
         operation_id = "denied_" + secrets.token_hex(16)
         audit_context = audit.AuditContext(
             "corr_" + operation_id[7:], operation_id, method,

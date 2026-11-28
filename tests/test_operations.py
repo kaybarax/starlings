@@ -150,6 +150,16 @@ class OperationTests(unittest.TestCase):
         self.assertTrue(completed.ok, completed.error)
         self.assertEqual(completed.operation_handle["state"], "succeeded")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+        audit_rows = self.context.store.connection.execute(
+            "SELECT event, record FROM audit_events WHERE operation_id = ? ORDER BY rowid", (operation_id,)
+        ).fetchall()
+        dispatch = next(json.loads(row["record"]) for row in audit_rows if row["event"] == "dispatch-intent")
+        evaluation = dispatch["authorityEvaluations"][0]
+        self.assertEqual(evaluation["requiredAuthority"], "uid-0")
+        self.assertEqual(evaluation["result"], "not_enforced_cooperative")
+        self.assertNotIn("peerUid", evaluation)
+        self.assertEqual(dispatch["expected"], self.request().expected)
+        self.assertEqual(dispatch["requestDigest"], completed.operation_handle["requestDigest"])
 
     def test_key_conflicts_for_principal_method_or_digest_do_not_disclose_handle(self):
         original = self.request()
@@ -192,6 +202,7 @@ class OperationTests(unittest.TestCase):
     def test_mode_generation_change_conflicts_without_dispatching_old_operation(self):
         request = self.request()
         accepted = self.client.accept_operation(request)
+        self.assertTrue(accepted.ok)
         new_mode = ModeConfiguration.bootstrap({
             "deploymentMode": "cooperative",
             "modeGeneration": "new-generation",
@@ -204,6 +215,21 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.error.code, "idempotency_conflict")
         self.assertIsNone(result.data)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_mode_configuration_digest_change_parks_before_owner_dispatch(self):
+        accepted = self.client.accept_operation(self.request())
+        operation_id = accepted.data["operation"]["id"]
+        changed_mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative",
+            "modeGeneration": "operation-test",
+            "modeConfigurationDigest": "sha256:" + "b" * 64,
+        })
+        service = AuthorityService(self.context, AuthorityContext(changed_mode), self.fixture.authority)
+        response = InProcessClient(service).execute_operation(operation_id)
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "parked_conflict")
+        self.assertEqual(response.operation_handle["state"], "parked")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
         self.assertEqual(accepted.data["operation"]["state"], "accepted")
 
