@@ -3,12 +3,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tomllib
 
 from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import LANE_REF, Candidate, Evidence, Plan, Receipt
-from .policy import PolicyError, parse
+from . import check_adapter
+from .policy import PolicyError, parse, port_binding_status
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
 
@@ -188,6 +190,32 @@ def staging_candidate(c, b, candidate_id):
     return candidate, row["ref"], {}
 
 
+def protect_candidate_binding(repository, candidate, trusted_policy):
+    """Refuse candidates whose manifest changes the trusted check-port binding.
+
+    The fingerprint is always derived from the validated policy blob used by
+    ``plan``. The candidate manifest is read only to detect a difference; it
+    never supplies the binding that is fingerprinted or executed.
+    """
+    result = gitops.git(repository, "show", f"{candidate.commit}:starlings.toml", ok=(0, 128), text=False)
+    if result.returncode:
+        raise Failure("blocked", "untrusted-policy", "candidate has no starlings.toml, so its protected check-port binding cannot be verified; restore the manifest or review and trust an authority policy, then prepare a new batch")
+    try:
+        candidate_policy = tomllib.loads(result.stdout.decode("utf-8"))
+    except (UnicodeError, tomllib.TOMLDecodeError, RecursionError):
+        raise Failure("blocked", "untrusted-policy", "candidate starlings.toml cannot be parsed to verify its protected check-port binding; review and trust an authority policy, then prepare a new batch") from None
+    trusted_binding = trusted_policy.get("port")
+    candidate_binding = candidate_policy.get("port") if type(candidate_policy) is dict and candidate_policy.get("schema") == 2 else None
+    if candidate_binding != trusted_binding:
+        if trusted_binding is None:
+            change = "adds"
+        elif candidate_binding is None:
+            change = "removes"
+        else:
+            change = "alters"
+        raise Failure("blocked", "untrusted-policy", f"candidate {change} the trusted [port] binding in starlings.toml; no candidate binding was adopted. Review the binding in an authority policy, run policy trust for that reviewed commit, then prepare a new batch")
+
+
 def task_candidate(c, b, candidate_id):
     if candidate_id is not None:
         row = c.execute("SELECT * FROM task_candidates WHERE id = ? AND batch = ?", (candidate_id, b["name"])).fetchone()
@@ -238,6 +266,8 @@ def plan(ctx, batch, gate, candidate_id=None):
     else:
         candidate, ref, frozen = staging_candidate(c, b, candidate_id)
     mirror = Path(b["mirror"])
+    protect_candidate_binding(mirror, candidate, policy)
+    protected_binding_fingerprint = check_adapter.binding_fingerprint(policy.get("port"))
     changed = gitops.changed_paths(mirror, candidate.base, candidate.commit)
     selection, checks, unmapped, unmapped_checks = select(policy, gate, changed)
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
@@ -246,7 +276,7 @@ def plan(ctx, batch, gate, candidate_id=None):
         repeated = tx.execute("SELECT 1 FROM plans WHERE id = ?", (record.id,)).fetchone() is not None
         if not repeated:
             tx.execute("INSERT INTO plans(id, batch, gate, candidate_id, candidate, record, policy, authority, target, changed, unmapped, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (record.id, batch, gate, candidate.id, json.dumps(candidate.to_dict(), sort_keys=True), json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True), b["authority"], candidate.target, json.dumps(changed), json.dumps({"paths": unmapped, "checks": unmapped_checks}), ctx.store.clock()))
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": port_binding_status(policy)["weakening_detection"], "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):

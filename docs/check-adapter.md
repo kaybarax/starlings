@@ -56,6 +56,33 @@ context. Echoing a digest does not authenticate the port or its output. This
 contract reserves that linkage for later exact-context checks; it does not
 claim that the current runtime enforces it.
 
+For the current version 1 contract, the code-owned `port_contract` record has
+`schema: 1`, protocol and response schema identifiers, verb argument lists,
+the applicable JSON and response limits, invocation rules, exit meanings and
+the binding-fingerprint canonicalization rule. It also includes
+`schema_sha256`, the SHA-256 digest of the shipped
+`starlings/schemas/check-adapter-v1.json` after parsing and canonicalizing that
+schema with sorted keys, compact separators and `ensure_ascii=true`. This
+means a response-schema edit changes the protected binding fingerprint; a
+validator-only semantic change must also update the versioned contract record.
+The record is code-owned and never read from a candidate or port response. For
+an opaque schema-1 binding or schema-2 policy without `[port]`, `binding` is
+`null` and weakening detection remains `unsupported`.
+
+Planning computes the protected fingerprint from the validated trusted policy
+blob and this code-owned contract record. It checks the candidate's
+`starlings.toml` only to detect whether its `[port]` binding is missing,
+altered, or added relative to the trusted policy. Such a candidate is refused
+with an explanation and a reviewed policy-trust path; its binding is never
+adopted for fingerprinting. After reviewing and trusting a changed authority
+policy, prepare a new batch against that policy. The raw policy SHA-256 remains the policy and
+receipt identity. Planning reports `protected_binding_fingerprint` separately
+from the candidate ID; it does not alter the existing schema-2 plan record or
+its input digest. Ordinary source,
+test-inventory and port-implementation content changes do not alter this
+fingerprint. Existing project-defined assembly exclusions continue to govern
+task assembly independently.
+
 For `describe` and `plan`, exit 0 means a valid `supported` response; exit 2
 means a valid `unsupported` response. Exit 3 is a protocol error and exit 4 an
 infrastructure failure; neither yields accepted inventory. Other exits are
@@ -184,11 +211,12 @@ mapping is separate from Starlings CLI statuses in `batches.EXIT`.
 
 The contract defines bytes and deterministic comparison behavior, not a
 security boundary. In cooperative mode the caller and adapter may share an OS
-identity. Later milestone work is responsible for protecting and fingerprinting
-the binding and port contract, comparing trusted base/head plans, and binding
-accepted execution evidence to the exact candidate, binding and plan. Until
-that runtime comparison exists, Starlings must state weakening detection is
-unsupported; opaque checks are never treated as a passed inventory.
+identity. Later milestone work is responsible for comparing trusted base/head
+plans and binding accepted execution evidence to the exact candidate, binding
+and plan. Until that runtime comparison exists, Starlings must state weakening
+detection is unsupported; opaque checks are never treated as a passed
+inventory. A matching fingerprint or adapter echo does not prove the port's
+behavior or authenticity.
 
 The version 1 JSON Schema is packaged as `starlings/schemas/check-adapter-v1.json`.
 The Python conformance validators additionally enforce finite JSON, duplicate

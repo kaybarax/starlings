@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+from pathlib import Path
 
 SCHEMA = 1
 MAX_BYTES = 1_048_576
@@ -22,6 +23,68 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _CANDIDATE = re.compile(r"candidate:[0-9a-f]{64}\Z")
+
+# This record is a stable code-owned identity for the shipped v1 protocol. A
+# protocol or validator change that can alter the meaning of an accepted
+# response must update this record (normally by incrementing schema). It is
+# intentionally independent of candidate inventory and candidate content.
+PORT_CONTRACT = {
+    "schema": 1,
+    "protocol": "starlings-check-port",
+    "protocol_schema": 1,
+    "responses": [
+        "check-port-description:1",
+        "check-port-plan:1",
+        "check-port-evidence:1",
+    ],
+    "verbs": {
+        "describe": ["--candidate-fingerprint", "--binding-fingerprint"],
+        "plan": ["--base", "--head", "--candidate-id", "--candidate-fingerprint", "--binding-fingerprint"],
+        "run": ["--base", "--head", "--candidate-id", "--candidate-fingerprint", "--binding-fingerprint", "--plan-fingerprint"],
+    },
+    "limits": {
+        "response_bytes": MAX_BYTES,
+        "json_depth": MAX_DEPTH,
+        "json_nodes": MAX_NODES,
+        "object_members_and_array_items": MAX_ITEMS,
+        "string_characters": MAX_STRING,
+        "integer_decimal_digits": MAX_INTEGER_DIGITS,
+    },
+    "exit_status": {
+        "describe_and_plan": {"0": "supported", "2": "unsupported", "3": "protocol_error", "4": "infrastructure_failure"},
+        "run": {"0": "passed", "1": "failed", "2": "unsupported", "3": "protocol_error", "4": "infrastructure_failure"},
+    },
+    "invocation": {"stdin": "empty", "shell": False, "stdout": "one UTF-8 JSON object and one newline", "stderr": "diagnostics only"},
+    "binding_fingerprint": {"members": ["binding", "port_contract"], "canonical_json": "sorted keys, compact separators, ensure_ascii=true, finite values"},
+}
+
+
+def _schema_fingerprint():
+    """Hash the actual packaged response schema using contract canonical JSON."""
+    source = Path(__file__).with_name("schemas") / "check-adapter-v1.json"
+    schema = json.loads(source.read_text(encoding="utf-8"))
+    canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def port_contract_record():
+    """Return a detached copy of the versioned, code-owned v1 contract record."""
+    record = json.loads(json.dumps(PORT_CONTRACT, sort_keys=True, separators=(",", ":")))
+    record["schema_sha256"] = _schema_fingerprint()
+    return record
+
+
+def binding_fingerprint(binding, port_contract=None):
+    """Fingerprint a trusted binding and the code-owned port contract.
+
+    ``binding`` is the complete validated trusted ``[port]`` record, or None
+    for an opaque legacy binding. This function never reads candidate data.
+    ``port_contract`` is an internal-test override; planning always uses the
+    shipped code-owned record returned by :func:`port_contract_record`.
+    """
+    record = {"binding": binding, "port_contract": port_contract_record() if port_contract is None else port_contract}
+    payload = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class ContractError(ValueError):

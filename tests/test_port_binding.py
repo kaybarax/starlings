@@ -1,5 +1,9 @@
+import hashlib
+import json
+from pathlib import Path
 import unittest
 
+from starlings import check_adapter
 from starlings.policy import PolicyError, parse, port_binding_status, preset, render, validate
 
 
@@ -81,6 +85,49 @@ class PortBindingTests(unittest.TestCase):
         malformed = explicit | {"port": {"schema": 2, "argv": ["./checks/port"]}}
         with self.assertRaisesRegex(PolicyError, "port.schema: only integer port binding schema version 1 is supported"):
             port_binding_status(malformed)
+
+    def test_binding_fingerprint_is_deterministic_and_uses_the_complete_binding(self):
+        binding = {"schema": 1, "argv": ["./checks/port", "", "--suite", "unit", "--suite", "résumé"]}
+        record = {"binding": binding, "port_contract": check_adapter.port_contract_record()}
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+        fingerprint = check_adapter.binding_fingerprint(binding)
+
+        self.assertEqual(fingerprint, hashlib.sha256(canonical).hexdigest())
+        self.assertEqual(fingerprint, check_adapter.binding_fingerprint(binding))
+        self.assertNotEqual(fingerprint, check_adapter.binding_fingerprint({"schema": 1, "argv": ["./checks/port", "--suite", "unit", "--suite", ""]}))
+        self.assertNotEqual(fingerprint, check_adapter.binding_fingerprint({"schema": 1, "argv": ["./checks/port", "", "--suite", "unit"]}))
+
+    def test_port_contract_version_is_part_of_protected_binding_identity(self):
+        binding = {"schema": 1, "argv": ["./checks/port"]}
+        contract = check_adapter.port_contract_record()
+        changed_contract = contract | {"schema": contract["schema"] + 1}
+
+        self.assertNotEqual(
+            check_adapter.binding_fingerprint(binding),
+            check_adapter.binding_fingerprint(binding, changed_contract),
+        )
+
+    def test_port_contract_is_detached_and_fingerprints_the_shipped_schema(self):
+        contract = check_adapter.port_contract_record()
+        schema = json.loads((Path(check_adapter.__file__).parent / "schemas" / "check-adapter-v1.json").read_text(encoding="utf-8"))
+        canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+        self.assertEqual(contract["schema_sha256"], hashlib.sha256(canonical).hexdigest())
+        before = check_adapter.binding_fingerprint({"schema": 1, "argv": ["./port"]})
+        contract["verbs"]["describe"].append("--candidate-controlled")
+        self.assertNotEqual(contract, check_adapter.port_contract_record())
+        self.assertEqual(before, check_adapter.binding_fingerprint({"schema": 1, "argv": ["./port"]}))
+
+    def test_opaque_schema_one_and_schema_two_have_no_passing_binding_status(self):
+        schema1 = self.schema1()
+        schema2 = schema1 | {"schema": 2}
+
+        for policy in (schema1, schema2):
+            with self.subTest(schema=policy["schema"]):
+                status = port_binding_status(policy)
+                self.assertEqual(status["weakening_detection"], "unsupported")
+                self.assertNotIn("passed", status.values())
 
 
 if __name__ == "__main__":

@@ -14,8 +14,9 @@ from unittest.mock import patch
 from fixtures import EXCLUDED, Fixture, git
 from starlings import batches, runner, signer, verifier
 from starlings.cli import main
-from starlings.contracts import Receipt
+from starlings.contracts import Plan, Receipt
 from starlings.policy import PolicyError, parse, preset, render, validate
+from starlings.store import request_digest
 
 JOURNEY = """import pathlib, sys
 text = pathlib.Path("journeys/onboarding.txt").read_text()
@@ -204,6 +205,85 @@ class TrustTests(VerifierCase):
         self.assertEqual(failure.data["trusted_digest"], second["digest"])
         self.assertEqual(ok(self, call(fixture, verifier.trust, str(fixture.authority), fixture.head("main"), "review:x", second["digest"]), "ok")["previous_digest"], second["digest"])
         self.assertEqual(ok(self, call(fixture, verifier.trust, str(fixture.authority), "0" * 40, "review:x"), "invalid").status, "invalid")
+
+
+class ProtectedBindingTests(VerifierCase):
+    def port_policy(self, port=True):
+        policy = parse(standard_policy()) | {"schema": 2}
+        if port:
+            policy["port"] = {"schema": 1, "argv": ["./checks/port", "--suite", "all"]}
+        return render(policy)
+
+    def test_plan_refuses_candidate_binding_addition_alteration_and_removal(self):
+        trusted = parse(self.port_policy())
+        cases = (
+            (trusted | {"port": {"schema": 1, "argv": ["./checks/port", "--suite", "unit"]}}, "alters"),
+            ({key: value for key, value in trusted.items() if key != "port"}, "removes"),
+        )
+        for candidate_policy, change in cases:
+            with self.subTest(change=change):
+                fixture = self.make(self.port_policy())
+                self.ready(fixture)
+                self.stage(fixture, {"starlings.toml": render(candidate_policy)})
+                failure = self.plan(fixture, expected="blocked")
+                self.assertEqual(failure.code, "untrusted-policy")
+                self.assertIn(change, failure.message)
+                self.assertIn("no candidate binding was adopted", failure.message)
+                self.assertIn("policy trust", failure.message)
+
+        fixture = self.make(self.port_policy(port=False))
+        self.ready(fixture)
+        added = parse(self.port_policy())
+        self.stage(fixture, {"starlings.toml": render(added)})
+        failure = self.plan(fixture, expected="blocked")
+        self.assertEqual(failure.code, "untrusted-policy")
+        self.assertIn("adds", failure.message)
+
+    def test_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id(self):
+        identity = []
+        fingerprints = []
+        for path, content in (("tests/journey_check.py", "print('one')\n"), ("checks/port", "print('two')\n")):
+            fixture = self.make(self.port_policy())
+            self.ready(fixture)
+            candidate_id = self.stage(fixture, {path: content})
+            planned = self.plan(fixture)
+            self.assertEqual(planned["candidate"]["id"], candidate_id)
+            self.assertEqual(len(planned["protected_binding_fingerprint"]), 64)
+            identity.append(planned["candidate"]["id"])
+            fingerprints.append(planned["protected_binding_fingerprint"])
+
+        self.assertNotEqual(identity[0], identity[1])
+        self.assertEqual(fingerprints[0], fingerprints[1])
+
+    def test_opaque_schema_plan_ids_keep_the_pre_ms1_23_inputs_recipe(self):
+        for schema in (1, 2):
+            with self.subTest(schema=schema):
+                policy = parse(standard_policy()) | {"schema": schema}
+                policy.pop("port", None)
+                fixture = self.make(render(policy))
+                self.ready(fixture)
+                self.stage(fixture, {"journeys/onboarding.txt": "welcome from an opaque port\n"})
+                planned = self.plan(fixture)
+                self.assertEqual(planned["weakening_detection"], "unsupported")
+
+                gate = policy["gates"]["staging"]
+                checks = planned["checks"]
+                legacy_inputs = {
+                    "candidate": planned["candidate"],
+                    "policy_digest": planned["policy_digest"],
+                    "gate": "staging",
+                    "changed": planned["changed"],
+                    "selection": planned["selection"],
+                    "checks": {check: policy["checks"][check] for check in checks},
+                    "globs": policy.get("selection", {}),
+                    "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks},
+                    "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks},
+                    "limits": policy["limits"],
+                    "guest": policy.get("guest") if gate["environment"] == "guest" else None,
+                    "github": policy.get("github") if gate["executor"] == "github" else None,
+                }
+                expected = Plan(planned["candidate"]["id"], planned["policy_digest"], "staging", tuple(checks), gate["executor"], gate["environment"], planned["selection"], request_digest(legacy_inputs))
+                self.assertEqual(planned["plan_id"], expected.id)
 
 
 class SelectionTests(VerifierCase):
