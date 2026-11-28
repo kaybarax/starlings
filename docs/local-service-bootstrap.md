@@ -24,6 +24,11 @@ types, symlinks, incorrect ownership, or permissive file modes fail startup.
 The configured absolute authority must match the authority stored on the
 requested resource.
 
+The built-in demo and qualification drivers create this explicit cooperative
+record only in their fresh private state after creating the matching local
+bare authority. They refuse to adopt existing state or replace an existing
+startup record.
+
 This in-process entry point supports only `cooperative`. An explicit
 `enforced` record fails closed because this build has no authenticated local
 service connector. It never falls back to cooperative mode. The cooperative
