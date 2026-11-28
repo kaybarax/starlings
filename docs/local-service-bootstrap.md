@@ -80,3 +80,36 @@ migration rule, not an implemented public `role.grant` endpoint; durable
 multi-principal minting remains later milestone work.
 
 CLI `--by` and `--owner` values are not used to create authority or identity.
+
+## Shared startup consumer contract
+
+Startup parsing returns one immutable `StartupBundle` with these fields:
+
+```text
+mode: ModeConfiguration(deployment_mode, generation, digest, source)
+authority: resolved Path | None
+principal_id: "cooperative-local-owner"
+roles: frozenset[str]
+local_state_owner: True
+configuration_schema: 1 | 2 | None
+```
+
+The quality and mutation factories pass that snapshot into `AuthorityContext`;
+they do not reread role fields. Schema-2 mutation startup calls
+`activate_configured_role_snapshot(state_dir, command, resource_id,
+expected_authority, store, expected_bundle)` before yielding a client. A proven
+legacy mutation calls `activate_legacy_owner_bridge(state_dir, command,
+resource_id, expected_authority, store)`, which independently validates the
+legacy store proof and resolves the resource authority while holding the
+activation lock. The read-only inspection factory parses the same bundle from
+its validated database snapshot but calls neither activation function and
+does not open a write `Context`.
+
+The current mutation factory is
+`local_mutation_client(args, command, resource_id)`. Its closed command mapping
+is `promote` to a stored plan and `recover` to a stored batch. New adapters
+should resolve a typed resource kind (`plan`, `batch`, or a dedicated
+configured-authority operation) through an internal allowlisted binding
+resolver; they must not pass SQL, an authority path, an identity, or role list
+as evidence. A configured-authority operation is not currently routed through
+this factory and requires its own owner fence before implementation.
