@@ -1,0 +1,6 @@
+test_schema11_migration_preserves_open_window_and_provenance_history (test_store_migrations.StoreMigrationTests.test_schema11_migration_preserves_open_window_and_provenance_history) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.041s
+
+OK
