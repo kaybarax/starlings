@@ -474,7 +474,12 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 10
                 and entries[0]["name"] == "initialize-schema-10"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema11_init = (
+                versions == list(range(11, version + 1))
+                and entries[0]["version"] == 11
+                and entries[0]["name"] == "initialize-schema-11"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -483,6 +488,7 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-8" if legacy_schema8_init and entry["version"] == 8
                     else "initialize-schema-9" if legacy_schema9_init and entry["version"] == 9
                     else "initialize-schema-10" if legacy_schema10_init and entry["version"] == 10
+                    else "initialize-schema-11" if legacy_schema11_init and entry["version"] == 11
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries

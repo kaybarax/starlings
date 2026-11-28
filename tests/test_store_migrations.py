@@ -112,6 +112,34 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertEqual(store._validate_database(connection), 10)
         return connection
 
+    def schema11(self):
+        with store.Store(self.path) as initialized:
+            connection = initialized.connection
+            connection.execute(
+                "INSERT INTO release_windows(id, authority, target, operation_id, correlation_id, request_digest, state, outcome, evidence_json, version, opened, updated, closed) VALUES ('window-old', '/authority.git', 'refs/heads/main', 'op-old', 'corr-old', ?, 'ambiguous', NULL, '{}', 2, 1, 2, NULL)",
+                ("a" * 64,),
+            )
+            connection.execute(
+                "INSERT INTO provenance_baselines(record_id, authority, target_ref, baseline_head, record_json, created) VALUES ('baseline-old', '/authority.git', 'refs/heads/main', ?, '{}', 3)",
+                ("b" * 40,),
+            )
+            connection.execute(
+                "INSERT INTO staged_candidate_provenance(record_id, candidate_id, authority, target_ref, base_head, candidate_commit, first_parent, parents_json, candidate_record_json, assembly_record_json, policy_digest, evidence_refs_json, created) VALUES ('provenance-old', 'candidate-old', '/authority.git', 'refs/heads/main', ?, ?, ?, '[]', '{}', '{}', NULL, '[]', 4)",
+                ("b" * 40, "c" * 40, "b" * 40),
+            )
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        for name in ("release_window_inputs_no_update", "release_window_inputs_no_delete"):
+            connection.execute(f"DROP TRIGGER {name}")
+        connection.execute("DROP TABLE release_window_inputs")
+        connection.execute("DROP TABLE provenance_active_baselines")
+        connection.execute("UPDATE schema_version SET version = 11")
+        connection.execute("DELETE FROM schema_migrations")
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (11, 'initialize-schema-11')")
+        connection.commit()
+        self.assertEqual(store._validate_database(connection), 11)
+        return connection
+
     def test_populated_schema6_migrates_preserving_ids_and_serialized_records(self):
         source = self.schema6()
         source.close()
@@ -234,6 +262,17 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertEqual(backup.execute("SELECT version FROM schema_version").fetchone()[0], 10)
         self.assertEqual(backup.execute("SELECT id FROM audit_events WHERE id = 'audit-old'").fetchone()[0], "audit-old")
         backup.close()
+
+    def test_schema11_migration_preserves_open_window_and_provenance_history(self):
+        self.schema11().close()
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 12)
+            self.assertEqual(tuple(connection.execute("SELECT id, state, version FROM release_windows WHERE id = 'window-old'").fetchone()), ("window-old", "ambiguous", 2))
+            self.assertEqual(tuple(connection.execute("SELECT record_id, baseline_head FROM provenance_baselines").fetchone()), ("baseline-old", "b" * 40))
+            self.assertEqual(tuple(connection.execute("SELECT record_id, candidate_commit FROM staged_candidate_provenance").fetchone()), ("provenance-old", "c" * 40))
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(11, "initialize-schema-11"), (12, "freeze-release-window-inputs")])
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_malformed_schema7_operation_table_collision_is_refused_before_backup(self):
         self.schema7().close()
