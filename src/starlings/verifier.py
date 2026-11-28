@@ -12,7 +12,7 @@ import tomllib
 from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
-from .contracts import ApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, RetryBoundPlan, RetryPlan, plan_from_dict
+from .contracts import ApprovalPlan, BoundApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, RetryBoundPlan, RetryPlan, plan_from_dict
 from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
 from .policy import PolicyError, parse, validate_port_binding
@@ -200,6 +200,28 @@ def release_candidate(ctx, b, policy):
     with ctx.store.transaction() as c:
         c.execute("INSERT OR IGNORE INTO release_candidates(id, batch, staging_head, release_head, commit_sha, tree, ref, record, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (candidate.id, b["name"], staging, release, commit, tree, ref, json.dumps(candidate.to_dict(), sort_keys=True), ctx.store.clock()))
     return candidate, ref, {"staging_head": staging, "release_head": release}
+
+
+def _release_candidate_for_topology(ctx, b, policy, release_permit=None):
+    from . import topology, trunk_candidates
+
+    managed = topology.managed_topology(policy)
+    if managed is None:
+        return release_candidate(ctx, b, policy)
+    if managed.topology != "trunk-only":
+        raise Failure("blocked", "unsupported", "the selected managed release topology is not supported by candidate planning")
+    candidate, ref, frozen = trunk_candidates.output_for_window(ctx, b["name"], release_permit=release_permit)
+    return candidate, ref, {
+        "trunk_binding": frozen["trunk_binding"],
+        "_trunk_frozen": frozen,
+        "trunk_candidate_id": frozen["output"].id,
+        "trunk_no_op": frozen["output"].no_op,
+        "release_window_id": frozen["inputs"].window_id,
+    }
+
+
+def _public_frozen(frozen):
+    return {key: value for key, value in frozen.items() if not key.startswith("_")}
 
 
 def staging_candidate(c, b, candidate_id):
@@ -564,11 +586,10 @@ def task_candidate(c, b, candidate_id):
 def stored_approval_plan(row):
     """Load the exact content-addressed approval plan pinned by its row."""
     value = json.loads(row["record"])
-    plan = ApprovalPlan(
-        value["candidate_id"], value["policy_digest"], value["gate"], value["target"],
-        value["base"], value["commit"], value["tree"], value["required_approvals"],
-        tuple(value["authors"]),
-    )
+    plan_type = BoundApprovalPlan if value.get("schema") == 2 else ApprovalPlan
+    fields = {key: item for key, item in value.items() if key not in ("id", "schema", "kind")}
+    fields["authors"] = tuple(fields["authors"])
+    plan = plan_type(**fields)
     if plan.id != row["id"] or plan.to_dict() != value:
         raise ValueError("approval plan content ID or canonical record is invalid")
     return plan
@@ -659,7 +680,7 @@ def approval_authors(ctx, b, gate, candidate, frozen):
     return tuple(sorted(set(authors)))
 
 
-def plan(ctx, batch, gate, candidate_id=None):
+def plan(ctx, batch, gate, candidate_id=None, *, release_permit=None):
     if gate not in ("task", "staging", "release"):
         raise invalid("--gate: expected task, staging or release")
     c = ctx.store.connection
@@ -678,16 +699,24 @@ def plan(ctx, batch, gate, candidate_id=None):
         if gate == "release":
             if candidate_id is not None:
                 raise invalid("--candidate applies only to the staging and task gates; release planning constructs its own candidate")
-            candidate, ref, frozen = release_candidate(ctx, b, policy)
+            candidate, ref, frozen = _release_candidate_for_topology(ctx, b, policy, release_permit)
         elif gate == "task":
             candidate, ref, frozen = task_candidate(c, b, candidate_id)
         else:
             candidate, ref, frozen = staging_candidate(c, b, candidate_id)
-        authors = approval_authors(ctx, b, gate, candidate, frozen)
-        record = ApprovalPlan(
-            candidate.id, trusted["digest"], gate, candidate.target, candidate.base,
-            candidate.commit, candidate.tree, required, authors,
-        )
+        authors = () if frozen.get("_trunk_frozen") else approval_authors(ctx, b, gate, candidate, frozen)
+        if frozen.get("_trunk_frozen"):
+            binding = frozen["_trunk_frozen"]["binding"]
+            record = BoundApprovalPlan(
+                candidate.id, trusted["digest"], gate, candidate.target, candidate.base,
+                candidate.commit, candidate.tree, required, authors, binding["input_id"],
+                binding["input_digest"], binding["candidate_id"], binding["candidate_digest"],
+            )
+        else:
+            record = ApprovalPlan(
+                candidate.id, trusted["digest"], gate, candidate.target, candidate.base,
+                candidate.commit, candidate.tree, required, authors,
+            )
         with ctx.store.transaction() as tx:
             repeated = tx.execute("SELECT 1 FROM plans WHERE id=?", (record.id,)).fetchone() is not None
             if not repeated:
@@ -697,13 +726,16 @@ def plan(ctx, batch, gate, candidate_id=None):
                      json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True),
                      b["authority"], candidate.target, "[]", "{}", ctx.store.clock()),
                 )
+            if frozen.get("_trunk_frozen"):
+                from . import trunk_candidates
+                trunk_candidates.record_plan_binding(tx, record.id, frozen["_trunk_frozen"], frozen["trunk_binding"], ctx.store.clock())
         return "ok", {
             "plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate,
             "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target,
             "selection": "approval-only", "checks": [], "changed": [], "unmapped_paths": [],
             "unmapped_checks": [], "policy_digest": trusted["digest"],
             "approval_only": True, "required_approvals": required, "authors": list(authors),
-            "repeated": repeated,
+            "repeated": repeated, **_public_frozen(frozen),
         }
     executor = config["executor"]
     if executor == "github" and gate == "task":
@@ -715,7 +747,7 @@ def plan(ctx, batch, gate, candidate_id=None):
     if gate == "release":
         if candidate_id is not None:
             raise invalid("--candidate applies only to the staging and task gates; release planning constructs its own candidate")
-        candidate, ref, frozen = release_candidate(ctx, b, policy)
+        candidate, ref, frozen = _release_candidate_for_topology(ctx, b, policy, release_permit)
     elif gate == "task":
         candidate, ref, frozen = task_candidate(c, b, candidate_id)
     else:
@@ -746,12 +778,14 @@ def plan(ctx, batch, gate, candidate_id=None):
             item.get("direction") == "decrease" for item in port_comparison.get("changes", [])
         )
         if visible_decrease:
-            authors = approval_authors(ctx, b, gate, candidate, frozen)
+            authors = () if frozen.get("_trunk_frozen") else approval_authors(ctx, b, gate, candidate, frozen)
         weakening_record = TestWeakeningComparison.from_port(
             candidate.to_dict(), trusted["digest"], protected_binding_fingerprint,
             port_comparison, authors,
         )
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
+    if frozen.get("_trunk_frozen"):
+        inputs["trunk_binding"] = frozen["trunk_binding"]
     retry_contract = None
     if policy.get("retry") is not None:
         from . import retries
@@ -798,9 +832,12 @@ def plan(ctx, batch, gate, candidate_id=None):
             if bound is not None and bound["comparison_id"] != weakening_record.id:
                 raise Failure("stale", "comparison-changed", "the deterministic comparison changed for an existing plan; plan was not rebound")
             tx.execute("INSERT OR IGNORE INTO plan_weakening_comparisons(plan_id,comparison_id) VALUES (?,?)", (record.id, weakening_record.id))
+        if frozen.get("_trunk_frozen"):
+            from . import trunk_candidates
+            trunk_candidates.record_plan_binding(tx, record.id, frozen["_trunk_frozen"], inputs, ctx.store.clock())
     weakening_detection = "unsupported" if policy.get("port") is None else port_comparison["status"]
     public_port_comparison = {key: value for key, value in port_comparison.items() if not key.startswith("_")}
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "weakening_comparison_id": weakening_record.id if weakening_record is not None else None, "port_comparison": public_port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "weakening_comparison_id": weakening_record.id if weakening_record is not None else None, "port_comparison": public_port_comparison, "repeated": repeated, **_public_frozen(frozen), **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):
@@ -810,16 +847,21 @@ def normalize_target(value):
     return value if value.startswith("refs/") else "refs/heads/" + value
 
 
-def validate_stored_plan(plan_row):
+def validate_stored_plan(plan_row, connection=None):
     """Load a stored plan without losing its versioned check-port context."""
     value = json.loads(plan_row["record"])
-    model = plan_from_dict(value)
+    model = stored_approval_plan(plan_row) if value.get("kind") == "approval-plan" else plan_from_dict(value)
     if model.id != plan_row["id"]:
         raise ValueError("stored plan ID differs from its canonical record")
     candidate = json.loads(plan_row["candidate"])
     policy = json.loads(plan_row["policy"])
     if model.candidate_id != candidate.get("id"):
         raise ValueError("stored plan is bound to a different immutable candidate")
+    if connection is not None:
+        from . import trunk_candidates
+        trunk_candidates.validate_plan_binding(connection, plan_row, model, candidate)
+    elif isinstance(model, BoundApprovalPlan):
+        raise ValueError("bound approval-only trunk plans require persisted candidate-record validation")
     if model.schema in (3, 5):
         if policy.get("port") is None:
             raise ValueError("schema-3 plan has no trusted [port] binding")
@@ -1419,7 +1461,7 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
     plan_record = json.loads(plan_row["record"])
     candidate = json.loads(plan_row["candidate"])
     try:
-        plan_model, stored_candidate, stored_policy, _ = validate_stored_plan(plan_row)
+        plan_model, stored_candidate, stored_policy, _ = validate_stored_plan(plan_row, c)
         if stored_candidate != candidate:
             raise ValueError("plan candidate column differs from its canonical candidate")
     except (KeyError, TypeError, ValueError) as exc:
