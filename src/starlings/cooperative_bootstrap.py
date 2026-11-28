@@ -273,7 +273,9 @@ def activate_legacy_owner_bridge(*, state_dir, command, resource_id,
         database, version, ledger = bootstrap._private_state(state_dir)
         if not bootstrap._legacy_02_proven(version, ledger):
             raise ValueError("legacy cooperative role bridge requires exact 0.2 store proof")
-        actual_authority = bootstrap._readonly_resource_authority(database, command, resource_id)
+        actual_authority = bootstrap._readonly_resource_authority(
+            database, command, resource_id,
+        )
         authority = bootstrap._authority_path(actual_authority)
         if expected_authority is not None and Path(expected_authority) != authority:
             raise ValueError("registered resource authority changed during startup")
@@ -325,13 +327,18 @@ def activate_configured_role_snapshot(*, state_dir, command, resource_id,
     lock_fd = _acquire_bootstrap_lock(state_dir)
     try:
         database, version, ledger = bootstrap._private_state(state_dir)
-        actual_authority = bootstrap._readonly_resource_authority(database, command, resource_id)
+        actual_authority = bootstrap._readonly_resource_authority(
+            database, command, resource_id, scoped_authority=expected_authority,
+        )
         if actual_authority != Path(expected_authority):
             raise ValueError("registered resource authority changed during startup")
         config_path = state_dir / bootstrap.CONFIG_NAME
         if not (config_path.exists() or config_path.is_symlink()):
             raise ValueError("explicit cooperative role configuration disappeared")
-        actual_bundle = bootstrap._startup_bundle(state_dir, version, ledger)
+        actual_bundle = bootstrap._startup_bundle(
+            state_dir, version, ledger,
+            allow_missing_authority=bootstrap._command_key(command) in bootstrap._FIRST_USE_COMMANDS,
+        )
         if actual_bundle != expected_bundle or actual_bundle.authority != actual_authority:
             raise ValueError("cooperative role configuration changed during startup")
         record = bootstrap._read_config(config_path)
