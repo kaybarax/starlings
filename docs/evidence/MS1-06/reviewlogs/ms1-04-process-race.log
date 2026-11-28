@@ -1,0 +1,1 @@
+{"dispatchCount": 1, "operations": 1, "ownerEffects": 1, "processes": 2, "results": [{"id": "op_83c2690a72ddfe80b2b13ed2ee2857c0", "ok": true, "state": "running"}, {"id": "op_83c2690a72ddfe80b2b13ed2ee2857c0", "ok": true, "state": "succeeded"}], "sameOperation": true}
