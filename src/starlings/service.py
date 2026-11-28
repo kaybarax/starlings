@@ -14,7 +14,7 @@ from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, provenance, staging_queue, verifier
+from . import audit, batches, gitops, promotion, provenance, staging_queue, verifier
 from .errors import ApiError
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -176,7 +176,8 @@ class AuthorityService:
     def supported_methods(self):
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
-            "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
+            "provenance.baseline.set", "history.accept_out_of_band",
+            "approval.create", "approval.revoke", "candidate.stage", "release.enqueue",
         })
 
     def capabilities(self):
@@ -258,6 +259,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
             return self.submit(request)
+        if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke"}:
+            return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
@@ -291,6 +294,8 @@ class AuthorityService:
             # This method is a queue-only worker request. All accepted rows are
             # parked in the durable queue and generic execute cannot dispatch it.
             return _failure("parked_conflict")
+        if request.method in {"approval.create", "approval.revoke"}:
+            return self._approval(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def accept_operation(self, request: Request) -> Response:
@@ -302,7 +307,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "candidate.stage", "release.enqueue"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method)
         if denial:
@@ -317,6 +322,8 @@ class AuthorityService:
             "provenance.baseline.set": self._validate_baseline_request,
             "policy.trust": self._validate_trust_request,
             "history.accept_out_of_band": self._validate_out_of_band_request,
+            "approval.create": self._validate_approval_request,
+            "approval.revoke": self._validate_approval_request,
             "candidate.stage": self._validate_candidate_stage_request,
             "release.enqueue": self._validate_release_enqueue_request,
         }[request.method]
@@ -558,6 +565,79 @@ class AuthorityService:
         if denial:
             return Response(False, error=denial)
         return self._validate_trust_request(request)
+
+    def _validate_approval_request(self, request, *, check_head=True, require_key=False):
+        if request.method not in {"approval.create", "approval.revoke"}:
+            return _failure("invalid_request")
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request", f"{request.method} requires an idempotency key")
+        allowed = {"resourceId", "candidateId", "gate", "reviewRef", "expiresIn", "reason"}
+        required = {"resourceId", "candidateId", "gate"}
+        if set(request.arguments) - allowed or not required.issubset(request.arguments):
+            return _failure("invalid_request")
+        if set(request.expected) != {"expectedRef", "expectedHead"}:
+            return _failure("invalid_request")
+        args, expected = request.arguments, request.expected
+        if any(type(args[key]) is not str or not args[key].strip() for key in ("resourceId", "candidateId", "gate")):
+            return _failure("invalid_request")
+        if args["gate"] not in ("task", "staging", "release"):
+            return _failure("invalid_request")
+        if type(expected["expectedRef"]) is not str or not expected["expectedRef"].startswith(("refs/heads/", "refs/starlings/")):
+            return _failure("invalid_request")
+        head = expected["expectedHead"]
+        if type(head) is not str or len(head) not in (40, 64) or any(char not in "0123456789abcdef" for char in head):
+            return _failure("invalid_request")
+        if "reviewRef" in args and (type(args["reviewRef"]) is not str or not args["reviewRef"].strip()):
+            return _failure("invalid_request")
+        if "expiresIn" in args and (type(args["expiresIn"]) is not int or not 60 <= args["expiresIn"] <= 2592000):
+            return _failure("invalid_request")
+        if "reason" in args and (type(args["reason"]) is not str or not args["reason"].strip()):
+            return _failure("invalid_request")
+        if self.authority is None:
+            return _failure("unsupported")
+        if check_head:
+            if request.method == "approval.create":
+                plan = self.context.store.connection.execute("SELECT * FROM plans WHERE id=?", (args["resourceId"],)).fetchone()
+            else:
+                grant = self.context.store.connection.execute("SELECT plan_id,candidate_id FROM approvals WHERE id=?", (args["resourceId"],)).fetchone()
+                plan = self.context.store.connection.execute("SELECT * FROM plans WHERE id=?", (grant["plan_id"],)).fetchone() if grant else None
+            if plan is None or plan["candidate_id"] != args["candidateId"] or plan["gate"] != args["gate"] or plan["target"] != expected["expectedRef"]:
+                return _failure("stale_candidate")
+            candidate = json.loads(plan["candidate"])
+            if candidate.get("commit") != head:
+                return _failure("stale_candidate")
+            if request.method == "approval.create" and json.loads(plan["record"]).get("kind") != "approval-plan":
+                return _failure("policy_denied")
+        return None
+
+    def _approval(self, request, authority_result):
+        validation = self._validate_approval_request(request)
+        if validation is not None:
+            return validation
+        args = request.arguments
+        audit_context = audit.current()
+        if audit_context is None or audit_context[0] is not self.context.store or audit_context[1].method != request.method:
+            return _failure("parked_conflict")
+        operation = audit_context[1]
+        try:
+            if request.method == "approval.create":
+                status, result = promotion.approve_principal(
+                    self.context, args["resourceId"], self.authority_context.principal_id,
+                    args.get("expiresIn", 86400), args.get("reviewRef"),
+                )
+            else:
+                status, result = promotion.revoke(
+                    self.context, args["resourceId"], owner=operation.operation_id,
+                    expected_ref=request.expected["expectedRef"],
+                    expected_head=request.expected["expectedHead"],
+                )
+        except batches.Failure as exc:
+            return _failure("stale_candidate" if exc.status == "stale" else "policy_denied" if exc.status == "blocked" else "invalid_request")
+        except audit.AuditFailure:
+            raise
+        except Exception:
+            return _failure("parked_conflict")
+        return Response(True, {**result, "authorityResult": authority_result})
 
     def _validate_trust_request(self, request, *, check_head=True, require_key=False):
         if require_key and request.idempotency_key is None:

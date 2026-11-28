@@ -10,7 +10,9 @@ import unittest
 from fixtures import Mirror, git
 import test_verifier as tv
 from test_upstream import MirrorCase
-from starlings import promotion, release, upstream, verifier
+from starlings import batches, promotion, provenance, release, upstream, verifier
+from starlings.policy import parse, render
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 FAIL = ["python3", "-c", "import sys; sys.exit(3)"]
@@ -79,6 +81,71 @@ class EndToEndTests(unittest.TestCase):
 
 
 class ReleaseFlowTests(ReleaseCase):
+    def test_scope_none_release_uses_recorded_authorization_through_publish_and_sync(self):
+        m = self.make()
+        policy = parse(m.policy)
+        policy["fully_verified_release"] = False
+        policy["gates"]["release"].update({"scope": "none", "checks": [], "approvals": 1})
+        source = render(policy)
+        m.commit({"starlings.toml": source}, "dev", "approval-only release policy")
+        m.policy = source
+        (m.project / "starlings.toml").write_text(source)
+        self.sync(m)
+        self.call(m, verifier.trust, str(m.authority), m.head("dev", m.authority), "review:approval-only-policy")
+        with m.context() as ctx:
+            for ref in ("refs/heads/dev", "refs/heads/main"):
+                provenance.set_active_baseline(
+                    ctx.store, m.authority, str(m.authority), ref, git(m.authority, "rev-parse", ref),
+                    expected_version=0, expected_record_id=None,
+                )
+            batches.prepare(ctx, "stage-source", ["ledger"], str(m.authority), source=source.encode())
+            assignment = batches.assign(ctx, "stage-source", "feature", "ledger", "author-feature", [])[1]
+            worktree = Path(assignment["worktree"])
+            (worktree / "feature.txt").write_text("new feature\n")
+            git(worktree, "add", "feature.txt")
+            git(worktree, "commit", "--quiet", "-m", "feature task")
+            head = git(worktree, "rev-parse", "HEAD")
+            batches.handoff(ctx, "stage-source", "feature", head, "review:feature", [])
+            batches.assemble(ctx, "stage-source", "ledger")
+            batches.freeze(ctx, "stage-source", "ledger")
+            staged = batches.stage(ctx, "stage-source", ["ledger"])
+            self.assertEqual(staged[0], "ok")
+            git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        self.sync(m)
+        blocked = self.release(m, "publish", "blocked")
+        self.assertEqual(blocked.code, "approval-required")
+        plan_id = blocked.data["plan_id"]
+        with m.context() as ctx:
+            plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            candidate = json.loads(plan["candidate"])
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "independent-reviewer", frozenset({"policy_role"})), m.authority,
+            )
+            grant = service.call(Request(
+                "approval.create",
+                {"resourceId": plan_id, "candidateId": candidate["id"], "gate": "release", "reviewRef": "review:release"},
+                {"expectedRef": plan["target"], "expectedHead": candidate["commit"]},
+                "approval-release-001",
+            ))
+            self.assertTrue(grant.ok, grant.error)
+        published = self.release(m, "publish")
+        self.assertEqual(published["state"], "published")
+        self.assertIsNone(published.get("receipt_id"))
+        self.assertEqual(published["proof_kind"], "approval-authorization")
+        self.assertTrue(published["approval_authorization_id"].startswith("approval-authorization:"))
+        with m.context() as ctx:
+            promotion_row = ctx.store.connection.execute("SELECT receipt_id,proof_kind,proof_id FROM promotions WHERE plan_id=?", (plan_id,)).fetchone()
+            self.assertIsNone(promotion_row["receipt_id"])
+            self.assertEqual(promotion_row["proof_kind"], "approval-authorization")
+            self.assertEqual(promotion_row["proof_id"], published["approval_authorization_id"])
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts WHERE plan_id=?", (plan_id,)).fetchone()[0], 0)
+        self.assertEqual((m.head("main"), m.head("dev")), (published["commit"], published["commit"]))
+        self.assertEqual(self.sync(m)["state"], "synced")
+
     def test_dry_run_receipt_is_reused_then_promote_then_publish(self):
         m = self.make()
         m.commit({"feature.txt": "one\n"})

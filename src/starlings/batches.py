@@ -383,7 +383,8 @@ def batch_identity(b):
 
 
 def task_gate(b):
-    return json.loads(b["policy"])["gates"]["task"]["scope"] != "none"
+    gate = json.loads(b["policy"])["gates"]["task"]
+    return gate["scope"] != "none" or gate.get("approvals", 0) > 0
 
 
 def task_entry(c, batch, t):
@@ -556,7 +557,9 @@ def assemble(ctx, batch, lane, owner=None, seconds=600):
     finally:
         release(ctx, lease, result)
     if "pending" in result:
-        result["note"] = f"task gate scope is {json.loads(b['policy'])['gates']['task']['scope']}; task {result['pending']['task']!r} awaits verification and promotion before {result['ref']} advances"
+        task_gate_policy = json.loads(b["policy"])["gates"]["task"]
+        gate_note = "recorded approval authorization" if task_gate_policy["scope"] == "none" else "verification and promotion"
+        result["note"] = f"task gate scope is {task_gate_policy['scope']}; task {result['pending']['task']!r} awaits {gate_note} before {result['ref']} advances"
         return "pending", result
     return ("parked" if result["parked"] else "ok"), result
 
@@ -773,6 +776,10 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
         raise invalid("staging and release branches must differ")
     policy = json.loads(b["policy"])
     gate = policy["gates"]["staging"]
+    # A none-scope gate with an approval threshold is an active protected
+    # gate: prepare a pending candidate for the ordinary plan/approval/
+    # promotion path, without running CI or writing the staging ref here.
+    requires_gate = gate["scope"] != "none" or gate.get("approvals", 0) > 0
     target = f"refs/heads/{b['staging']}"
     from . import enforcement
     hooks = enforcement.hook_guard(c, str(authority), allow_unprotected)
@@ -904,17 +911,21 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                 if kept != resolution and not gitops.update_ref(mirror, resolution_ref, resolution, kept or gitops.zero(mirror), f"starlings: staging resolution {candidate.id}"):
                     raise Failure("stale", "stale", f"{resolution_ref} moved concurrently")
                 entry["resolution_ref"] = resolution_ref
-            state = "prepared" if gate["scope"] == "none" else "pending"
+            state = "pending" if requires_gate else "prepared"
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
                 tx.execute("INSERT OR IGNORE INTO candidates(id, batch, lanes, base, commit_sha, ref, state, record, assembly_id, assembly, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (candidate.id, batch, json.dumps(names), old, commit, candidate_ref, state, json.dumps(candidate.to_dict(), sort_keys=True), assembly.id, json.dumps(assembly.to_dict(), sort_keys=True), ctx.store.clock()))
                 if conflict:
                     tx.execute("INSERT OR IGNORE INTO stage_resolutions(candidate, batch, lanes, head, review, base, ref) VALUES (?, ?, ?, ?, ?, ?, ?)", (candidate.id, batch, ",".join(names), resolution, review, old, entry["resolution_ref"]))
-            if gate["scope"] != "none":
+            if requires_gate:
                 entry["state"] = "pending"
                 result["candidates"].append(entry)
                 result["waiting_lanes"] = [row["name"] for row in pending if row["name"] not in names]
-                result["note"] = f"staging gate scope is {gate['scope']}; the candidate awaits verification and promotion (starlings promote) and {target} was not advanced"
+                result["note"] = (
+                    f"staging gate scope is {gate['scope']} with {gate.get('approvals', 0)} required approval(s); "
+                    f"the candidate awaits {'recorded approval authorization' if gate['scope'] == 'none' else 'verification and promotion'} "
+                    f"and {target} was not advanced"
+                )
                 status = "pending"
                 break
             ctx.hook("before-write", {"batch": batch, "candidate": candidate.id, "old": old, "commit": commit})

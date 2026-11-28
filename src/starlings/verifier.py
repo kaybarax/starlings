@@ -10,8 +10,8 @@ import tomllib
 from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
-from .contracts import LANE_REF, Candidate, Evidence, Plan, Receipt
-from . import check_adapter
+from .contracts import ApprovalPlan, LANE_REF, Candidate, Evidence, Plan, Receipt
+from . import check_adapter, provenance
 from .policy import PolicyError, parse, validate_port_binding
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
@@ -527,6 +527,79 @@ def task_candidate(c, b, candidate_id):
     return candidate, row["ref"], {"lane": row["lane"], "task": row["task"]}
 
 
+def approval_authors(ctx, b, gate, candidate, frozen):
+    """Resolve contributors only from Starlings assignments and reviewed provenance."""
+    c = ctx.store.connection
+    task_sources = set()
+    if gate == "task":
+        task_candidate_row = c.execute("SELECT assembly FROM task_candidates WHERE id=?", (candidate.id,)).fetchone()
+        if task_candidate_row is None or json.loads(task_candidate_row["assembly"]).get("resolutions"):
+            raise Failure("blocked", "attribution-required", "task candidate resolution has no canonical resolver principal attribution")
+        row = c.execute("SELECT head FROM tasks WHERE batch=? AND name=?", (b["name"], frozen["task"])).fetchone()
+        if row is None or row["head"] is None:
+            raise Failure("blocked", "attribution-required", "task candidate has no canonical assigned head")
+        task_sources.add((b["name"], frozen["task"], row["head"]))
+    elif gate == "staging":
+        row = c.execute("SELECT assembly FROM candidates WHERE id=?", (candidate.id,)).fetchone()
+        if row is None:
+            raise Failure("blocked", "attribution-required", "staging candidate has no canonical assembly attribution")
+        assembly = json.loads(row["assembly"])
+        if assembly.get("resolutions"):
+            raise Failure("blocked", "attribution-required", "staging candidate contains a resolution without canonical resolver principal attribution")
+        task_sources.update((assembly.get("batch"), entry[0], entry[2]) for entry in assembly.get("entries", []))
+    else:
+        # The release candidate is based on the exact staged head recorded in its
+        # second parent. All contributors must be represented by verified staged
+        # candidate records and current canonical task assignments.
+        staging = "refs/heads/" + b["staging"]
+        staged_head = candidate.parents[1] if len(candidate.parents) > 1 else None
+        if staged_head is None:
+            raise Failure("blocked", "attribution-required", "release candidate has no recorded staging parent")
+        try:
+            verified = provenance.verify_staged_history(
+                ctx.store, Path(b["authority"]), b["authority"], staging, staged_head,
+                required=True, ctx=ctx,
+            )
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", "attribution-required", f"release author attribution is unavailable: {exc}") from exc
+        if verified.get("status") != "verified":
+            raise Failure("blocked", "attribution-required", "release staging history is not fully verified for contributor attribution")
+        # Reviewed external transitions carry no canonical author principal in
+        # this model. If one contributes new content to this release, do not
+        # assign that content to neighboring task owners.
+        for transition in c.execute(
+            "SELECT accepted_head FROM provenance_park_resolutions WHERE authority=? AND target_ref=?",
+            (b["authority"], staging),
+        ).fetchall():
+            accepted = transition["accepted_head"]
+            if (gitops.is_ancestor(Path(b["authority"]), accepted, staged_head)
+                    and not gitops.is_ancestor(Path(b["authority"]), accepted, candidate.parents[0])):
+                raise Failure("blocked", "attribution-required", "release includes reviewed external content without canonical author principal attribution")
+        for row in c.execute(
+            "SELECT candidate_commit, assembly_record_json FROM staged_candidate_provenance WHERE authority=? AND target_ref=?",
+            (b["authority"], staging),
+        ).fetchall():
+            commit = row["candidate_commit"]
+            if (gitops.is_ancestor(Path(b["authority"]), commit, staged_head)
+                    and not gitops.is_ancestor(Path(b["authority"]), commit, candidate.parents[0])):
+                assembly = json.loads(row["assembly_record_json"])
+                if assembly.get("resolutions"):
+                    raise Failure("blocked", "attribution-required", "release includes a staging resolution without canonical resolver principal attribution")
+                task_sources.update((assembly.get("batch"), entry[0], entry[2]) for entry in assembly.get("entries", []))
+    if not task_sources:
+        raise Failure("blocked", "attribution-required", f"the {gate} candidate has no canonical task assignment attribution")
+    authors = []
+    for batch_name, task_name, head in sorted(task_sources):
+        source_batch = c.execute("SELECT authority,project FROM batches WHERE name=?", (batch_name,)).fetchone()
+        row = c.execute("SELECT owner,lane,head,review FROM tasks WHERE batch=? AND name=?", (batch_name, task_name)).fetchone()
+        if (source_batch is None or source_batch["authority"] != b["authority"]
+                or source_batch["project"] != candidate.repository
+                or row is None or not row["owner"] or row["head"] != head):
+            raise Failure("blocked", "attribution-required", f"canonical assignment/head for {batch_name}/{task_name} is unavailable or conflicts with staged provenance")
+        authors.append(row["owner"])
+    return tuple(sorted(set(authors)))
+
+
 def plan(ctx, batch, gate, candidate_id=None):
     if gate not in ("task", "staging", "release"):
         raise invalid("--gate: expected task, staging or release")
@@ -540,7 +613,39 @@ def plan(ctx, batch, gate, candidate_id=None):
     policy = trusted_policy(ctx, trusted["digest"])
     config = policy["gates"][gate]
     if config["scope"] == "none":
-        raise Failure("blocked", "gate-disabled", f"the {gate} gate has scope none in the trusted policy; nothing to plan")
+        required = config.get("approvals", 0)
+        if required == 0:
+            raise Failure("blocked", "gate-disabled", f"the {gate} gate has scope none in the trusted policy; nothing to plan")
+        if gate == "release":
+            if candidate_id is not None:
+                raise invalid("--candidate applies only to the staging and task gates; release planning constructs its own candidate")
+            candidate, ref, frozen = release_candidate(ctx, b, policy)
+        elif gate == "task":
+            candidate, ref, frozen = task_candidate(c, b, candidate_id)
+        else:
+            candidate, ref, frozen = staging_candidate(c, b, candidate_id)
+        authors = approval_authors(ctx, b, gate, candidate, frozen)
+        record = ApprovalPlan(
+            candidate.id, trusted["digest"], gate, candidate.target, candidate.base,
+            candidate.commit, candidate.tree, required, authors,
+        )
+        with ctx.store.transaction() as tx:
+            repeated = tx.execute("SELECT 1 FROM plans WHERE id=?", (record.id,)).fetchone() is not None
+            if not repeated:
+                tx.execute(
+                    "INSERT INTO plans(id,batch,gate,candidate_id,candidate,record,policy,authority,target,changed,unmapped,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (record.id, batch, gate, candidate.id, json.dumps(candidate.to_dict(), sort_keys=True),
+                     json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True),
+                     b["authority"], candidate.target, "[]", "{}", ctx.store.clock()),
+                )
+        return "ok", {
+            "plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate,
+            "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target,
+            "selection": "approval-only", "checks": [], "changed": [], "unmapped_paths": [],
+            "unmapped_checks": [], "policy_digest": trusted["digest"],
+            "approval_only": True, "required_approvals": required, "authors": list(authors),
+            "repeated": repeated,
+        }
     executor = config["executor"]
     if executor == "github" and gate == "task":
         raise Failure("blocked", "unsupported", "the task gate runs local execution only in v1; executor github is reserved for staging and release gates")

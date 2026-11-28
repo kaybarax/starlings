@@ -9,7 +9,7 @@ import time
 from . import enforcement, gitops, provenance, release_windows
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
-from .contracts import Approval, Promotion, Receipt
+from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, consumed_approvals, current_trust, dead_approvals
 
@@ -85,18 +85,50 @@ def approve(ctx, plan_id, by, expires_in, review=None):
     with ctx.store.transaction() as c:
         plan_row = load_plan(c, plan_id)
         now = ctx.store.clock()
-        existing = c.execute("SELECT * FROM approvals WHERE plan_id = ? AND by_identity = ? AND revoked_at IS NULL AND expires_at > ?", (plan_id, by, now)).fetchone()
+        existing = c.execute("SELECT * FROM approvals WHERE plan_id = ? AND by_identity = ? AND identity_kind='legacy-label' AND revoked_at IS NULL AND expires_at > ?", (plan_id, by, now)).fetchone()
         if existing is not None:
             if existing["review"] != review:
                 raise Failure("conflict", "approval-exists", f"{by!r} already holds live approval {existing['id']} for plan {plan_id} with review {existing['review']!r}; revoke it first")
             return "ok", {**approval_view(existing, now, True), "required": required_approvals(plan_row)}
         record = Approval(plan_id, plan_row["candidate_id"], by, review, now, now + expires_in)
-        c.execute("INSERT OR IGNORE INTO approvals(id, plan_id, candidate_id, by_identity, review, granted_at, expires_at, revoked_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)", (record.id, plan_id, plan_row["candidate_id"], by, review, record.granted_at, record.expires_at, json.dumps(record.to_dict(), sort_keys=True)))
+        c.execute("INSERT OR IGNORE INTO approvals(id, plan_id, candidate_id, by_identity, review, granted_at, expires_at, revoked_at, record, identity_kind) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 'legacy-label')", (record.id, plan_id, plan_row["candidate_id"], by, review, record.granted_at, record.expires_at, json.dumps(record.to_dict(), sort_keys=True)))
         row = c.execute("SELECT * FROM approvals WHERE id = ?", (record.id,)).fetchone()
         return "ok", {**approval_view(row, now, False), "required": required_approvals(plan_row)}
 
 
-def revoke(ctx, approval_id, owner=None, seconds=600):
+def approve_principal(ctx, plan_id, principal_id, expires_in, review=None):
+    """Record a grant whose principal is derived by the trusted service context."""
+    check_text(principal_id, "authenticated principal")
+    if review is not None:
+        check_text(review, "review")
+    if type(expires_in) is not int or not 60 <= expires_in <= 2592000:
+        raise invalid("expires-in: expected an integer from 60 to 2592000 seconds")
+    with ctx.store.transaction() as c:
+        plan_row = load_plan(c, plan_id)
+        plan_record = json.loads(plan_row["record"])
+        if plan_record.get("kind") != "approval-plan":
+            raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
+        now = ctx.store.clock()
+        existing = c.execute(
+            "SELECT * FROM approvals WHERE plan_id=? AND by_identity=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
+            (plan_id, principal_id, now),
+        ).fetchone()
+        if existing is not None:
+            if existing["review"] != review:
+                raise Failure("conflict", "approval-exists", "this principal already holds a live approval with a different review reference")
+            return "ok", {**approval_view(existing, now, True), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"}
+        record = Approval(plan_id, plan_row["candidate_id"], principal_id, review, now, now + expires_in)
+        c.execute(
+            "INSERT OR IGNORE INTO approvals(id,plan_id,candidate_id,by_identity,review,granted_at,expires_at,revoked_at,record,identity_kind) VALUES (?,?,?,?,?,?,?,NULL,?,'trusted-principal')",
+            (record.id, plan_id, plan_row["candidate_id"], principal_id, review, now, now + expires_in, json.dumps(record.to_dict(), sort_keys=True)),
+        )
+        row = c.execute("SELECT * FROM approvals WHERE id=?", (record.id,)).fetchone()
+        if row["identity_kind"] != "trusted-principal":
+            raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
+        return "ok", {**approval_view(row, now, False), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"}
+
+
+def revoke(ctx, approval_id, owner=None, seconds=600, *, expected_ref=None, expected_head=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     row = c.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
@@ -109,6 +141,10 @@ def revoke(ctx, approval_id, owner=None, seconds=600):
     lease = acquire(ctx, target_resource(plan_row["gate"], b, plan_row["target"]), owner, seconds)
     result = {}
     try:
+        if expected_ref is not None:
+            repository = repository_for(b, plan_row["gate"])
+            if expected_ref != plan_row["target"] or gitops.resolve(Path(repository), expected_ref) != expected_head:
+                raise Failure("stale", "stale-candidate", "the approval target moved before revocation; refresh the expected target and retry")
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
             tx.execute("UPDATE approvals SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (ctx.store.clock(), approval_id))
@@ -184,7 +220,15 @@ def landed_problems(repository, target, new, tree, parents):
 
 def complete(ctx, tx, row, observed, resolution=None):
     landed_at = ctx.store.clock()
-    record = Promotion(row["plan_id"], row["receipt_id"], tuple(json.loads(row["approvals"])), row["target"], row["old"], row["new"], row["tree"], tuple(json.loads(row["parents"])), landed_at)
+    if row["proof_kind"] == "approval-authorization":
+        record = ApprovalOnlyPromotion(
+            row["plan_id"], row["proof_id"], tuple(json.loads(row["approvals"])), row["target"],
+            row["old"], row["new"], row["tree"], tuple(json.loads(row["parents"])), landed_at,
+        )
+    elif row["proof_kind"] == "ci-receipt":
+        record = Promotion(row["plan_id"], row["receipt_id"], tuple(json.loads(row["approvals"])), row["target"], row["old"], row["new"], row["tree"], tuple(json.loads(row["parents"])), landed_at)
+    else:
+        raise Failure("invalid", "invalid-promotion-proof", f"promotion {row['id']} has an unsupported proof kind")
     changed = tx.execute("UPDATE promotions SET state = 'landed', observed = ?, resolution = COALESCE(?, resolution), record_id = ?, record = ?, finished = ? WHERE id = ? AND state IN ('intent', 'ambiguous')", (observed, resolution, record.id, json.dumps(record.to_dict(), sort_keys=True), landed_at, row["id"])).rowcount
     if not changed:
         return None
@@ -246,7 +290,7 @@ def disposition_view(ctx, batch, candidate_id, commit):
 
 
 def landed_view(row, repeated):
-    return {"promotion_id": row["id"], "plan_id": row["plan_id"], "receipt_id": row["receipt_id"], "gate": row["gate"], "target": row["target"], "old": row["old"], "new": row["new"], "state": row["state"], "promotion": json.loads(row["record"]) if row["record"] else None, "repeated": repeated}
+    return {"promotion_id": row["id"], "plan_id": row["plan_id"], "proof_kind": row["proof_kind"], "proof_id": row["proof_id"], "receipt_id": row["receipt_id"], "approval_authorization_id": row["proof_id"] if row["proof_kind"] == "approval-authorization" else None, "gate": row["gate"], "target": row["target"], "old": row["old"], "new": row["new"], "state": row["state"], "promotion": json.loads(row["record"]) if row["record"] else None, "repeated": repeated}
 
 
 def landed_for(c, plan_id, receipt_id):
@@ -297,11 +341,178 @@ def sources(c, b, plan_row, candidate):
     return reasons, verify, found
 
 
+def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, release_permit):
+    """Run the standard journalled CAS using a no-CI authorization proof."""
+    c = ctx.store.connection
+    plan_record = json.loads(plan_row["record"])
+    if plan_record.get("kind") != "approval-plan":
+        raise invalid("approval-only promotion requires an approval-plan record")
+    b = load_batch(c, plan_row["batch"])
+    gate, target = plan_row["gate"], plan_row["target"]
+    candidate = json.loads(plan_row["candidate"])
+    if plan_record.get("candidate_id") != candidate.get("id"):
+        raise Failure("invalid", "invalid-approval-plan", "approval plan candidate binding is malformed")
+    if (plan_record.get("target"), plan_record.get("base"), plan_record.get("commit"), plan_record.get("tree")) != (
+        candidate.get("target"), candidate.get("base"), candidate.get("commit"), candidate.get("tree"),
+    ):
+        raise Failure("invalid", "invalid-approval-plan", "approval plan does not bind the exact candidate")
+    repository = repository_for(b, gate)
+    landed = c.execute(
+        "SELECT * FROM promotions WHERE plan_id=? AND proof_kind='approval-authorization' AND state='landed' ORDER BY created LIMIT 1",
+        (plan_row["id"],),
+    ).fetchone()
+    if landed is not None:
+        return "ok", landed_view(landed, True)
+    hooks = enforcement.hook_guard(c, repository, allow_unprotected)
+    lease = acquire(
+        ctx, target_resource(gate, b, target), owner, seconds,
+        write_authority=b["authority"] if gate != "task" else None,
+        release_permit=release_permit,
+    )
+    result = {
+        "plan_id": plan_row["id"], "batch": b["name"], "gate": gate, "target": target,
+        "repository": repository, "proof_kind": "approval-authorization",
+        "lease_taken_over": lease["taken_over"], "quality_checks": "not-executed",
+    }
+    info = {"plan": plan_row["id"], "target": target, "repository": repository,
+            "old": candidate["base"], "new": candidate["commit"],
+            "authorization": "recorded-approvals"}
+    try:
+        ctx.hook("target-lease", info)
+        try:
+            provenance.assert_unparked(ctx.store, str(b["authority"]), target)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target}) from exc
+        result["recovery"] = reconcile_target(ctx, lease, repository, target)
+        ensure_unparked(c, repository, target)
+        guard_protected_history(ctx, repository, str(b["authority"]), target, gate, gitops.resolve(Path(repository), target))
+        if gate == "release" and provenance.get_active_baseline(ctx.store, str(b["authority"]), target) is not None:
+            staging_ref = f"refs/heads/{b['staging']}"
+            guard_protected_history(
+                ctx, repository, str(b["authority"]), staging_ref, "staging",
+                candidate["parents"][1] if len(candidate.get("parents", [])) > 1 else None,
+                required=True,
+            )
+        required = plan_record["required_approvals"]
+        authors = set(plan_record["authors"])
+        reasons, verify, found = sources(c, b, plan_row, candidate)
+        result["sources"] = found
+        if reasons:
+            raise Failure("stale", "stale-source", "; ".join(reasons) + "; nothing was written", result)
+        now = ctx.store.clock()
+        eligible = []
+        for row in c.execute(
+            "SELECT * FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+            (plan_row["id"], candidate["id"], now),
+        ).fetchall():
+            if row["by_identity"] not in authors and all(item["by_identity"] != row["by_identity"] for item in eligible):
+                eligible.append(row)
+        result["approvals"] = {
+            "required": required,
+            "eligible": [row["id"] for row in eligible],
+            "excluded_authors": sorted(authors),
+        }
+        if len(eligible) < required:
+            raise Failure("blocked", "approval-required", f"the {gate} approval-only gate requires {required} live independent recorded approval(s); {len(eligible)} eligible; nothing was written", result)
+        selected = eligible[:required]
+        approvals = [row["id"] for row in selected]
+        promotion_id = "promotion-" + secrets.token_hex(16)
+        old, new = candidate["base"], candidate["commit"]
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+            trusted = current_trust(tx, plan_row["authority"])
+            if trusted is None or trusted["digest"] != plan_record["policy_digest"]:
+                raise Failure("stale", "policy-changed", "the approval plan's trusted policy changed; nothing was written", result)
+            current_plan = tx.execute("SELECT record,candidate,target FROM plans WHERE id=?", (plan_row["id"],)).fetchone()
+            if current_plan is None or current_plan["record"] != plan_row["record"] or current_plan["candidate"] != plan_row["candidate"] or current_plan["target"] != target:
+                raise Failure("stale", "candidate-changed", "the approval plan or candidate changed; nothing was written", result)
+            intent_at = ctx.store.clock()
+            selected_live = []
+            for row in tx.execute(
+                "SELECT * FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+                (plan_row["id"], candidate["id"], intent_at),
+            ).fetchall():
+                if row["by_identity"] not in authors and all(item["by_identity"] != row["by_identity"] for item in selected_live):
+                    selected_live.append(row)
+            if len(selected_live) < required or [row["id"] for row in selected_live[:required]] != approvals:
+                raise Failure("stale", "approval-changed", "the eligible approval set changed before promotion intent; nothing was written", result)
+            if tx.execute("SELECT 1 FROM promotions WHERE repository=? AND target=? AND state IN ('intent','ambiguous')", (repository, target)).fetchone():
+                raise Failure("blocked", "ambiguous-landing", f"{target} has an unresolved promotion; run starlings recover", result)
+            authorization = ApprovalAuthorization(
+                plan_row["id"], candidate["id"], target, old, new, plan_record["policy_digest"], required,
+                tuple((row["id"], row["by_identity"], row["review"]) for row in selected_live[:required]),
+                intent_at,
+            )
+            tx.execute(
+                "INSERT INTO approval_authorizations(id,plan_id,candidate_id,target,base,commit_sha,policy_digest,required,approvals,intent_at,record,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (authorization.id, plan_row["id"], candidate["id"], target, old, new,
+                 plan_record["policy_digest"], required, json.dumps(approvals), intent_at,
+                 json.dumps(authorization.to_dict(), sort_keys=True), intent_at),
+            )
+            tx.execute(
+                "INSERT INTO promotions(id,batch,gate,plan_id,receipt_id,proof_kind,proof_id,candidate_id,approvals,authority,repository,target,old,new,tree,parents,sources,state,created) VALUES (?,?,?,?,NULL,'approval-authorization',?,?,?,?,?,?,?,?,?,?,?,'intent',?)",
+                (promotion_id, b["name"], gate, plan_row["id"], authorization.id, candidate["id"],
+                 json.dumps(approvals), b["authority"], repository, target, old, new,
+                 candidate["tree"], json.dumps(candidate["parents"]), json.dumps(found, sort_keys=True), intent_at),
+            )
+        result.update({"promotion_id": promotion_id, "approval_authorization_id": authorization.id,
+                       "approval_authorization": authorization.to_dict()})
+        info["promotion"] = promotion_id
+        ctx.hook("before-write", info)
+        if gate != "task":
+            gitops.fetch(Path(repository), Path(b["mirror"]), refs(b["name"])["candidate"](candidate["id"]))
+        with ctx.store.transaction() as tx:
+            ctx.store.check(tx, lease)
+        applied, detail = gitops.ref_transaction(
+            Path(repository), verify, [(target, new, old)],
+            f"starlings: promote {plan_row['id']} approval-authorization {authorization.id}", hooks=hooks,
+        )
+        if not applied:
+            observed = gitops.resolve(Path(repository), target)
+            mark(ctx, None, promotion_id, "not-applied", observed)
+            if gate == "staging":
+                with ctx.store.transaction() as tx:
+                    tx.execute("UPDATE candidates SET state='stale' WHERE id=? AND state='pending'", (candidate["id"],))
+            result["state"] = "not-applied"
+            raise Failure("stale", "stale", f"the ref transaction was refused ({detail or 'verify failed'}); nothing was written", result)
+        ctx.hook("after-write", info)
+        observed, problems = landed_problems(repository, target, new, candidate["tree"], candidate["parents"])
+        if problems:
+            mark(ctx, None, promotion_id, "ambiguous", observed)
+            result.update({"state": "ambiguous", "reasons": problems})
+            raise Failure("failed", "ambiguous-landing", "; ".join(problems), result)
+        with ctx.store.transaction() as tx:
+            row = tx.execute("SELECT * FROM promotions WHERE id=?", (promotion_id,)).fetchone()
+            record = complete(ctx, tx, row, observed)
+            final = tx.execute("SELECT state FROM promotions WHERE id=?", (promotion_id,)).fetchone()["state"]
+        if record is None:
+            result["state"] = final
+            raise Failure("stale", "lease-lost", f"promotion {promotion_id} was reconciled as {final}; this worker did not finalize it", result)
+        result.update({"state": "landed", "landed": {"commit": new, "tree": candidate["tree"], "parents": candidate["parents"]}, "promotion": record.to_dict(), "repeated": False})
+        if gate == "staging":
+            result.update(disposition_view(ctx, b["name"], candidate["id"], new))
+        if gate == "release":
+            result["note"] = f"{target} advanced under the recorded approval-only gate; no quality check was executed"
+    except LeaseLost as exc:
+        result["lease_lost"] = str(exc)
+        raise Failure("stale", "lease-lost", f"{exc}; nothing further was written", result) from exc
+    finally:
+        release(ctx, lease, result)
+    return "ok", result
+
+
 def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
             *, _release_permit=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     plan_row = load_plan(c, plan_id)
+    plan_record = json.loads(plan_row["record"])
+    if plan_record.get("kind") == "approval-plan":
+        if receipt_id is not None:
+            raise invalid("approval-only plans do not accept a receipt ID")
+        return _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, _release_permit)
+    if receipt_id is None:
+        raise invalid("CI promotion requires a receipt ID")
     receipt = c.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
     if receipt is None:
         raise invalid(f"unknown receipt {receipt_id!r}")
@@ -376,7 +587,7 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
                 raise Failure("blocked", "approval-required", f"the {gate} gate requires {required} live approval(s); {len(approvals)} remain; nothing was written", result)
             if tx.execute("SELECT 1 FROM promotions WHERE repository = ? AND target = ? AND state IN ('intent', 'ambiguous')", (repository, target)).fetchone():
                 raise Failure("blocked", "ambiguous-landing", f"{target} has an unresolved promotion; run starlings recover", result)
-            tx.execute("INSERT INTO promotions(id, batch, gate, plan_id, receipt_id, candidate_id, approvals, authority, repository, target, old, new, tree, parents, sources, state, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)", (promotion_id, b["name"], gate, plan_id, receipt_id, candidate["id"], json.dumps(approvals), b["authority"], repository, target, old, new, candidate["tree"], json.dumps(candidate["parents"]), json.dumps(found, sort_keys=True), ctx.store.clock()))
+            tx.execute("INSERT INTO promotions(id, batch, gate, plan_id, receipt_id, proof_kind, proof_id, candidate_id, approvals, authority, repository, target, old, new, tree, parents, sources, state, created) VALUES (?, ?, ?, ?, ?, 'ci-receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)", (promotion_id, b["name"], gate, plan_id, receipt_id, receipt_id, candidate["id"], json.dumps(approvals), b["authority"], repository, target, old, new, candidate["tree"], json.dumps(candidate["parents"]), json.dumps(found, sort_keys=True), ctx.store.clock()))
         result["promotion_id"] = promotion_id
         info["promotion"] = promotion_id
         ctx.hook("before-write", info)

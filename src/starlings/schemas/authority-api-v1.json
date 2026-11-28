@@ -4437,6 +4437,11 @@
           "type": "string",
           "minLength": 1
         },
+        "expiresIn": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000
+        },
         "reason": {
           "type": "string",
           "minLength": 1
