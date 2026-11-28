@@ -66,6 +66,6 @@ test_schema7_with_empty_migration_ledger_is_refused (test_store_migrations.Store
 test_schema8_migration_preserves_accepted_operation_without_manufacturing_key (test_store_migrations.StoreMigrationTests.test_schema8_migration_preserves_accepted_operation_without_manufacturing_key) ... ok
 
 ----------------------------------------------------------------------
-Ran 66 tests in 5.522s
+Ran 66 tests in 5.472s
 
 OK

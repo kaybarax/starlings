@@ -36,25 +36,42 @@ class ApiErrorTests(unittest.TestCase):
                 self.assertEqual(value["schemaId"], api_error["properties"]["schemaId"]["const"])
 
     def test_optional_resource_reference_and_details_are_bounded_json(self):
-        error = ApiError.create("invalid_request", resource_ref="operation:abc", details={"expected": 3})
+        details = {
+            "expected": {"head": "abc123"},
+            "observed": {"head": "def456", "notes": ["reference moved", {"generation": 2}]},
+        }
+        error = ApiError.create("invalid_request", resource_ref="operation:abc", details=details)
         serialized = error.to_dict()
-        api_error = json.loads((ROOT / "src/starlings/schemas/authority-api-v1.json").read_text())["$defs"]["ApiError"]
+        schema = json.loads((ROOT / "src/starlings/schemas/authority-api-v1.json").read_text())
+        api_error = schema["$defs"]["ApiError"]
         remediation_schema = api_error["properties"]["remediation"]["properties"]
         details_schema = api_error["properties"]["details"]
+        value_schema = schema["$defs"]["ErrorDetailValue"]
         self.assertEqual(serialized["remediation"], {"action": "correct_request", "resourceRef": "operation:abc"})
         self.assertLessEqual(len(serialized["remediation"]["resourceRef"]), remediation_schema["resourceRef"]["maxLength"])
-        self.assertEqual(serialized["details"], {"expected": 3})
+        self.assertEqual(serialized["details"], details)
         self.assertLessEqual(len(serialized["details"]), details_schema["maxProperties"])
         self.assertLessEqual(max(map(len, serialized["details"])), details_schema["propertyNames"]["maxLength"])
-        self.assertTrue(any(
-            branch.get("type") == "number"
-            for branch in details_schema["additionalProperties"]["anyOf"]
-        ))
-        self.assertIsInstance(serialized["details"]["expected"], (int, float))
+        self.assertEqual(details_schema["additionalProperties"]["$ref"], "#/$defs/ErrorDetailValue")
+        self.assertTrue(any(branch.get("type") == "object" for branch in value_schema["anyOf"]))
+        self.assertTrue(any(branch.get("type") == "array" for branch in value_schema["anyOf"]))
+        self.assertEqual(serialized["details"]["observed"]["notes"][1]["generation"], 2)
+        bounded_detail = "leaf"
+        for _ in range(7):
+            bounded_detail = [bounded_detail]
+        self.assertEqual(
+            ApiError.create("invalid_request", details={"nested": bounded_detail}).to_dict()["details"]["nested"],
+            bounded_detail,
+        )
         for resource_ref in (True, "", "r" * 513):
             with self.subTest(resource_ref=type(resource_ref).__name__), self.assertRaises(ValueError):
                 ApiError.create("invalid_request", resource_ref=resource_ref)
-        for details in ([], {1: "bad"}, {"value": float("nan")}, {"value": object()}, {"x" * 65: 1}, {"x": "v" * MAX_DETAILS_BYTES}):
+        for details in (
+            [], {1: "bad"}, {"value": float("nan")}, {"value": object()},
+            {"value": [object()]}, {"x" * 65: 1}, {"x": "v" * MAX_DETAILS_BYTES},
+            {"value": ["v"] * 33}, {"x" + str(i): i for i in range(17)},
+            {"value": {"x" * 65: "bad"}}, {"value": {"x" + str(i): i for i in range(17)}},
+        ):
             with self.subTest(details=type(details).__name__), self.assertRaises(ValueError):
                 ApiError.create("invalid_request", details=details)
         deep = "leaf"
@@ -74,14 +91,16 @@ class ApiErrorTests(unittest.TestCase):
         ):
             with self.subTest(args=args[:3]), self.assertRaises(ValueError):
                 ApiError(*args)
-        details = {"safe": ["value"]}
+        details = {"safe": {"head": "value", "notes": ["summary"]}}
         error = ApiError.create("invalid_request", details=details)
-        details["safe"].append("/secret")
+        details["safe"]["notes"].append("/secret")
         first = error.to_dict()
-        first["details"]["safe"].append("caller-change")
-        self.assertEqual(error.to_dict()["details"], {"safe": ["value"]})
+        first["details"]["safe"]["notes"].append("caller-change")
+        self.assertEqual(error.to_dict()["details"], {"safe": {"head": "value", "notes": ["summary"]}})
         with self.assertRaises(TypeError):
             error.details["unsafe"] = "value"
+        with self.assertRaises(TypeError):
+            error.details["safe"]["head"] = "changed"
 
 
 if __name__ == "__main__":

@@ -16,6 +16,10 @@ API_VERSION = "1.0"
 SCHEMA_ID = "urn:starlings:authority-api:1"
 MAX_RESOURCE_REF_LENGTH = 512
 MAX_DETAILS_BYTES = 4096
+MAX_DETAILS_DEPTH = 8
+MAX_DETAILS_PROPERTIES = 16
+MAX_DETAILS_ARRAY_ITEMS = 32
+MAX_DETAILS_KEY_LENGTH = 64
 
 _CATALOG = MappingProxyType({
     "policy_denied": ("The request is not authorized by the effective policy.", "review_policy_or_request_approval"),
@@ -33,21 +37,30 @@ _CATALOG = MappingProxyType({
 })
 
 
-def _validate_details(details):
-    if len(details) > 16 or any(type(key) is not str or len(key) > 64 for key in details):
-        raise ValueError("error details exceed the supported object bounds")
-    for value in details.values():
-        if type(value) is list:
-            if len(value) > 32 or any(type(item) not in (bool, int, str) and item is not None and type(item) is not float for item in value):
-                raise ValueError("error detail arrays must contain bounded scalar JSON values")
-            if any(type(item) is float and not math.isfinite(item) for item in value):
-                raise ValueError("error details must contain finite JSON numbers")
-        elif value is None or type(value) in (bool, int, str):
-            continue
-        elif type(value) is float and math.isfinite(value):
-            continue
-        else:
-            raise ValueError("error detail values must be bounded scalar JSON values")
+def _validate_json(value, depth=0):
+    if depth > MAX_DETAILS_DEPTH:
+        raise ValueError("error details exceed the maximum nesting depth")
+    if value is None or type(value) in (bool, int, str):
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("error details must contain finite JSON numbers")
+        return
+    if type(value) is list:
+        if len(value) > MAX_DETAILS_ARRAY_ITEMS:
+            raise ValueError("error detail array exceeds the supported item limit")
+        for item in value:
+            _validate_json(item, depth + 1)
+        return
+    if type(value) is dict:
+        if len(value) > MAX_DETAILS_PROPERTIES or any(
+            type(key) is not str or len(key) > MAX_DETAILS_KEY_LENGTH for key in value
+        ):
+            raise ValueError("error details exceed the supported object bounds")
+        for item in value.values():
+            _validate_json(item, depth + 1)
+        return
+    raise ValueError("error details must contain JSON values")
 
 
 def _freeze(value):
@@ -104,7 +117,7 @@ class ApiError:
         if self.details is not None:
             if type(self.details) is not dict:
                 raise ValueError("error details must be an object")
-            _validate_details(self.details)
+            _validate_json(self.details)
             try:
                 encoded = json.dumps(self.details, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
             except (TypeError, ValueError, UnicodeError, RecursionError) as exc:

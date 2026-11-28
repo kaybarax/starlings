@@ -48,6 +48,8 @@ Operation states are `accepted`, `queued`, `running`, `parked`, `succeeded`, `fa
 
 Every error result has a stable `code`, safe human-readable `message`, `retryable`, `remediation` with an action identifier and optional resource link, and optional structured details. Clients branch on `code`, never message text. Secrets, signer paths, raw credentials and unbounded process output are excluded.
 
+When present, `details` is a bounded JSON object. Runtime serialization limits it to 4 KiB and nesting depth 8. The schema defines recursive JSON values and bounds each object to 16 properties, each key to 64 characters, and each array to 32 items; runtime also enforces those per-container limits.
+
 | Code | Meaning | Retryable | Remediation action |
 |---|---|---:|---|
 | `policy_denied` | Effective policy does not authorize the request | no | `review_policy_or_request_approval` |
