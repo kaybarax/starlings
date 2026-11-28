@@ -124,6 +124,8 @@ def _trunk_fence(service, batch_name):
         if policy["authority"]["mode"] == "mirror":
             observations = upstream.heads(service.context.root, policy)
             upstream_head = observations.get(managed.target)
+            if upstream_head is None:
+                return _failure("parked_conflict")
         elif policy["authority"]["mode"] == "local-bare":
             upstream_head = None
         else:
@@ -317,11 +319,12 @@ def _bounded_result(status, result):
 class _ServiceDispatchFence:
     """Causal expected-value fence advanced only by confirmed owner effects."""
 
-    def __init__(self, service, expected):
+    def __init__(self, service, expected, *, trunk_batch=None):
         self.service = service
         self.expected = dict(expected)
         self.trunk = expected.get("topology") == "trunk-only"
         if self.trunk:
+            self.trunk_batch = trunk_batch
             branch = expected["targetRef"].removeprefix("refs/heads/")
             self.expected_local = {branch: expected["expectedLocalTargetObjectId"]}
             self.expected_upstream = {branch: expected["expectedUpstreamTargetObjectId"]}
@@ -339,21 +342,10 @@ class _ServiceDispatchFence:
         authority = self.service.authority
         if self.trunk:
             managed = policy_module.managed_topology(policy)
-            trusted = verifier.current_trust(
-                self.service.context.store.connection, str(authority),
-            )
-            target_ref = f"refs/heads/{managed.target}" if managed is not None else None
-            version, digest, source = _trusted_version(self.service, authority, policy)
-            provenance_digest = _provenance_digest(
-                self.service, authority, (self.expected["targetRef"],),
-            )
+            current = _trunk_fence(self.service, self.trunk_batch)
             matches = (
-                trusted is not None and managed is not None
-                and target_ref == self.expected["targetRef"]
-                and version == self.expected["resourceVersion"]
-                and digest == self.expected["policyDigest"]
-                and source == self.expected["policySource"] == "trusted"
-                and provenance_digest == self.expected["provenanceDigest"]
+                current.ok and current.data == self.expected and managed is not None
+                and f"refs/heads/{managed.target}" == self.expected["targetRef"]
                 and local_heads == self.expected_local
                 and upstream_heads == self.expected_upstream
             )
