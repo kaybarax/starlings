@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import time
@@ -53,6 +54,111 @@ class InfrastructureRetryTests(unittest.TestCase):
                 "SELECT context_json FROM run_attempt_starts WHERE run_id=? AND subject_id=? ORDER BY ordinal",
                 (run_id, subject),
             )]
+
+    def test_local_receipt_requires_exact_durable_attempt_coverage(self):
+        fixture = self.make_fixture({"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]})
+        self.ready(fixture)
+        self.stage(fixture)
+        plan = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(plan["plan"]["checks"], ["journey", "ledger"])
+        run = ok(self, call(fixture, runner.run, plan["plan_id"]))
+        with fixture.context() as ctx:
+            db = ctx.store.connection
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "valid", detail)
+            # Simulate corruption of this disposable database.
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DROP TRIGGER run_attempt_starts_no_delete")
+            db.execute("DROP TRIGGER run_attempt_outcomes_no_delete")
+            for statements, reason in (
+                (
+                    ("DELETE FROM run_attempt_outcomes WHERE run_id=? AND subject_id='journey'",
+                     "DELETE FROM run_attempt_starts WHERE run_id=? AND subject_id='journey'"),
+                    "missing durable attempt records for journey",
+                ),
+                (
+                    ("DELETE FROM run_attempt_outcomes WHERE run_id=? AND subject_id='journey'",),
+                    "attempt journey#1 has no final outcome",
+                ),
+                (
+                    ("DELETE FROM run_attempt_starts WHERE run_id=? AND subject_id='journey'",),
+                    "attempt outcome for journey#1 has no start",
+                ),
+                (
+                    ("INSERT INTO run_attempt_starts SELECT run_id,'unplanned',ordinal,context_json,"
+                     "context_sha256,started FROM run_attempt_starts WHERE run_id=? AND subject_id='journey'",),
+                    "unexpected durable attempt records for unplanned",
+                ),
+                (
+                    ("UPDATE evidence SET status='failed' WHERE run_id=? AND check_id='journey'",),
+                    "final attempt for journey differs from bound check evidence",
+                ),
+                (
+                    ("INSERT INTO run_attempt_outcomes SELECT run_id,subject_id,ordinal+1,outcome_json,"
+                     "outcome_sha256,finished FROM run_attempt_outcomes WHERE run_id=? AND subject_id='journey'",),
+                    "attempt outcome for journey#2 has no start",
+                ),
+            ):
+                with self.subTest(reason=reason):
+                    db.execute("SAVEPOINT corruption")
+                    try:
+                        for statement in statements:
+                            db.execute(statement, (run["run_id"],))
+                        status, detail = verifier.assess(ctx, run["receipt_id"])
+                        self.assertEqual(status, "invalid", detail)
+                        self.assertTrue(any(reason in item for item in detail["reasons"]), detail)
+                    finally:
+                        db.execute("ROLLBACK TO corruption")
+                        db.execute("RELEASE corruption")
+
+    def test_bound_receipt_requires_durable_port_attempt_chain(self):
+        fixture = self.make_fixture({"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]}, "normal")
+        self.ready(fixture)
+        self.stage(fixture)
+        plan = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(plan["plan"]["schema"], 5)
+        run = ok(self, call(fixture, runner.run, plan["plan_id"]))
+        with fixture.context() as ctx:
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "valid", detail)
+            db = ctx.store.connection
+            run_id = run["run_id"]
+            db.execute("SAVEPOINT wrong_carrier")
+            port_chain = hashlib.sha256(b"@check-port-run").hexdigest()[:24]
+            chain_path = f"logs/{run_id}/retry-attempts/{port_chain}.json"
+            files = {
+                row["check_id"]: json.loads(row["files"])
+                for row in db.execute("SELECT check_id,files FROM evidence WHERE run_id=?", (run_id,))
+            }
+            files["ledger"][chain_path] = files["journey"].pop(chain_path)
+            for check, manifest in files.items():
+                db.execute("UPDATE evidence SET files=? WHERE run_id=? AND check_id=?", (json.dumps(manifest), run_id, check))
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "invalid", detail)
+            self.assertIn("signed evidence is missing the attempt chain for @check-port-run", detail["reasons"])
+            db.execute("ROLLBACK TO wrong_carrier")
+            db.execute("RELEASE wrong_carrier")
+            for table in ("run_attempt_outcomes", "run_attempt_starts"):
+                ctx.store.connection.execute(f"DROP TRIGGER {table}_no_delete")
+                ctx.store.connection.execute(
+                    f"DELETE FROM {table} WHERE run_id=? AND subject_id='@check-port-run'", (run["run_id"],),
+                )
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "invalid", detail)
+            self.assertIn("retry-enabled plan is missing durable attempt records for @check-port-run", detail["reasons"])
+
+    def test_retry_plan_record_still_requires_at_least_one_check(self):
+        from starlings.contracts import plan_from_dict
+
+        for port in (None, "normal"):
+            with self.subTest(port=port):
+                fixture = self.make_fixture({"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]}, port)
+                self.ready(fixture)
+                self.stage(fixture)
+                planned = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+                record = dict(planned["plan"], checks=[])
+                with self.assertRaisesRegex(ValueError, "checks: expected a nonempty ordered tuple"):
+                    plan_from_dict(record)
 
     def test_actual_project_claimed_flake_retries_on_same_bound_plan_and_signs_chain(self):
         with tempfile.TemporaryDirectory(prefix="starlings-flake-") as temporary:

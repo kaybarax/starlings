@@ -192,6 +192,23 @@ class HostedRunTests(GithubCase):
             checked, detail = verifier.assess(ctx, run["receipt_id"])
             self.assertEqual(checked, "valid", detail)
 
+    def test_hosted_receipt_rejects_missing_subject_even_with_other_chain_intact(self):
+        fixture = self.retry_hosted_fixture()
+        self.ready(fixture)
+        plan = self.prepare_retry_hosted(fixture)
+        run = ok(self, call(fixture, runner.run, plan["plan_id"]))
+        with fixture.context() as ctx:
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "valid", detail)
+            for table in ("run_attempt_outcomes", "run_attempt_starts"):
+                ctx.store.connection.execute(f"DROP TRIGGER {table}_no_delete")
+                ctx.store.connection.execute(
+                    f"DELETE FROM {table} WHERE run_id=? AND subject_id='journey'", (run["run_id"],),
+                )
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "invalid", detail)
+            self.assertIn("retry-enabled plan is missing durable attempt records for journey", detail["reasons"])
+
     def test_retry_policy_records_confirmed_host_failure_as_non_authorizing(self):
         fixture = self.retry_hosted_fixture()
         self.ready(fixture)

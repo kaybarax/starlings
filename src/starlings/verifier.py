@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
@@ -1104,16 +1105,40 @@ def check_port_receipt_reasons(ctx, plan_row, receipt_model, receipt_row, plan_m
     return reasons
 
 
-def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows, receipt_model):
+def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows, receipt_model, retained_port_bytes):
     """Revalidate signed attempt-chain artifacts against append-only Store17 rows."""
     run_id = receipt_row["run_id"]
-    starts = ctx.store.connection.execute(
+    c = ctx.store.connection
+    starts = c.execute(
         "SELECT * FROM run_attempt_starts WHERE run_id=? ORDER BY subject_id,ordinal", (run_id,),
     ).fetchall()
-    required = plan_model is not None and plan_model.schema in (4, 5)
-    if not starts:
-        return ["retry-enabled plan has no durable attempt records"] if required else []
-    reasons = []
+    outcomes = c.execute(
+        "SELECT * FROM run_attempt_outcomes WHERE run_id=? ORDER BY subject_id,ordinal", (run_id,),
+    ).fetchall()
+    if plan_model is None or plan_model.schema not in (4, 5):
+        return ["plan without retry opt-in has durable attempt records"] if starts or outcomes else []
+
+    port_subject = "@check-port-run"
+    expected_subjects = set(plan_model.checks)
+    if plan_model.schema == 5:
+        expected_subjects.add(port_subject)
+    by_subject = {}
+    for start in starts:
+        by_subject.setdefault(start["subject_id"], []).append(start)
+    start_keys = {(row["subject_id"], row["ordinal"]) for row in starts}
+    outcome_by_key = {(row["subject_id"], row["ordinal"]): row for row in outcomes}
+    unexpected = (set(by_subject) | {row["subject_id"] for row in outcomes}) - expected_subjects
+    reasons = [
+        f"retry-enabled plan is missing durable attempt records for {subject}"
+        for subject in sorted(expected_subjects - by_subject.keys())
+    ]
+    reasons += [f"unexpected durable attempt records for {subject}" for subject in sorted(unexpected)]
+    reasons += [
+        f"attempt outcome for {subject}#{ordinal} has no start"
+        for subject, ordinal in sorted(outcome_by_key.keys() - start_keys)
+    ]
+    if len(outcome_by_key) != len(outcomes):
+        reasons.append("duplicate durable attempt outcomes")
     digests = dict(receipt_model.artifacts)
     evidence_files = {}
     evidence_by_check = {}
@@ -1121,31 +1146,32 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
         evidence_by_check[row["check_id"]] = row
         for path, digest_value in json.loads(row["files"]).items():
             evidence_files[path] = (row["check_id"], digest_value)
-    by_subject = {}
-    for row in starts:
-        by_subject.setdefault(row["subject_id"], []).append(row)
-    registry = None
-    try:
-        from . import retries
-        registry = retries.contract_digest()
-    except Exception as exc:
-        return [f"retry registry is unavailable: {exc}"]
-    for subject, subject_starts in by_subject.items():
+    from . import retries
+
+    candidate = json.loads(plan_row["candidate"])
+    retry_policy = plan_model.retry_contract
+    registry = retry_policy["registry_sha256"]
+    chain_dir = f"logs/{run_id}/retry-attempts/"
+    chain_paths = {
+        subject: chain_dir + hashlib.sha256(subject.encode("utf-8")).hexdigest()[:24] + ".json"
+        for subject in expected_subjects
+    }
+    chain_pattern = re.compile(re.escape(chain_dir) + r"[0-9a-f]{24}\.json")
+    signed_chains = {path for path in digests if chain_pattern.fullmatch(path)}
+    if signed_chains.difference(chain_paths.values()):
+        reasons.append("receipt binds an unexpected signed attempt chain")
+    for subject in sorted(expected_subjects & by_subject.keys()):
+        subject_starts = by_subject[subject]
         if [item["ordinal"] for item in subject_starts] != list(range(1, len(subject_starts) + 1)):
             reasons.append(f"attempt sequence for {subject} is incomplete")
             continue
         ordered = []
         chain = "0" * 64
-        trusted_policy = json.loads(plan_row["policy"])
-        retry_policy = trusted_policy.get("retry") or {"max_attempts": 1, "classes": []}
         for start in subject_starts:
             if hashlib.sha256(start["context_json"].encode("ascii")).hexdigest() != start["context_sha256"]:
                 reasons.append(f"attempt start for {subject}#{start['ordinal']} has an invalid digest")
                 continue
-            outcome = ctx.store.connection.execute(
-                "SELECT * FROM run_attempt_outcomes WHERE run_id=? AND subject_id=? AND ordinal=?",
-                (run_id, subject, start["ordinal"]),
-            ).fetchone()
+            outcome = outcome_by_key.get((subject, start["ordinal"]))
             if outcome is None:
                 reasons.append(f"attempt {subject}#{start['ordinal']} has no final outcome")
                 continue
@@ -1155,6 +1181,8 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
             try:
                 start_record = json.loads(start["context_json"])
                 outcome_record = json.loads(outcome["outcome_json"])
+                if not isinstance(start_record, dict) or not isinstance(outcome_record, dict):
+                    raise ValueError("start and outcome must be objects")
                 if start_record.get("ordinal") != start["ordinal"] or start_record.get("subject_id") != subject:
                     raise ValueError("start context identity mismatch")
                 if outcome_record.get("ordinal") != start["ordinal"] or outcome_record.get("subject_id") != subject:
@@ -1162,24 +1190,23 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
                 if any(start_record.get(key) != value for key, value in (
                     ("run_id", run_id), ("plan_id", plan_row["id"]),
                     ("candidate_id", plan_row["candidate_id"]),
-                    ("policy_digest", plan_model.policy_digest if plan_model is not None else None),
-                    ("candidate_commit", json.loads(plan_row["candidate"])["commit"]),
-                    ("candidate_base", json.loads(plan_row["candidate"]).get("base") or json.loads(plan_row["candidate"])["commit"]),
+                    ("policy_digest", plan_model.policy_digest),
+                    ("candidate_commit", candidate["commit"]),
+                    ("candidate_base", candidate.get("base") or candidate["commit"]),
                 )):
                     raise ValueError("attempt context differs from the immutable plan or candidate")
-                if subject == "@check-port-run" and (plan_model is None or plan_model.schema not in (3, 5) or start_record.get("check_port_run") != plan_model.check_port_run):
+                if subject == port_subject and start_record.get("check_port_run") != plan_model.check_port_run:
                     raise ValueError("attempt check-port context differs from the immutable bound plan")
                 failure_class = outcome_record.get("failure_class")
                 origin = outcome_record.get("origin")
-                from . import retries
                 if failure_class is not None and failure_class not in retries.FAILURE_CLASSES:
                     raise ValueError("attempt uses an unknown failure class")
                 if failure_class == "dependency_unavailable" and origin != "project_claim":
                     raise ValueError("project class has the wrong origin")
                 if failure_class in ("runner_start_error", "runner_supervision_error") and origin != "caller_observed":
                     raise ValueError("caller class has the wrong origin")
-                if plan_model is not None and plan_model.executor == "github":
-                    if (subject == "@check-port-run" or outcome_record.get("execution_kind") != "hosted"
+                if plan_model.executor == "github":
+                    if (subject == port_subject or outcome_record.get("execution_kind") != "hosted"
                             or outcome_record.get("remote_terminal") is not True
                             or outcome_record.get("cleanup_complete") is not None
                             or failure_class is not None or origin is not None):
@@ -1211,7 +1238,7 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
                 chain = link
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 reasons.append(f"attempt {subject}#{start['ordinal']} is malformed: {exc}")
-        if not ordered:
+        if len(ordered) != len(subject_starts):
             continue
         if len(ordered) > retry_policy["max_attempts"]:
             reasons.append(f"attempt chain for {subject} exceeds the trusted retry budget")
@@ -1221,9 +1248,35 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
                     or output.get("failure_class") not in retry_policy["classes"]
                     or output.get("cleanup_complete") is not True):
                 reasons.append(f"attempt chain for {subject} retried a terminal or disallowed outcome")
-        path_key = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:24]
-        chain_path = f"logs/{run_id}/retry-attempts/{path_key}.json"
-        expected_check = plan_model.checks[0] if subject == "@check-port-run" else subject
+        final = ordered[-1]["outcome"]
+        if plan_model.executor != "github":
+            if final.get("cleanup_complete") is not True:
+                reasons.append(f"final attempt for {subject} does not confirm local cleanup")
+            if subject == port_subject:
+                metadata = retained_port_bytes.get(f"logs/{run_id}/check-port.accepted.json")
+                if isinstance(metadata, bytes):
+                    try:
+                        accepted = json.loads(metadata)
+                        code = accepted["exit_code"]
+                        if (final.get("status") != check_adapter.EXIT_STATUS[code]
+                                or final.get("exit_code") != code
+                                or final.get("response_sha256") != accepted["stdout_sha256"]
+                                or sorted(final["failure_classes"]) != sorted(accepted["failure_classes"].values())):
+                            reasons.append("final attempt for @check-port-run differs from accepted check-port evidence")
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        reasons.append("final attempt for @check-port-run has malformed accepted check-port evidence")
+            else:
+                evidence = evidence_by_check.get(subject)
+                stdout_path = f"logs/{run_id}/retry-attempts/{subject}-{ordered[-1]['ordinal']:04d}.out"
+                stdout_binding = evidence_files.get(stdout_path)
+                if (evidence is None or final.get("status") != evidence["status"]
+                        or final.get("exit_code") != evidence["exit_code"]
+                        or final.get("failure_class") is not None
+                        or (stdout_binding is not None and stdout_binding[0] != subject)
+                        or final.get("response_sha256") != (stdout_binding[1] if stdout_binding else None)):
+                    reasons.append(f"final attempt for {subject} differs from bound check evidence")
+        chain_path = chain_paths[subject]
+        expected_check = plan_model.checks[0] if subject == port_subject else subject
         file_binding = evidence_files.get(chain_path)
         if file_binding is None or file_binding[0] != expected_check or digests.get(chain_path) != file_binding[1]:
             reasons.append(f"signed evidence is missing the attempt chain for {subject}")
@@ -1406,7 +1459,7 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
             invalid_reasons.append("receipt binds files that no evidence lists")
     if plan_model is not None and plan_model.schema in (3, 5):
         invalid_reasons += check_port_receipt_reasons(ctx, plan_row, record, row, plan_model, rows, port_payloads)
-    invalid_reasons += retry_attempt_reasons(ctx, plan_row, row, plan_model, rows, record)
+    invalid_reasons += retry_attempt_reasons(ctx, plan_row, row, plan_model, rows, record, port_payloads)
     if plan_record["executor"] == "github":
         invalid_reasons += hosted_reasons(ctx, plan_row, plan_record, candidate, rows)
     if historical:
