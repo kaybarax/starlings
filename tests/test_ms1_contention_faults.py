@@ -168,13 +168,21 @@ class MS132ContentionFaultTests(ReleaseCase):
             cwd=mirror.project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         )
-        wait_for(lambda: marker.exists() or process.poll() is not None)
-        if process.poll() is not None:
+        try:
+            wait_for(lambda: marker.exists() or process.poll() is not None)
+            if process.poll() is not None:
+                stdout, stderr = process.communicate(timeout=30)
+                self.fail(f"CLI exited before local bare remote pre-receive barrier: {process.returncode}; {stdout!r}; {stderr!r}")
+            os.killpg(process.pid, signal.SIGKILL)
             stdout, stderr = process.communicate(timeout=30)
-            self.fail(f"CLI exited before local bare remote pre-receive barrier: {process.returncode}; {stdout!r}; {stderr!r}")
-        os.killpg(process.pid, signal.SIGKILL)
-        stdout, stderr = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, -signal.SIGKILL, (stdout, stderr))
+            self.assertEqual(process.returncode, -signal.SIGKILL, (stdout, stderr))
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate(timeout=30)
 
         local_release = mirror.head("main", mirror.authority)
         self.assertNotEqual(local_release, upstream_before["main"])
@@ -199,6 +207,20 @@ class MS132ContentionFaultTests(ReleaseCase):
             lease = inspect.store.connection.execute(
                 "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
             ).fetchone()
+            binding = release_windows._window_binding(inspect.store, window)
+            bound_target_leases = {}
+            for resource in binding["protectedTargets"]:
+                row = inspect.store.connection.execute(
+                    "SELECT expires FROM leases WHERE resource = ?", (resource,),
+                ).fetchone()
+                bound_target_leases[resource] = row["expires"] if row else None
+            reconcile_after = max([lease["expires"], *(
+                value for value in bound_target_leases.values() if value is not None
+            )]) + 1
+            self.assertGreater(reconcile_after, lease["expires"])
+            self.assertTrue(all(
+                value is None or reconcile_after > value for value in bound_target_leases.values()
+            ))
             version = window["version"]
             target = window["target"]
             request_digest = window["request_digest"]
@@ -206,9 +228,9 @@ class MS132ContentionFaultTests(ReleaseCase):
             expected_head = gitops.ref_value(mirror.authority, target)
             receipts_before = inspect.store.connection.execute("SELECT count(*) FROM receipts").fetchone()[0]
 
-        reconcile_context = mirror.context(clock=lambda: lease["expires"] + 1)
+        reconcile_context = mirror.context(clock=lambda: reconcile_after)
         self.addCleanup(reconcile_context.close)
-        reconcile_client = InProcessClient(AuthorityService(
+        reconcile_service = AuthorityService(
             reconcile_context,
             AuthorityContext(
                 ModeConfiguration.bootstrap({
@@ -218,7 +240,19 @@ class MS132ContentionFaultTests(ReleaseCase):
                 principal_id="midpublish-coordinator", roles=frozenset({"coordinator"}),
             ),
             mirror.authority,
-        ))
+        )
+        reconciliation_exceptions = []
+        reconcile_window = reconcile_service._reconcile_window_from_observed_state
+
+        def capture_reconcile_exception(*args, **kwargs):
+            try:
+                return reconcile_window(*args, **kwargs)
+            except Exception as error:
+                reconciliation_exceptions.append(f"{type(error).__name__}: {error}")
+                raise
+
+        reconcile_service._reconcile_window_from_observed_state = capture_reconcile_exception
+        reconcile_client = InProcessClient(reconcile_service)
         reconciled = reconcile_client.call(Request(
             "recovery.reconcile",
             {"resourceType": "release-window", "windowId": window["id"],
@@ -234,6 +268,8 @@ class MS132ContentionFaultTests(ReleaseCase):
             f"reconcile={reconciled.error!r}; window="
             f"{release_windows.active_for_authority(reconcile_context.store, str(mirror.authority))!r}; "
             f"journal={dict(reconcile_context.store.connection.execute('SELECT id,state,details FROM authority_journal WHERE id=?', (publish['id'],)).fetchone())!r}; "
+            f"protected_targets={binding['protectedTargets']!r}; protected_lease_expiries={bound_target_leases!r}; "
+            f"reconcile_clock={reconcile_after}; swallowed_inner_exception={reconciliation_exceptions!r}; "
             f"reconciliation_audits={reconciliation_audits!r}",
         )
         self.assertEqual((reconciled.data["state"], reconciled.data["outcome"]), ("ambiguous", "ambiguous"))
@@ -309,15 +345,20 @@ class MS132ClientProcessFaultTests(ReleaseCase):
         process = subprocess.Popen(
             [sys.executable, "-c", STAGE_DRAIN_WORKER,
              str(fixture.state), str(fixture.project), str(fixture.authority), parent_id, str(marker), str(fifo)],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
-        wait_for(lambda: marker.exists() or process.poll() is not None)
-        if process.poll() is not None:
-            stdout, stderr = process.communicate(timeout=30)
-            self.fail(f"stage drain worker exited before the real kill barrier: {process.returncode}; {stdout!r}; {stderr!r}")
-        process.kill()
-        process.communicate(timeout=30)
-        self.assertEqual(process.returncode, -9)
+        try:
+            wait_for(lambda: marker.exists() or process.poll() is not None)
+            if process.poll() is not None:
+                stdout, stderr = process.communicate(timeout=30)
+                self.fail(f"stage drain worker exited before the real kill barrier: {process.returncode}; {stdout!r}; {stderr!r}")
+            process.kill()
+            process.communicate(timeout=30)
+            self.assertEqual(process.returncode, -9)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=30)
 
         reopened = fixture.context()
         self.addCleanup(reopened.close)
@@ -407,32 +448,43 @@ class MS132ClientProcessFaultTests(ReleaseCase):
             process = subprocess.Popen(
                 [sys.executable, "-c", RUN_OPERATION_WORKER,
                  str(fixture.state), str(fixture.project), str(fixture.authority), operation_id, str(process_started)],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             )
-            wait_for(lambda: check_started.exists() or process.poll() is not None)
-            if process.poll() is not None:
-                stdout, stderr = process.communicate(timeout=30)
-                self.fail(f"ClientPort run exited before the quota barrier: {process.returncode}; {stdout!r}; {stderr!r}")
-            self.assertTrue(process_started.exists())
-            run_id = json.loads(process_started.read_text())["run"]
+            try:
+                wait_for(lambda: check_started.exists() or process.poll() is not None)
+                if process.poll() is not None:
+                    stdout, stderr = process.communicate(timeout=30)
+                    self.fail(f"ClientPort run exited before the quota barrier: {process.returncode}; {stdout!r}; {stderr!r}")
+                self.assertTrue(process_started.exists())
+                run_id = json.loads(process_started.read_text())["run"]
 
-            cancel_context = fixture.context()
-            self.addCleanup(cancel_context.close)
-            cancel_client = InProcessClient(AuthorityService(
-                cancel_context, quality_service_context(principal_id="cancel-owner"), fixture.authority,
-            ))
-            observed_run = cancel_client.call(Request("run.get", {"resourceId": run_id}))
-            self.assertTrue(observed_run.ok, observed_run.error)
-            canceled = cancel_client.submit(Request(
-                "run.cancel", {"runId": run_id},
-                {"expectedRunFingerprint": observed_run.data["runFingerprint"]},
-                "ms1-32-cancel-active-001",
-            ))
-            self.assertTrue(canceled.ok, canceled.error)
-            stdout, stderr = process.communicate(timeout=30)
-            self.assertEqual(process.returncode, 0, stderr.decode("utf-8", "replace"))
-            worker_response = json.loads(stdout.splitlines()[-1])
-            self.assertFalse(worker_response["ok"])
+                cancel_context = fixture.context()
+                self.addCleanup(cancel_context.close)
+                cancel_client = InProcessClient(AuthorityService(
+                    cancel_context, quality_service_context(principal_id="cancel-owner"), fixture.authority,
+                ))
+                observed_run = cancel_client.call(Request("run.get", {"resourceId": run_id}))
+                self.assertTrue(observed_run.ok, observed_run.error)
+                canceled = cancel_client.submit(Request(
+                    "run.cancel", {"runId": run_id},
+                    {"expectedRunFingerprint": observed_run.data["runFingerprint"]},
+                    "ms1-32-cancel-active-001",
+                ))
+                self.assertTrue(canceled.ok, canceled.error)
+                stdout, stderr = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 0, stderr.decode("utf-8", "replace"))
+                worker_response = json.loads(stdout.splitlines()[-1])
+                self.assertFalse(worker_response["ok"])
+            finally:
+                if process_started.exists():
+                    try:
+                        child_pid = int(json.loads(process_started.read_text())["pid"])
+                        os.killpg(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=30)
 
             reopened = fixture.context()
             self.addCleanup(reopened.close)
@@ -448,4 +500,6 @@ class MS132ClientProcessFaultTests(ReleaseCase):
             if runs[0]["receipt_id"] is not None:
                 checked = recovered.call(Request("receipt.check", {"receiptId": runs[0]["receipt_id"]}))
                 self.assertTrue(checked.ok, checked.error)
-                self.assertNotEqual(checked.data["status"], "passed")
+                self.assertEqual(checked.data["status"], "failed")
+                self.assertFalse(checked.data["authorizes"])
+            self.assertEqual(reopened.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
