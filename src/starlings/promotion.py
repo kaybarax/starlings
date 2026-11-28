@@ -581,7 +581,7 @@ def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
     candidate = json.loads(plan_row["candidate"])
     inputs, output, model, policy = _trunk_current_binding(ctx, plan_row, candidate, release_permit)
     managed = topology.managed_topology(policy)
-    if managed is None or managed.topology != "trunk-only" or managed.target not in (plan_row["target"], plan_row["target"].removeprefix("refs/heads/")):
+    if managed is None or managed.topology != "trunk-only" or topology.managed_target_ref(policy) != plan_row["target"]:
         raise Failure("stale", "trunk-target", "the current trusted policy no longer selects this exact managed trunk target")
     repository = str(Path(load_batch(c, plan_row["batch"])["authority"]))
     mirror = Path(load_batch(c, plan_row["batch"])["mirror"])
