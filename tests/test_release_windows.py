@@ -636,7 +636,7 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
 
         with patch("starlings.upstream.subprocess.run", side_effect=lose_acknowledgement_after_revert):
             refused = self.release(mirror, "publish", "failed")
-        self.assertEqual(refused.code, "publish-refused")
+        self.assertEqual(refused.code, "publish-unconfirmed")
         with mirror.context() as ctx:
             window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
             frozen = release_windows.frozen_inputs(ctx.store, window["id"])
@@ -645,7 +645,9 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
             ).fetchone()
             self.assertIsNotNone(journal)
             details = json.loads(journal["details"])
-            self.assertEqual(journal["state"], "failed")
+            self.assertEqual(journal["state"], "ambiguous")
+            self.assertTrue(details["observed_precondition"])
+            self.assertEqual(details["observed_heads"], [pre["main"], pre["dev"]])
             self.assertEqual(details["operationId"], window["operation_id"])
             self.assertEqual(details["correlationId"], window["correlation_id"])
             self.assertEqual(details["expected"], frozen["inputs"]["refs"]["upstream"])

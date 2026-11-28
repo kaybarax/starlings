@@ -622,7 +622,9 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
             if ours != theirs:
                 journal_id = retry_journals.get(branch)
                 journal_id = journal(ctx, "sync", "intent", {"authority": str(authority), "branch": branch, "old": ours, "new": theirs, "expected_upstream_heads": upstream_heads}, journal_id)
+                ctx.hook("mirror-before-write", {"operation": "sync", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
                 move(authority, f"refs/heads/{branch}", theirs, ours, "starlings: sync from upstream")
+                ctx.hook("mirror-after-write", {"operation": "sync", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
                 journal(ctx, "sync", "complete", {"authority": str(authority), "branch": branch, "old": ours, "new": theirs, "recovered": journal_id in retry_journals.values()}, journal_id)
                 updated.append({"branch": branch, "old": ours, "new": theirs})
         result.update({"state": "synced", "unpublished": None, "updated": updated, "authority_heads": {release: release_head, staging: staging_head}})
@@ -728,8 +730,8 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now)}, journal_id)
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream heads are now {now}; the publish outcome is ambiguous. Inspect both branches before retrying.\n{detail}", result)
             else:
-                journal(ctx, "publish", "failed", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:]}, journal_id)
-                raise Failure("failed", "publish-refused", f"the upstream refused the atomic push, so neither branch was updated; the authority still holds the unpublished release {held}. Fix the cause and publish again.\n{detail}", result)
+                journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now), "observed_precondition": True}, journal_id)
+                raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream read-back matches the pre-push heads; this cannot rule out an intervening apply-and-revert. The authority still holds release {held}. Inspect both branches and the journal before explicitly retrying.\n{detail}", result)
         ctx.hook("after-push", {"authority": str(authority), "commit": held})
         try:
             confirmed = heads(authority, policy)
@@ -804,10 +806,12 @@ def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _relea
             if gitops.ref_value(authority, kept) != ours:
                 updates.insert(0, (kept, ours, gitops.zero(authority)))
             journal_id = journal(ctx, "discard", "intent", {"authority": str(authority), "branch": branch, "commit": ours, "kept_at": kept, "now": theirs, "expected_upstream_heads": upstream_heads}, retry_journals.get(branch))
+            ctx.hook("mirror-before-write", {"operation": "discard", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
             applied, detail = gitops.ref_transaction(authority, [], updates, "starlings: discard unpublished")
             if not applied:
                 journal(ctx, "discard", "failed", {"authority": str(authority), "branch": branch, "detail": detail or "compare-and-swap failed"}, journal_id)
                 raise Failure("stale", "stale", f"{ref} in the authority moved concurrently ({detail or 'compare-and-swap failed'}); nothing further was written", result)
+            ctx.hook("mirror-after-write", {"operation": "discard", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
             journal(ctx, "discard", "complete", {"authority": str(authority), "branch": branch, "commit": ours, "kept_at": kept, "now": theirs}, journal_id)
             result["discarded"].append({"branch": branch, "commit": ours, "kept_at": kept, "now": theirs})
         result["authority_heads"] = {release: gitops.resolve(authority, f"refs/heads/{release}"), staging: gitops.resolve(authority, f"refs/heads/{staging}")}
