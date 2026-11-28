@@ -306,11 +306,9 @@ def approve_test_weakening(
     owner=None, seconds=600, *, expected_ref=None, expected_head=None,
 ):
     """Grant exact-comparison approval under the protected target lease."""
-    from . import gitops, promotion
+    from . import promotion
     from .batches import Failure, default_owner, invalid
     from .verifier import stored_weakening_comparison
-    from pathlib import Path
-
     nonempty(principal_id, "authenticated principal")
     if review is not None:
         nonempty(review, "review")
