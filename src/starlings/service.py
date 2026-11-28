@@ -8,6 +8,7 @@ handles and client idempotency are managed here; domain effects stay in owners.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import contextvars
 from importlib.resources import files
 import json
 import hashlib
@@ -118,6 +119,13 @@ class Request:
 
 ServiceError = ApiError
 
+_execution_interrupt = contextvars.ContextVar("starlings_service_interrupt", default=None)
+
+
+def execution_interrupt():
+    """Return cooperative execution control for the current owner dispatch."""
+    return _execution_interrupt.get()
+
 
 @dataclass(frozen=True)
 class Response:
@@ -129,9 +137,9 @@ class Response:
 
 class ClientPort(Protocol):
     def call(self, request: Request) -> Response: ...
-    def submit(self, request: Request) -> Response: ...
+    def submit(self, request: Request, *, interrupt=None) -> Response: ...
     def accept_operation(self, request: Request) -> Response: ...
-    def execute_operation(self, operation_id: str) -> Response: ...
+    def execute_operation(self, operation_id: str, *, interrupt=None) -> Response: ...
     def get_operation(self, operation_id: str) -> Response: ...
 
 
@@ -183,6 +191,8 @@ class AuthorityService:
             "recovery.reconcile",
             "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
+            "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
+            "receipt.get", "receipt.check",
         })
 
     def capabilities(self):
@@ -290,6 +300,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance"}:
             return self.submit(request)
+        if isinstance(request, Request) and request.method in {"plan.create", "run.start", "run.cancel"}:
+            return self.submit(request)
         if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke"}:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "recovery.reconcile":
@@ -308,6 +320,19 @@ class AuthorityService:
                 return self._list_resources(request)
             except Exception:
                 return _failure("parked_conflict")
+        if request.method in {"quality.fence.get", "plan.get", "run.get", "receipt.get", "receipt.check"}:
+            from . import service_quality
+            handlers = {
+                "quality.fence.get": service_quality.fence,
+                "plan.get": service_quality.get_plan,
+                "run.get": service_quality.get_run,
+                "receipt.get": service_quality.get_receipt,
+                "receipt.check": service_quality.check_receipt,
+            }
+            try:
+                return handlers[request.method](self, request)
+            except Exception:
+                return _failure("parked_conflict")
         return self._dispatch(request)
 
     def _dispatch(self, request: Request) -> Response:
@@ -317,6 +342,13 @@ class AuthorityService:
             return Response(False, error=denial)
         if request.method == "policy.trust":
             return self._trust(request, authority_result)
+        if request.method in {"plan.create", "run.start", "run.cancel"}:
+            from . import service_quality
+            if request.method == "plan.create":
+                return service_quality.create_plan(self, request)
+            if request.method == "run.start":
+                return service_quality.start_run(self, request)
+            return service_quality.cancel_run(self, request)
         if request.method == "provenance.baseline.set":
             return self._set_baseline(request, authority_result)
         if request.method == "history.accept_out_of_band":
@@ -563,7 +595,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "plan.create", "run.start", "run.cancel"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method, request)
         if denial:
@@ -585,6 +617,9 @@ class AuthorityService:
             "candidate.stage": self._validate_candidate_stage_request,
             "release.enqueue": self._validate_release_enqueue_request,
             "release.advance": self._validate_release_advance_request,
+            "plan.create": lambda value, **kwargs: self._validate_quality_request("plan.create", value, **kwargs),
+            "run.start": lambda value, **kwargs: self._validate_quality_request("run.start", value, **kwargs),
+            "run.cancel": lambda value, **kwargs: self._validate_quality_request("run.cancel", value, **kwargs),
         }[request.method]
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
@@ -616,6 +651,15 @@ class AuthorityService:
         if handle is None:
             return _failure("parked_conflict", resource_ref=operation_id)
         return Response(True, {"operation": handle})
+
+    def _validate_quality_request(self, method, request, *, check_head=True, require_key=False):
+        from . import service_quality
+        validators = {
+            "plan.create": service_quality.validate_plan_request,
+            "run.start": service_quality.validate_run_start,
+            "run.cancel": service_quality.validate_run_cancel,
+        }
+        return validators[method](self, request, check_fence=check_head, require_key=require_key)
 
     def _record_denied(self, method, request=None):
         context = self.authority_context
@@ -1166,15 +1210,20 @@ class AuthorityService:
     def _cleanup_dispatch_admission(self, admission):
         staging_queue.release_unstarted_admission(admission, store=self.context.store)
 
-    def submit(self, request: Request) -> Response:
+    def submit(self, request: Request, *, interrupt=None) -> Response:
         """Accept and execute one operation while returning its durable handle."""
+        if not _valid_interrupt(interrupt):
+            return _failure("invalid_request")
         accepted = self.accept_operation(request)
         if not accepted.ok:
             return accepted
         operation_id = accepted.data["operation"]["id"]
-        return self.execute_operation(operation_id)
+        return self.execute_operation(operation_id, interrupt=interrupt)
 
-    def execute_operation(self, operation_id: str) -> Response:
+    def execute_operation(self, operation_id: str, *, interrupt=None) -> Response:
+        if not _valid_interrupt(interrupt):
+            return _failure("invalid_request")
+        token = _execution_interrupt.set(interrupt)
         try:
             handle = self.operations.execute(operation_id)
         except Exception:
@@ -1186,6 +1235,8 @@ class AuthorityService:
             except Exception:
                 handle = None
             return Response(False, error=ServiceError.create("parked_conflict"), operation_handle=handle)
+        finally:
+            _execution_interrupt.reset(token)
         if handle is None:
             return _failure("invalid_request", "operation handle was not found")
         terminal = handle["terminalOutcome"]
@@ -1793,14 +1844,21 @@ class InProcessClient:
     def call(self, request: Request) -> Response:
         return self._service.call(request)
 
-    def submit(self, request: Request) -> Response:
-        return self._service.submit(request)
+    def submit(self, request: Request, *, interrupt=None) -> Response:
+        return self._service.submit(request, interrupt=interrupt)
 
     def accept_operation(self, request: Request) -> Response:
         return self._service.accept_operation(request)
 
-    def execute_operation(self, operation_id: str) -> Response:
-        return self._service.execute_operation(operation_id)
+    def execute_operation(self, operation_id: str, *, interrupt=None) -> Response:
+        return self._service.execute_operation(operation_id, interrupt=interrupt)
 
     def get_operation(self, operation_id: str) -> Response:
         return self._service.get_operation(operation_id)
+
+
+def _valid_interrupt(interrupt):
+    if interrupt is None:
+        return True
+    import threading
+    return isinstance(interrupt, threading.Event)
