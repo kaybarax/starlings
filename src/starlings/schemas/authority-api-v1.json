@@ -1999,6 +1999,41 @@
           "const": "1.0"
         },
         "method": {
+          "const": "provenance.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ProvenanceFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
           "const": "provenance.baseline.set"
         },
         "params": {
@@ -2986,41 +3021,6 @@
           "const": "1.0"
         },
         "method": {
-          "const": "test_weakening.fence.get"
-        },
-        "params": {
-          "$ref": "#/$defs/TestWeakeningFenceQuery"
-        },
-        "schemaId": {
-          "const": "urn:starlings:authority-api:1"
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "jsonrpc",
-        "id",
-        "apiVersion",
-        "method",
-        "params",
-        "schemaId"
-      ],
-      "properties": {
-        "jsonrpc": {
-          "const": "2.0"
-        },
-        "id": {
-          "type": [
-            "string",
-            "integer"
-          ]
-        },
-        "apiVersion": {
-          "const": "1.0"
-        },
-        "method": {
           "const": "recovery.fence.get"
         },
         "params": {
@@ -3492,6 +3492,41 @@
               "minLength": 1
             }
           }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "test_weakening.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/TestWeakeningFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
         }
       }
     },
@@ -5732,6 +5767,9 @@
                 },
                 {
                   "$ref": "#/$defs/BundleExport"
+                },
+                {
+                  "$ref": "#/$defs/ProvenanceFenceResponse"
                 }
               ]
             }
@@ -8109,6 +8147,171 @@
         }
       }
     },
+    "ProvenanceFenceQuery": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ProvenanceBaselineFenceQuery"
+        },
+        {
+          "$ref": "#/$defs/ProvenanceHistoryFenceQuery"
+        }
+      ]
+    },
+    "ProvenanceBaselineFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "targetRef",
+        "purpose"
+      ],
+      "properties": {
+        "targetRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "purpose": {
+          "const": "baseline"
+        }
+      }
+    },
+    "ProvenanceHistoryFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "targetRef",
+        "purpose",
+        "parkId",
+        "sourceDirection"
+      ],
+      "properties": {
+        "targetRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "purpose": {
+          "const": "history"
+        },
+        "parkId": {
+          "type": "string",
+          "pattern": "^provenance-park:[0-9a-f]{64}$"
+        },
+        "sourceDirection": {
+          "enum": [
+            "local",
+            "upstream"
+          ]
+        }
+      }
+    },
+    "ProvenanceFenceResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "purpose",
+            "targetRef",
+            "expected"
+          ],
+          "properties": {
+            "purpose": {
+              "const": "baseline"
+            },
+            "targetRef": {
+              "type": "string"
+            },
+            "expected": {
+              "$ref": "#/$defs/ExpectedBaselineFence"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "purpose",
+            "targetRef",
+            "arguments",
+            "expected"
+          ],
+          "properties": {
+            "purpose": {
+              "const": "history"
+            },
+            "targetRef": {
+              "type": "string"
+            },
+            "arguments": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "parkId",
+                "acceptedHead",
+                "sourceDirection"
+              ],
+              "properties": {
+                "parkId": {
+                  "type": "string",
+                  "pattern": "^provenance-park:[0-9a-f]{64}$"
+                },
+                "acceptedHead": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                },
+                "sourceDirection": {
+                  "enum": [
+                    "local",
+                    "upstream"
+                  ]
+                }
+              }
+            },
+            "expected": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "resourceVersion",
+                "expectedRef",
+                "expectedLocalObjectId",
+                "expectedOtherObjectId",
+                "expectedBaselineRecordId",
+                "expectedParkExpectedHead",
+                "expectedParkObservedHead"
+              ],
+              "properties": {
+                "resourceVersion": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "expectedRef": {
+                  "type": "string"
+                },
+                "expectedLocalObjectId": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                },
+                "expectedOtherObjectId": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                },
+                "expectedBaselineRecordId": {
+                  "type": "string",
+                  "pattern": "^baseline-provenance:[0-9a-f]{64}$"
+                },
+                "expectedParkExpectedHead": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                },
+                "expectedParkObservedHead": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "TestWeakeningFenceQuery": {
       "oneOf": [
         {
@@ -8207,10 +8410,6 @@
       "paramsSchema": "ReceiptCheckQuery"
     },
     {
-      "method": "test_weakening.fence.get",
-      "paramsSchema": "TestWeakeningFenceQuery"
-    },
-    {
       "method": "receipt.get",
       "paramsSchema": "ResourceQuery"
     },
@@ -8241,6 +8440,15 @@
     {
       "method": "run.get",
       "paramsSchema": "ResourceQuery"
+    },
+    {
+      "method": "provenance.fence.get",
+      "paramsSchema": "ProvenanceFenceQuery",
+      "responseSchema": "ProvenanceFenceResponse"
+    },
+    {
+      "method": "test_weakening.fence.get",
+      "paramsSchema": "TestWeakeningFenceQuery"
     }
   ]
 }
