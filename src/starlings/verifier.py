@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import tempfile
 import tomllib
 
 from . import gitops, signer
@@ -219,6 +221,276 @@ def protect_candidate_binding(repository, candidate, trusted_policy):
         raise Failure("blocked", "untrusted-policy", f"candidate {change} the trusted [port] binding in starlings.toml; no candidate binding was adopted. Review the binding in an authority policy, run policy trust for that reviewed commit, then prepare a new batch")
 
 
+def _canonical_port_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def compare_port_plans(base_plan, head_plan, base_description, head_description):
+    """Compare validated inventories without treating missing data as zero."""
+    changes = []
+    incomplete = False
+    base_groups = {group["id"]: group for group in base_plan["groups"]}
+    head_groups = {group["id"]: group for group in head_plan["groups"]}
+    for group_id in sorted(base_groups.keys() - head_groups.keys()):
+        changes.append({"kind": "group_disappeared", "id": group_id, "direction": "decrease"})
+    for group_id in sorted(head_groups.keys() - base_groups.keys()):
+        changes.append({"kind": "group_added", "id": group_id, "direction": "addition"})
+
+    base_catalog = {group["id"]: group for group in base_description.get("groups", [])}
+    head_catalog = {group["id"]: group for group in head_description.get("groups", [])}
+    for group_id in sorted(base_catalog.keys() - head_catalog.keys()):
+        changes.append({"kind": "described_group_disappeared", "id": group_id, "direction": "decrease"})
+    for group_id in sorted(head_catalog.keys() - base_catalog.keys()):
+        changes.append({"kind": "described_group_added", "id": group_id, "direction": "addition"})
+    for group_id in sorted(base_catalog.keys() & head_catalog.keys()):
+        before_steps = set(base_catalog[group_id].get("steps", []))
+        after_steps = set(head_catalog[group_id].get("steps", []))
+        for step_id in sorted(before_steps - after_steps):
+            changes.append({"kind": "described_step_disappeared", "group": group_id, "id": step_id, "direction": "decrease"})
+        for step_id in sorted(after_steps - before_steps):
+            changes.append({"kind": "described_step_added", "group": group_id, "id": step_id, "direction": "addition"})
+    if base_description.get("port_version") != head_description.get("port_version"):
+        changes.append({"kind": "port_version_changed", "from": base_description.get("port_version"), "to": head_description.get("port_version"), "direction": "metadata"})
+
+    for group_id in sorted(base_groups.keys() & head_groups.keys()):
+        before, after = base_groups[group_id], head_groups[group_id]
+        if before["status"] != after["status"]:
+            direction = "decrease" if (before["status"], after["status"]) == ("selected", "not_selected") else "addition"
+            changes.append({"kind": "group_selection_changed", "id": group_id, "from": before["status"], "to": after["status"], "direction": direction})
+        before_steps = {step["id"]: step for step in before["steps"]}
+        after_steps = {step["id"]: step for step in after["steps"]}
+        for step_id in sorted(before_steps.keys() - after_steps.keys()):
+            changes.append({"kind": "step_disappeared", "group": group_id, "id": step_id, "direction": "decrease"})
+        for step_id in sorted(after_steps.keys() - before_steps.keys()):
+            changes.append({"kind": "step_added", "group": group_id, "id": step_id, "direction": "addition"})
+        for step_id in sorted(before_steps.keys() & after_steps.keys()):
+            left, right = before_steps[step_id]["status"], after_steps[step_id]["status"]
+            if left != right:
+                direction = "decrease" if (left, right) == ("selected", "not_selected") else "addition"
+                changes.append({"kind": "step_selection_changed", "group": group_id, "id": step_id, "from": left, "to": right, "direction": direction})
+
+    base_metrics = {item["id"]: item for item in base_description.get("counts", [])}
+    head_metrics = {item["id"]: item for item in head_description.get("counts", [])}
+    for metric_id in sorted(head_metrics.keys() - base_metrics.keys()):
+        changes.append({"kind": "count_metric_added", "id": metric_id, "meaning": head_metrics[metric_id]["meaning"], "direction": "addition"})
+    for metric_id in sorted(base_metrics):
+        base_declarations = base_metrics[metric_id]
+        head_declaration = head_metrics.get(metric_id)
+        exposed_groups = [
+            group_id for group_id, group in base_groups.items()
+            if metric_id in group.get("counts", {})
+        ]
+        if not exposed_groups:
+            continue
+        if head_declaration is None:
+            changes.append({"kind": "count_metric_exposure_lost", "id": metric_id, "base_meaning": base_declarations["meaning"], "direction": "unknown"})
+            incomplete = True
+            continue
+        if head_declaration["meaning"] != base_declarations["meaning"]:
+            changes.append({"kind": "count_metric_meaning_changed", "id": metric_id, "base_meaning": base_declarations["meaning"], "head_meaning": head_declaration["meaning"], "direction": "unknown"})
+            incomplete = True
+            continue
+        for group_id in exposed_groups:
+            base_value = base_groups[group_id]["counts"][metric_id]
+            head_group = head_groups.get(group_id)
+            if head_group is None:
+                # The disappeared group is already an explicit possible
+                # weakening; its count has no comparable head group.
+                continue
+            if metric_id not in head_group.get("counts", {}):
+                changes.append({"kind": "count_value_exposure_lost", "group": group_id, "id": metric_id, "base_value": base_value, "direction": "unknown"})
+                incomplete = True
+                continue
+            head_value = head_group["counts"][metric_id]
+            if head_value < base_value:
+                changes.append({"kind": "count_decreased", "group": group_id, "id": metric_id, "from": base_value, "to": head_value, "direction": "decrease", "meaning": base_declarations["meaning"]})
+            elif head_value > base_value:
+                changes.append({"kind": "count_increased", "group": group_id, "id": metric_id, "from": base_value, "to": head_value, "direction": "addition", "meaning": base_declarations["meaning"]})
+
+    return {
+        "status": "incomplete" if incomplete else "compared",
+        "base_plan_fingerprint": base_plan["plan_fingerprint"],
+        "head_plan_fingerprint": head_plan["plan_fingerprint"],
+        "base_port_version": base_description.get("port_version"),
+        "head_port_version": head_description.get("port_version"),
+        "changes": changes,
+    }
+
+
+def _port_invocation_summary(process):
+    return {
+        "exit_code": process["exit_code"],
+        "stdout_bytes": len(process["stdout"]),
+        "stdout_sha256": hashlib.sha256(process["stdout"]).hexdigest(),
+        "stdout_truncated": process["stdout_truncated"],
+        "stderr_bytes": len(process["stderr"]),
+        "stderr_sha256": hashlib.sha256(process["stderr"]).hexdigest(),
+        "stderr_truncated": process["stderr_truncated"],
+        "timed_out": process["timed_out"],
+        "process_group_reaped": process["process_group_reaped"],
+        "start_error": process["start_error"],
+        "duration_seconds": process["duration_seconds"],
+    }
+
+
+def _port_failure(status, reason, **details):
+    process = details.pop("process", None)
+    if process is not None:
+        details["invocation"] = _port_invocation_summary(process)
+    return {"status": status, "reason": reason, **details}
+
+
+def _run_port_invocation(argv, args, cwd, temp_root, timeout):
+    from . import runner
+
+    home = Path(tempfile.mkdtemp(prefix="port-home-", dir=temp_root))
+    try:
+        process = runner.supervise_port(
+            [*argv, *args], cwd, runner.candidate_environment(home), timeout,
+            output_limit=check_adapter.MAX_BYTES,
+        )
+        if process["start_error"]:
+            return _port_failure("infrastructure_failure", f"could not start project check-port executable: {process['start_error']}", process=process)
+        if not process["process_group_reaped"]:
+            return _port_failure("infrastructure_failure", "project check-port cleanup is incomplete; its disposable checkout and HOME were retained", process=process, cleanup_incomplete=True)
+        if process["cancelled"]:
+            return _port_failure("infrastructure_failure", "project check-port invocation was cancelled", process=process)
+        if process["timed_out"]:
+            return _port_failure("infrastructure_failure", "project check-port invocation exceeded the trusted timeout", process=process)
+        if process["output_limit_reached"]:
+            return _port_failure("protocol_error", f"project check-port output exceeded {check_adapter.MAX_BYTES} bytes", process=process)
+        if process["stdout_truncated"]:
+            return _port_failure("protocol_error", f"project check-port stdout exceeded {check_adapter.MAX_BYTES} bytes", process=process)
+        return {"status": "exited", "process": process}
+    finally:
+        if "process" not in locals() or process["process_group_reaped"]:
+            shutil.rmtree(home, ignore_errors=True)
+
+
+def _checked_port_response(argv, verb, args, cwd, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids=()):
+    result = _run_port_invocation(argv, [verb, *args], cwd, temp_root, timeout)
+    if result["status"] != "exited":
+        return result
+    process = result["process"]
+    if process["exit_code"] == 3:
+        return _port_failure("protocol_error", f"project check-port {verb} exited with status 3", process=process)
+    if process["exit_code"] == 4:
+        return _port_failure("infrastructure_failure", f"project check-port {verb} exited with status 4", process=process)
+    try:
+        response = check_adapter.parse_response(process["stdout"])
+        expected_kind = "check-port-description" if verb == "describe" else "check-port-plan"
+        if response.get("kind") != expected_kind:
+            raise check_adapter.ContractError(f"kind: expected {expected_kind!r} for {verb}")
+        check_adapter.validate_inventory_exit(process["exit_code"], response, count_ids)
+        expected = {"candidate_fingerprint": candidate_fingerprint, "binding_fingerprint": binding_fingerprint}
+        if verb == "plan":
+            expected.update({"candidate_id": candidate_id, "base": base, "head": head})
+        for field, value in expected.items():
+            if response.get(field) != value:
+                raise check_adapter.ContractError(f"{field}: response does not match caller-computed invocation context")
+    except check_adapter.ContractError as exc:
+        return _port_failure("protocol_error", f"project check-port {verb} response was rejected: {exc}", process=process)
+    if process["exit_code"] in (3, 4):
+        status = "protocol_error" if process["exit_code"] == 3 else "infrastructure_failure"
+        return _port_failure(status, f"project check-port {verb} exited with status {process['exit_code']}", process=process)
+    return {"status": "ok", "response": response, "process": process}
+
+
+def _port_version_inventory(argv, checkout, temp_root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, version):
+    describe_args = ["--candidate-fingerprint", candidate_fingerprint, "--binding-fingerprint", binding_fingerprint]
+    descriptions = []
+    invocations = []
+    for _ in range(2):
+        outcome = _checked_port_response(argv, "describe", describe_args, checkout, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head)
+        if outcome["status"] != "ok":
+            outcome["reason"] = f"{version} project check-port describe failed: {outcome['reason']}"
+            outcome["invocations"] = invocations
+            return outcome
+        if outcome["response"]["status"] == "unsupported":
+            return _port_failure("unsupported", f"{version} project check-port describe is unsupported: {outcome['response']['reason']}", process=outcome["process"], invocations=invocations)
+        descriptions.append(outcome["response"])
+        invocations.append({"verb": "describe", **_port_invocation_summary(outcome["process"])})
+    if _canonical_port_json(descriptions[0]) != _canonical_port_json(descriptions[1]):
+        return _port_failure("nondeterministic", f"{version} project check-port describe changed between identical invocations", invocations=invocations)
+
+    plan_args = [
+        "--base", base,
+        "--head", head,
+        "--candidate-id", candidate_id,
+        "--candidate-fingerprint", candidate_fingerprint,
+        "--binding-fingerprint", binding_fingerprint,
+    ]
+    plans = []
+    count_ids = [item["id"] for item in descriptions[0].get("counts", [])]
+    for _ in range(2):
+        outcome = _checked_port_response(argv, "plan", plan_args, checkout, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids)
+        if outcome["status"] != "ok":
+            outcome["reason"] = f"{version} project check-port plan failed: {outcome['reason']}"
+            outcome["invocations"] = invocations
+            return outcome
+        if outcome["response"]["status"] == "unsupported":
+            return _port_failure("unsupported", f"{version} project check-port plan is unsupported: {outcome['response']['reason']}", process=outcome["process"], invocations=invocations)
+        plans.append(outcome["response"])
+        invocations.append({"verb": "plan", **_port_invocation_summary(outcome["process"])})
+    if _canonical_port_json(plans[0]) != _canonical_port_json(plans[1]):
+        return _port_failure("nondeterministic", f"{version} project check-port plan changed between identical invocations", invocations=invocations)
+    return {"status": "ok", "description": descriptions[0], "plan": plans[0], "invocations": invocations}
+
+
+def compare_candidate_port(mirror, candidate, policy, binding_fingerprint):
+    """Run both trusted checkout versions against the same candidate context."""
+    binding = policy.get("port")
+    if binding is None:
+        return _port_failure("unsupported", "trusted policy has an opaque check binding and no versioned [port] inventory")
+    base, head = candidate["base"], candidate["commit"]
+    candidate_id = candidate["id"]
+    candidate_fingerprint = candidate_id.removeprefix("candidate:")
+    root = Path(tempfile.mkdtemp(prefix="starlings-port-plans-"))
+    mirror_copy = root / "mirror.git"
+    clone = root / "clone"
+    base_checkout, head_checkout = root / "base", root / "head"
+    worktrees = []
+    preserve_root = False
+    try:
+        try:
+            gitops.git(None, "clone", "--quiet", "--mirror", "--no-hardlinks", "--no-local", str(mirror), str(mirror_copy))
+            gitops.git(mirror_copy, "remote", "remove", "origin")
+            if gitops.resolve(mirror_copy, base) != base or gitops.resolve(mirror_copy, head) != head:
+                return _port_failure("unsupported", "the exact base/head commits are unavailable in the independent port clone; no substitution was attempted", base=base, head=head)
+            gitops.git(mirror_copy, "update-ref", "refs/heads/starlings-port-base", base)
+            gitops.git(mirror_copy, "update-ref", "refs/heads/starlings-port-head", head)
+            gitops.git(None, "clone", "--quiet", "--no-hardlinks", "--no-local", "--no-checkout", str(mirror_copy), str(clone))
+            gitops.git(clone, "remote", "remove", "origin")
+            if gitops.resolve(clone, base) != base or gitops.resolve(clone, head) != head:
+                return _port_failure("unsupported", "the exact base/head commits are unavailable in the independent port clone; no substitution was attempted", base=base, head=head)
+            for checkout, commit in ((base_checkout, base), (head_checkout, head)):
+                gitops.git(clone, "worktree", "add", "--quiet", "--detach", str(checkout), commit)
+                worktrees.append(checkout)
+        except (OSError, gitops.GitError) as exc:
+            return _port_failure("infrastructure_failure", f"could not prepare the independent base/head project check-port clone: {exc}", base=base, head=head)
+        timeout = policy["limits"]["timeout_seconds"]
+        base_result = _port_version_inventory(binding["argv"], base_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "base")
+        if base_result["status"] != "ok":
+            preserve_root = bool(base_result.get("cleanup_incomplete"))
+            return {**base_result, "base": base, "head": head}
+        head_result = _port_version_inventory(binding["argv"], head_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "head")
+        if head_result["status"] != "ok":
+            preserve_root = bool(head_result.get("cleanup_incomplete"))
+            return {**head_result, "base": base, "head": head}
+        comparison = compare_port_plans(base_result["plan"], head_result["plan"], base_result["description"], head_result["description"])
+        comparison.update({"base": base, "head": head, "base_invocations": base_result["invocations"], "head_invocations": head_result["invocations"]})
+        return comparison
+    finally:
+        if not preserve_root:
+            for worktree in reversed(worktrees):
+                try:
+                    gitops.git(clone, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
+                except (OSError, gitops.GitError):
+                    pass
+                shutil.rmtree(worktree, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def task_candidate(c, b, candidate_id):
     if candidate_id is not None:
         row = c.execute("SELECT * FROM task_candidates WHERE id = ? AND batch = ?", (candidate_id, b["name"])).fetchone()
@@ -271,6 +543,7 @@ def plan(ctx, batch, gate, candidate_id=None):
     mirror = Path(b["mirror"])
     protect_candidate_binding(mirror, candidate, policy)
     protected_binding_fingerprint = check_adapter.binding_fingerprint(policy.get("port"))
+    port_comparison = compare_candidate_port(mirror, candidate.to_dict(), policy, protected_binding_fingerprint)
     changed = gitops.changed_paths(mirror, candidate.base, candidate.commit)
     selection, checks, unmapped, unmapped_checks = select(policy, gate, changed)
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
@@ -279,7 +552,7 @@ def plan(ctx, batch, gate, candidate_id=None):
         repeated = tx.execute("SELECT 1 FROM plans WHERE id = ?", (record.id,)).fetchone() is not None
         if not repeated:
             tx.execute("INSERT INTO plans(id, batch, gate, candidate_id, candidate, record, policy, authority, target, changed, unmapped, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (record.id, batch, gate, candidate.id, json.dumps(candidate.to_dict(), sort_keys=True), json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True), b["authority"], candidate.target, json.dumps(changed), json.dumps({"paths": unmapped, "checks": unmapped_checks}), ctx.store.clock()))
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": port_binding_status(policy)["weakening_detection"], "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": port_binding_status(policy)["weakening_detection"], "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):

@@ -53,8 +53,9 @@ non-finite numbers. The port treats that caller-supplied digest as opaque. The c
 echoed candidate ID, candidate fingerprint,
 binding fingerprint, base, head, and plan fingerprint against its invocation
 context. Echoing a digest does not authenticate the port or its output. This
-contract reserves that linkage for later exact-context checks; it does not
-claim that the current runtime enforces it.
+contract reserves that linkage for exact-context checks. MS1-24 applies these
+checks to `describe` and `plan`; enforcement for `run` evidence is assigned to
+later milestone work.
 
 For the current version 1 contract, the code-owned `port_contract` record has
 `schema: 1`, protocol and response schema identifiers, verb argument lists,
@@ -150,12 +151,45 @@ remains weakening-detection `unsupported`; Starlings never converts that status
 to passed or manufactures a `test-weakening` result. Policy schema 2 may
 declare an explicit version-1 port binding with `[port] schema = 1` and an
 `argv` array (see [policy.md](policy.md)). That binding gives later runtime
-work a fixed port entry point; the current runtime does not invoke `describe`,
-`plan`, or `run`, so it does not yet compare weakening plans or report a
-comparison as passed. Schema-2 policies without `[port]` retain the opaque
-binding behavior and unsupported status. Policy inspection reports the
-declared states (`unsupported` for opaque bindings; `not-run` for a configured
-binding) without invoking the port. Neither state is a passing comparison.
+work a fixed port entry point. Planning now invokes `describe` and `plan` for
+the exact base/head pair under both trusted checkout versions. It reports the
+comparison additively; it does not invoke `run`, change static `[checks]`
+selection, or create a quality pass. Schema-2 policies without `[port]` retain
+the opaque binding behavior and unsupported status. Policy inspection reports
+the declared states (`unsupported` for opaque bindings; `not-run` for a
+configured binding) without invoking the port.
+
+## Cooperative base/head comparison
+
+For a trusted schema-2 `[port]`, Starlings runs the trusted argv prefix from
+independent detached checkouts of the candidate's exact base and head commits.
+It first copies the coordinator mirror into a disposable clone with its own
+object database, removes that clone's origin, and never uses a protected
+authority worktree as an execution directory. Both versions receive identical
+caller-computed candidate context and the same base/head pair. Each child gets
+an isolated temporary `HOME`, no stdin, a trusted timeout, bounded stdout and
+stderr capture, and its own process group; the process group is reaped on exit
+or timeout. This is cooperative caller execution, not an OS security boundary.
+MS3 moves port execution to the check user.
+
+Each checkout's `describe` and `plan` responses are repeated in the same
+context. A changed repeated response, missing exact checkout, timeout, process
+start/reap failure, protocol error, or unsupported inventory leaves the
+comparison unavailable; Starlings never substitutes head code for base. Opaque
+bindings remain `unsupported` and do not execute. The result is additive plan
+response metadata; Plan v2 storage, static check selection, `run`, and receipt
+semantics are unchanged. Invocation summaries retain the numeric exit status,
+bounded stdout/stderr byte counts and digests, truncation flags, duration, and
+reaping result without presenting child diagnostics as trusted evidence.
+
+The comparison reports disappeared groups or steps, both directions of
+selection changes, and count decreases only when a value is exposed on both
+sides under a base-declared count ID with the same meaning. Added groups,
+steps, selected outcomes, metrics, and increased counts are reported as
+additions. A removed or changed baseline count declaration/value is explicit
+unknown data and makes the comparison `incomplete`; Starlings never converts
+missing counts to zero or lets the head port redefine baseline meaning. These
+observations do not themselves create an approval or a passing quality result.
 
 The `plan_fingerprint` is SHA-256 of the UTF-8 canonical JSON encoding of the
 whole plan object with the `plan_fingerprint` member omitted: recursively

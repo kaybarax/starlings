@@ -1,0 +1,300 @@
+import os
+import signal
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from starlings import check_adapter, runner, verifier
+
+from test_verifier import VerifierCase, call, ok
+
+
+def plan(groups):
+    value = {
+        "schema": 1,
+        "kind": "check-port-plan",
+        "status": "supported",
+        "candidate_id": "candidate:" + "a" * 64,
+        "candidate_fingerprint": "a" * 64,
+        "binding_fingerprint": "b" * 64,
+        "base": "1" * 40,
+        "head": "2" * 40,
+        "groups": groups,
+    }
+    value["plan_fingerprint"] = check_adapter.plan_fingerprint(value)
+    return value
+
+
+def description(counts=(), port_version="1"):
+    return {
+        "schema": 1,
+        "kind": "check-port-description",
+        "status": "supported",
+        "candidate_fingerprint": "a" * 64,
+        "binding_fingerprint": "b" * 64,
+        "port_version": port_version,
+        "groups": [],
+        "counts": list(counts),
+    }
+
+
+def port_source(groups, counts=(), behavior="normal"):
+    return f'''#!/usr/bin/env python3
+import hashlib, json, pathlib, sys, time
+args = sys.argv[1:]
+verb = args[0]
+def option(name): return args[args.index(name) + 1]
+candidate_fp = option("--candidate-fingerprint")
+binding_fp = option("--binding-fingerprint")
+counts = {counts!r}
+groups = {groups!r}
+behavior = {behavior!r}
+if behavior == "timeout": time.sleep(10)
+if verb == "describe":
+    if behavior == "unsupported":
+        print(json.dumps({{"schema":1,"kind":"check-port-description","status":"unsupported","candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,"reason":"inventory unavailable"}}))
+        raise SystemExit(2)
+    out = {{"schema":1,"kind":"check-port-description","status":"supported","candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,"port_version":"1","groups":[],"counts":counts}}
+elif verb == "plan":
+    out = {{"schema":1,"kind":"check-port-plan","status":"supported","candidate_id":option("--candidate-id"),"candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,"base":option("--base"),"head":option("--head"),"groups":groups}}
+    if behavior == "nondeterministic":
+        counter = pathlib.Path(".port-counter")
+        value = int(counter.read_text()) + 1 if counter.exists() else 1
+        counter.write_text(str(value))
+        out["extensions"] = {{"sequence": value}}
+    out["plan_fingerprint"] = hashlib.sha256(json.dumps(out,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+else: raise SystemExit(3)
+print(json.dumps(out,separators=(",",":")))
+'''
+
+
+class PortPlanDiffTests(unittest.TestCase):
+    def test_reports_removed_groups_steps_selection_and_count_decreases(self):
+        declared = [{"id": "tests", "meaning": "discovered tests", "lower_is_weaker": True}]
+        before = plan([
+            {"id": "unit", "status": "selected", "steps": [{"id": "fast", "status": "selected"}, {"id": "slow", "status": "not_selected"}], "counts": {"tests": 10}},
+            {"id": "integration", "status": "selected", "steps": []},
+        ])
+        after = plan([
+            {"id": "unit", "status": "not_selected", "steps": [{"id": "fast", "status": "not_selected"}], "counts": {"tests": 7}},
+            {"id": "smoke", "status": "selected", "steps": [{"id": "new", "status": "selected"}]},
+        ])
+        result = verifier.compare_port_plans(before, after, description(declared), description(declared))
+        findings = {(item["kind"], item.get("id")) for item in result["changes"]}
+        self.assertEqual(result["status"], "compared")
+        self.assertTrue({
+            ("group_disappeared", "integration"),
+            ("group_added", "smoke"),
+            ("group_selection_changed", "unit"),
+            ("step_disappeared", "slow"),
+            ("step_selection_changed", "fast"),
+            ("count_decreased", "tests"),
+        } <= findings)
+
+    def test_additions_and_increases_are_not_decreases(self):
+        declared = [{"id": "tests", "meaning": "discovered tests", "lower_is_weaker": True}]
+        before = plan([{ "id": "unit", "status": "not_selected", "steps": [], "counts": {"tests": 2}}])
+        after = plan([
+            {"id": "unit", "status": "selected", "steps": [{"id": "new", "status": "selected"}], "counts": {"tests": 3}},
+            {"id": "extra", "status": "selected", "steps": []},
+        ])
+        result = verifier.compare_port_plans(before, after, description(declared), description(declared))
+        self.assertEqual(result["status"], "compared")
+        self.assertTrue(all(change["direction"] != "decrease" for change in result["changes"]))
+        self.assertIn("group_added", {change["kind"] for change in result["changes"]})
+        self.assertIn("count_increased", {change["kind"] for change in result["changes"]})
+
+    def test_missing_or_changed_count_semantics_are_unknown_not_zero(self):
+        base_declaration = description([{"id": "tests", "meaning": "discovered tests", "lower_is_weaker": True}])
+        before = plan([{ "id": "unit", "status": "selected", "steps": [], "counts": {"tests": 12}}])
+        after = plan([{ "id": "unit", "status": "selected", "steps": []}])
+        lost = verifier.compare_port_plans(before, after, base_declaration, description())
+        self.assertEqual(lost["status"], "incomplete")
+        finding = next(change for change in lost["changes"] if change["kind"] == "count_metric_exposure_lost")
+        self.assertEqual(finding["direction"], "unknown")
+        changed = verifier.compare_port_plans(
+            before,
+            plan([{ "id": "unit", "status": "selected", "steps": [], "counts": {"tests": 10}}]),
+            base_declaration,
+            description([{"id": "tests", "meaning": "assertion statements", "lower_is_weaker": True}]),
+        )
+        self.assertEqual(changed["status"], "incomplete")
+        self.assertIn("count_metric_meaning_changed", {change["kind"] for change in changed["changes"]})
+
+
+class PortPlanIntegrationTests(VerifierCase):
+    def port_policy(self, timeout=5):
+        from test_verifier import parse, render, standard_policy
+        policy_data = parse(standard_policy()) | {"schema": 2}
+        policy_data["port"] = {"schema": 1, "argv": ["python3", "checks/port.py"]}
+        policy_data["limits"]["timeout_seconds"] = timeout
+        return render(policy_data)
+
+    def test_plan_runs_base_and_head_ports_with_identical_context_and_reports_diff(self):
+        base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
+        fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(base_groups)})
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups)}, batch="b1")
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "compared")
+        self.assertEqual(comparison["base"], result["candidate"]["base"])
+        self.assertEqual(comparison["head"], result["candidate"]["commit"])
+        self.assertIn("step_selection_changed", {change["kind"] for change in comparison["changes"]})
+        # Port analysis is additive and does not alter the existing Plan v2 ID.
+        self.assertEqual(result["plan_id"], result["plan"]["id"])
+
+    def test_opaque_binding_is_unsupported_without_execution(self):
+        from test_verifier import parse, render, standard_policy
+        policy = parse(standard_policy()) | {"schema": 2}
+        fixture = self.make(render(policy))
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": "raise RuntimeError('must not run')\n"})
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(result["port_comparison"]["status"], "unsupported")
+
+    def test_nondeterministic_plan_blocks_comparison_and_cleans_clone(self):
+        groups = [{"id": "unit", "status": "selected", "steps": []}]
+        source = port_source(groups, behavior="nondeterministic")
+        fixture = self.make(self.port_policy(), files={"checks/port.py": source})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        created = []
+        original = tempfile.mkdtemp
+
+        def record_tmp(*args, **kwargs):
+            path = original(*args, **kwargs)
+            if kwargs.get("prefix") == "starlings-port-plans-":
+                created.append(path)
+            return path
+
+        with patch("starlings.verifier.tempfile.mkdtemp", side_effect=record_tmp):
+            result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(result["port_comparison"]["status"], "nondeterministic")
+        self.assertTrue(created)
+        self.assertTrue(all(not Path(path).exists() for path in created))
+
+    def test_protocol_failure_is_not_passed(self):
+        fixture = self.make(self.port_policy(), files={"checks/port.py": "raise SystemExit(3)\n"})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(result["port_comparison"]["status"], "protocol_error")
+
+    def test_configured_unsupported_port_is_not_a_pass(self):
+        groups = [{"id": "unit", "status": "selected", "steps": []}]
+        fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(groups, behavior="unsupported")})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        self.assertEqual(result["port_comparison"]["status"], "unsupported")
+        self.assertIn("inventory unavailable", result["port_comparison"]["reason"])
+
+    def test_missing_base_adapter_does_not_fall_back_to_head(self):
+        fixture = self.make(self.port_policy())
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source([{ "id": "unit", "status": "selected", "steps": []}])})
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "protocol_error")
+        self.assertIn("base project check-port describe failed", comparison["reason"])
+        self.assertNotIn("head_plan_fingerprint", comparison)
+
+    def test_adapter_exit_four_is_infrastructure_failure(self):
+        fixture = self.make(self.port_policy(), files={"checks/port.py": "raise SystemExit(4)\n"})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "infrastructure_failure")
+        self.assertEqual(comparison["invocation"]["exit_code"], 4)
+
+    def test_timeout_reaps_port_process_group_and_cleans_clone(self):
+        groups = [{"id": "unit", "status": "selected", "steps": []}]
+        fixture = self.make(self.port_policy(timeout=1), files={"checks/port.py": port_source(groups, behavior="timeout")})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        created = []
+        original = tempfile.mkdtemp
+
+        def record_tmp(*args, **kwargs):
+            path = original(*args, **kwargs)
+            if kwargs.get("prefix") == "starlings-port-plans-":
+                created.append(path)
+            return path
+
+        with patch("starlings.verifier.tempfile.mkdtemp", side_effect=record_tmp):
+            result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "infrastructure_failure")
+        self.assertTrue(comparison["invocation"]["timed_out"])
+        self.assertTrue(comparison["invocation"]["process_group_reaped"])
+        self.assertTrue(all(not Path(path).exists() for path in created))
+
+
+class PortSupervisorTests(unittest.TestCase):
+    def test_stdout_overflow_terminates_child_early_and_reaps_group(self):
+        with tempfile.TemporaryDirectory() as root:
+            started = time.monotonic()
+            result = runner.supervise_port(
+                ["python3", "-c", "import sys; sys.stdout.write('x' * 2000000); sys.stdout.flush()"], root,
+                {"PATH": os.defpath, "HOME": root, "TMPDIR": root}, 5,
+                output_limit=100,
+            )
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(len(result["stdout"]), 100)
+        self.assertTrue(result["stdout_truncated"])
+        self.assertTrue(result["output_limit_reached"])
+        self.assertTrue(result["process_group_reaped"])
+
+    def test_cancellation_midwait_reaps_the_process_group(self):
+        with tempfile.TemporaryDirectory() as root:
+            cancelled = threading.Event()
+            timer = threading.Timer(0.1, cancelled.set)
+            timer.start()
+            result = runner.supervise_port(
+                ["python3", "-c", "import time; time.sleep(30)"], root,
+                {"PATH": os.defpath, "HOME": root, "TMPDIR": root}, 10,
+                interrupt=cancelled,
+            )
+            timer.join()
+        self.assertTrue(result["cancelled"])
+        self.assertTrue(result["process_group_reaped"])
+
+    def test_descendant_holding_pipe_cannot_hang_cleanup(self):
+        with tempfile.TemporaryDirectory() as root:
+            started = time.monotonic()
+            result = runner.supervise_port(
+                ["python3", "-c", "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print('parent done')"],
+                root,
+                {"PATH": os.defpath, "HOME": root, "TMPDIR": root}, 5,
+            )
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertTrue(result["process_group_reaped"])
+
+    def test_escaped_pipe_holder_returns_unreaped_without_hanging(self):
+        with tempfile.TemporaryDirectory() as root:
+            pid_file = Path(root) / "escaped.pid"
+            source = "import pathlib,subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],start_new_session=True); pathlib.Path(sys.argv[1]).write_text(str(p.pid))"
+            started = time.monotonic()
+            result = runner.supervise_port(
+                ["python3", "-c", source, str(pid_file)], root,
+                {"PATH": os.defpath, "HOME": root, "TMPDIR": root}, 5,
+            )
+            pid = int(pid_file.read_text())
+            try:
+                self.assertLess(time.monotonic() - started, 3)
+                self.assertFalse(result["process_group_reaped"])
+            finally:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+if __name__ == "__main__":
+    unittest.main()

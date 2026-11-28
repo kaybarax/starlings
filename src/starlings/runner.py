@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import resource
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
@@ -55,6 +56,135 @@ def reap_group(process, grace):
         signal_group(pgid, signal.SIGKILL)
         time.sleep(0.01)
     return not group_alive(pgid)
+
+
+def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE, interrupt=None):
+    """Run a cooperative project-port process with bounded output and reaping.
+
+    Pipes are drained with nonblocking selector I/O so an over-producing child
+    cannot block on a full pipe. Only the first ``output_limit`` bytes from
+    each stream are retained. Cancellation, timeout and output overflow all
+    enter the same bounded process-group cleanup path.
+    """
+    captured = {"stdout": bytearray(), "stderr": bytearray()}
+    truncated = {"stdout": False, "stderr": False}
+    eof = {"stdout": False, "stderr": False}
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return {
+            "exit_code": None,
+            "stdout": b"",
+            "stderr": b"",
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "timed_out": False,
+            "process_group_reaped": True,
+            "start_error": str(exc),
+            "duration_seconds": round(time.monotonic() - started, 3),
+        }
+
+    selector = None
+    streams = ((process.stdout, "stdout"), (process.stderr, "stderr"))
+    timed_out = False
+    cancelled = False
+    output_limit_reached = False
+    exception = None
+    reaped = False
+    deadline = started + max(0, timeout)
+
+    def drain_ready(events):
+        nonlocal output_limit_reached
+        for key, _ in events:
+            stream, name = key.fileobj, key.data
+            try:
+                chunk = os.read(stream.fileno(), 65_536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                selector.unregister(stream)
+                stream.close()
+                eof[name] = True
+                continue
+            remaining = output_limit - len(captured[name])
+            if remaining > 0:
+                captured[name].extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated[name] = True
+                output_limit_reached = True
+
+    try:
+        selector = selectors.DefaultSelector()
+        for stream, name in streams:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+        while process.poll() is None:
+            if interrupt is not None and interrupt.is_set():
+                cancelled = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            drain_ready(selector.select(min(POLL, remaining)))
+            if output_limit_reached:
+                break
+    except BaseException as exc:
+        exception = exc
+    finally:
+        reaped = reap_group(process, grace)
+        # Drain bytes already available after group cleanup, then close the
+        # nonblocking descriptors without waiting for an escaped descendant.
+        if selector is not None:
+            drain_deadline = time.monotonic() + 0.25
+            while selector.get_map() and time.monotonic() < drain_deadline:
+                events = selector.select(0.02)
+                if not events:
+                    break
+                drain_ready(events)
+            pipes_closed = all(eof.values())
+            for key in list(selector.get_map().values()):
+                try:
+                    selector.unregister(key.fileobj)
+                except (KeyError, ValueError):
+                    pass
+                try:
+                    key.fileobj.close()
+                except OSError:
+                    pass
+            selector.close()
+        else:
+            pipes_closed = False
+        for stream, _ in streams:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if exception is not None:
+        raise exception
+    return {
+        "exit_code": process.returncode,
+        "stdout": bytes(captured["stdout"]),
+        "stderr": bytes(captured["stderr"]),
+        "stdout_truncated": truncated["stdout"],
+        "stderr_truncated": truncated["stderr"],
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "output_limit_reached": output_limit_reached,
+        "process_group_reaped": reaped and pipes_closed,
+        "start_error": None,
+        "duration_seconds": round(time.monotonic() - started, 3),
+    }
 
 
 def docker_binary():
