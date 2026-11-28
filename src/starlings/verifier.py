@@ -1116,7 +1116,9 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
     reasons = []
     digests = dict(receipt_model.artifacts)
     evidence_files = {}
+    evidence_by_check = {}
     for row in evidence_rows:
+        evidence_by_check[row["check_id"]] = row
         for path, digest_value in json.loads(row["files"]).items():
             evidence_files[path] = (row["check_id"], digest_value)
     by_subject = {}
@@ -1176,6 +1178,28 @@ def retry_attempt_reasons(ctx, plan_row, receipt_row, plan_model, evidence_rows,
                     raise ValueError("project class has the wrong origin")
                 if failure_class in ("runner_start_error", "runner_supervision_error") and origin != "caller_observed":
                     raise ValueError("caller class has the wrong origin")
+                if plan_model is not None and plan_model.executor == "github":
+                    if (subject == "@check-port-run" or outcome_record.get("execution_kind") != "hosted"
+                            or outcome_record.get("remote_terminal") is not True
+                            or outcome_record.get("cleanup_complete") is not None
+                            or failure_class is not None or origin is not None):
+                        raise ValueError("hosted outcome does not describe one confirmed remote terminal result")
+                    evidence = evidence_by_check.get(subject)
+                    if evidence is None:
+                        raise ValueError("hosted attempt has no matching final evidence row")
+                    metrics = json.loads(evidence["metrics"])
+                    if (outcome_record.get("status") != evidence["status"]
+                            or outcome_record.get("exit_code") != evidence["exit_code"]
+                            or outcome_record.get("host_binding") != metrics.get("host")
+                            or outcome_record.get("host_event") != metrics.get("host_event")):
+                        raise ValueError("hosted terminal outcome differs from bound host evidence")
+                    stdout_path = f"logs/{run_id}/{subject}.out"
+                    stdout_binding = evidence_files.get(stdout_path)
+                    if (stdout_binding is None or stdout_binding[0] != subject
+                            or stdout_binding[1] != outcome_record.get("response_sha256")):
+                        raise ValueError("hosted response digest differs from signed stdout evidence")
+                elif "execution_kind" in outcome_record:
+                    raise ValueError("non-hosted attempt cannot claim hosted execution")
                 ordered_context = dict(start_record)
                 ordered_context.pop("ordinal", None)
                 if ordered and ordered[-1]["_context"] != ordered_context:

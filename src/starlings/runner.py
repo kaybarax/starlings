@@ -916,6 +916,7 @@ class Run:
     def execute_hosted(self, check, position, binding, event):
         config = self.policy["github"]
         required = list(self.policy.get("artifacts", {}).get(check, []))
+        attempt_start = self.begin_attempt(check, 1) if self.retry_policy is not None else None
         submission = binding.submit_job(self.candidate["repository"], check, config["workflow"], config["reusable_workflow"], self.candidate["commit"], event, {"argv": expand(self.policy["checks"][check], self.values()), "artifacts": required, "timeout": self.timeout, "objects": str(self.mirror), "run_id": self.run_id, "plan_id": self.plan_row["id"], "candidate_id": self.candidate["id"]})
         metrics = {"environment": "native", "executor": "github", "timeout_seconds": self.timeout, "hosted": True, "host": submission}
         self.ctx.hook("host-submitted", {"run": self.run_id, "check": check, "host_run": submission["run_id"], "attempt": submission["attempt"]})
@@ -952,8 +953,26 @@ class Run:
                 status = "missing-artifact"
         manifest = {path: file_digest(self.ctx.root / path) for path in sorted(files)}
         manifest = self.bind_port_artifacts(manifest)
-        evidence = Evidence(self.record["id"], check, max(-255, min(255, code)), request_digest(manifest))
-        metrics.update({"duration_seconds": data.get("duration_seconds"), "conclusion": data.get("conclusion"), "missing_artifacts": missing, "host_event": {key: completion[key] for key in ("seq", "run_id", "attempt", "head_sha", "conclusion") if completion and key in completion}})
+        host_event = {key: completion[key] for key in ("seq", "run_id", "attempt", "head_sha", "conclusion") if completion and key in completion}
+        evidence_exit_code = max(-255, min(255, code))
+        if attempt_start is not None and completion is not None:
+            stdout = (data.get("stdout") or "").encode("utf-8", "replace")
+            diagnostics = bounded_diagnostic(data.get("stderr") or "")
+            self.finish_attempt(check, 1, attempt_start, {
+                "status": status, "failure_class": None, "origin": None,
+                "execution_kind": "hosted", "remote_terminal": True,
+                "exit_code": evidence_exit_code,
+                "response_sha256": hashlib.sha256(stdout).hexdigest(),
+                "diagnostics": diagnostics,
+                "diagnostics_sha256": hashlib.sha256(diagnostics.encode("utf-8")).hexdigest(),
+                "cleanup_complete": None,
+                "host_binding": submission, "host_event": host_event,
+            })
+            chain_path = self.finalize_attempt_chain(check)
+            files[chain_path] = None
+            manifest = {path: file_digest(self.ctx.root / path) for path in sorted(files)}
+        evidence = Evidence(self.record["id"], check, evidence_exit_code, request_digest(manifest))
+        metrics.update({"duration_seconds": data.get("duration_seconds"), "conclusion": data.get("conclusion"), "missing_artifacts": missing, "host_event": host_event})
         self.record_evidence(check, position, evidence, status, manifest, metrics, True)
         return {"check": check, "status": status, "exit_code": evidence.exit_code, "evidence_id": evidence.id, "files": manifest, "metrics": metrics}, True
 

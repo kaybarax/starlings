@@ -327,6 +327,8 @@ The core `check-adapter-v1.json` schema and `PORT_CONTRACT` v2 fingerprint are f
 
 Only an `infrastructure_failure` response with no failed test entries and exact candidate, binding, base/head and plan linkage can be considered for retry. Mixed test failure keeps failed status. Exit 4 retains its original adapter-infrastructure meaning and requires a valid matching response; ordinary completed opaque test commands returning any nonzero code, including 4, remain test failures. Unsupported, malformed, stale, canceled, timed out or unconfirmed cleanup outcomes are never retried. Retry policy controls the allowlist and maximum total attempts; absent `[retry]` preserves one-attempt behavior. Each opt-in attempt is durably recorded and included in a signed ordered chain before receipt finalization.
 
+With the hosted GitHub executor, an explicit retry policy records a single pre-submission start and a chain only after a matching terminal host completion is confirmed. It does not resubmit remote jobs automatically; a pending result or ambiguous submission leaves the start without a final outcome and produces no receipt. A terminal hosted outcome records the host binding and completion event, and the verifier checks them against the matching Evidence row. Hosted completion is not represented as local process cleanup.
+
 ## Scope and trust
 
 The contract defines bytes and deterministic comparison behavior, not a
