@@ -91,6 +91,43 @@ class Plan(Record):
             raise ValueError("checks: duplicates are not allowed")
 
 
+def _validate_retry_contract(value):
+    from . import retries
+    expected = {"schema", "registry_sha256", "max_attempts", "classes"}
+    if type(value) is not dict or set(value) != expected or value["schema"] != 1:
+        raise ValueError("retry_contract: expected the closed schema-1 registry binding")
+    digest(value["registry_sha256"], "retry_contract.registry_sha256")
+    if value["registry_sha256"] != retries.contract_digest():
+        raise ValueError("retry_contract: registry fingerprint is not supported")
+    if type(value["max_attempts"]) is not int or not 1 <= value["max_attempts"] <= retries.MAX_ATTEMPTS:
+        raise ValueError("retry_contract.max_attempts: expected a bounded integer")
+    if type(value["classes"]) is not list or not value["classes"] or len(set(value["classes"])) != len(value["classes"]):
+        raise ValueError("retry_contract.classes: expected distinct class names")
+    if set(value["classes"]) - set(retries.FAILURE_CLASSES):
+        raise ValueError("retry_contract.classes: contains an unsupported class")
+
+
+@dataclass(frozen=True)
+class RetryPlan(Record):
+    """Explicit retry semantics for an otherwise opaque schema-2 plan."""
+
+    candidate_id: str
+    policy_digest: str
+    gate: str
+    checks: tuple[str, ...]
+    executor: str
+    environment: str
+    selection: str
+    inputs_digest: str
+    retry_contract: dict
+    schema: ClassVar[int] = 4
+    kind: ClassVar[str] = "plan"
+
+    def __post_init__(self):
+        Plan(self.candidate_id, self.policy_digest, self.gate, self.checks, self.executor, self.environment, self.selection, self.inputs_digest)
+        _validate_retry_contract(self.retry_contract)
+
+
 @dataclass(frozen=True)
 class BoundPlan(Record):
     """Schema-3 plan that pins the exact validated head check-port plan.
@@ -155,12 +192,38 @@ class BoundPlan(Record):
             raise ValueError("check_port_run.head_plan: context differs from the bound plan")
 
 
+@dataclass(frozen=True)
+class RetryBoundPlan(Record):
+    """Explicit retry semantics plus the immutable schema-3 port context."""
+
+    candidate_id: str
+    policy_digest: str
+    gate: str
+    checks: tuple[str, ...]
+    executor: str
+    environment: str
+    selection: str
+    inputs_digest: str
+    check_port_run: dict
+    retry_contract: dict
+    schema: ClassVar[int] = 5
+    kind: ClassVar[str] = "plan"
+
+    def __post_init__(self):
+        BoundPlan(
+            self.candidate_id, self.policy_digest, self.gate, self.checks,
+            self.executor, self.environment, self.selection, self.inputs_digest,
+            self.check_port_run,
+        )
+        _validate_retry_contract(self.retry_contract)
+
+
 def plan_from_dict(value):
     """Load a canonical schema-2 or schema-3 plan without dropping fields."""
     if type(value) is not dict or value.get("kind") != "plan":
         raise ValueError("plan: unexpected kind")
     schema = value.get("schema")
-    cls = {2: Plan, 3: BoundPlan}.get(schema)
+    cls = {2: Plan, 3: BoundPlan, 4: RetryPlan, 5: RetryBoundPlan}.get(schema)
     if cls is None:
         raise ValueError("plan: unsupported schema")
     fields = {key: item for key, item in value.items() if key not in ("schema", "kind", "id")}

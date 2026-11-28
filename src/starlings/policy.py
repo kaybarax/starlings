@@ -64,11 +64,19 @@ def validate_port_binding(data):
 
 
 def validate(data):
-    table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port"))
+    table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port", "retry"))
     require(type(data["schema"]) is int and data["schema"] in (1, 2), "schema", "only integer schema versions 1 and 2 are supported")
     require(data["schema"] != 1 or "port" not in data, "port", "the [port] binding requires policy schema 2")
     if "port" in data:
         validate_port_binding(data)
+    if "retry" in data:
+        require(data["schema"] == 2, "retry", "the retry contract requires policy schema 2")
+        from .retries import validate_policy as validate_retry_policy
+        try:
+            validate_retry_policy(data["retry"])
+        except ValueError as exc:
+            raise PolicyError(str(exc)) from exc
+        require("dependency_unavailable" not in data["retry"]["classes"] or "port" in data, "retry.classes", "dependency_unavailable requires a configured check port")
     text(data["project"], "project")
     if "requires_starlings" in data:
         wanted = data["requires_starlings"]
@@ -238,7 +246,7 @@ def render(data):
     def value(item):
         return json.dumps(item, ensure_ascii=False).replace("\x7f", "\\u007f")
     lines = [f"{key} = {value(data[key])}" for key in ("schema", "project", "staging", "release", "fully_verified_release", "requires_starlings") if key in data]
-    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port") if section in data), ("limits", data["limits"])]:
+    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port", "retry") if section in data), ("limits", data["limits"])]:
         lines.extend(["", f"[{section}]"])
         lines.extend(f"{key} = {value(item)}" for key, item in entries.items())
     return "\n".join(lines) + "\n"

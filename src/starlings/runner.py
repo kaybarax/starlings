@@ -19,6 +19,7 @@ from .batches import Failure, default_owner, invalid
 from .contracts import Evidence, Receipt
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
+from . import retries
 from .verifier import assess, current_trust, file_digest, safe_file, test_weakening_eligibility, validate_stored_plan
 
 GRACE = 2.0
@@ -43,27 +44,27 @@ def signal_group(pgid, number):
         pass
 
 
-def reap_group(process, grace):
+def reap_group(process, grace, deadline=None):
     pgid = process.pid
     if process.poll() is None or group_alive(pgid):
         signal_group(pgid, signal.SIGTERM)
-        deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and (process.poll() is None or group_alive(pgid)):
+        stop_deadline = min(time.monotonic() + grace, deadline) if deadline is not None else time.monotonic() + grace
+        while time.monotonic() < stop_deadline and (process.poll() is None or group_alive(pgid)):
             time.sleep(0.01)
         if process.poll() is None or group_alive(pgid):
             signal_group(pgid, signal.SIGKILL)
-    deadline = time.monotonic() + REAP
+    reap_deadline = min(time.monotonic() + REAP, deadline) if deadline is not None else time.monotonic() + REAP
     try:
-        process.wait(timeout=max(0, deadline - time.monotonic()))
+        process.wait(timeout=max(0, reap_deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         return False
-    while group_alive(pgid) and time.monotonic() < deadline:
+    while group_alive(pgid) and time.monotonic() < reap_deadline:
         signal_group(pgid, signal.SIGKILL)
         time.sleep(0.01)
     return not group_alive(pgid)
 
 
-def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE, interrupt=None, cancel_check=None, on_start=None):
+def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE, interrupt=None, cancel_check=None, on_start=None, attempt_deadline=None):
     """Run a cooperative project-port process with bounded output and reaping.
 
     Pipes are drained with nonblocking selector I/O so an over-producing child
@@ -141,7 +142,7 @@ def supervise_port(argv, cwd, env, timeout, output_limit=1_048_576, grace=GRACE,
     finally:
         if process is not None:
             try:
-                reaped = reap_group(process, grace)
+                reaped = reap_group(process, grace, attempt_deadline)
                 # Drain available bytes without waiting for an escaped descendant.
                 if selector is not None:
                     drain_deadline = time.monotonic() + 0.25
@@ -286,6 +287,13 @@ def release_process_leases(ctx, leases):
     return released
 
 
+def bounded_diagnostic(value, limit=4096):
+    """Return at most ``limit`` UTF-8 bytes of caller diagnostic text."""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.encode("utf-8", "replace")[:limit].decode("utf-8", "replace")
+
+
 def disk_usage(root):
     total = 0
     for directory, _, files in os.walk(root):
@@ -324,7 +332,7 @@ def collect(ctx, run_id, check, worktree, required):
 
 
 class Run:
-    def __init__(self, ctx, plan_row, run_id, owner, timeout, grace, interrupt):
+    def __init__(self, ctx, plan_row, run_id, owner, timeout, grace, interrupt, run_lease=None):
         self.ctx, self.plan_row, self.run_id, self.owner = ctx, plan_row, run_id, owner
         self.record = json.loads(plan_row["record"])
         self.policy = json.loads(plan_row["policy"])
@@ -337,6 +345,125 @@ class Run:
         self.cancel_reason = None
         self.port_artifacts = None
         self.port_unreaped = False
+        self.retry_policy = self.policy.get("retry")
+        self.retry_contract = (
+            self.record.get("retry_contract")
+            if self.retry_policy is not None else None
+        )
+        self.run_lease = run_lease
+        self.active_leases = None
+        self.process_lease_lost = False
+
+    def live_lease(self, lease):
+        if lease is None or lease.get("expires", 0) <= self.ctx.store.clock():
+            return False
+        row = self.ctx.store.connection.execute(
+            "SELECT owner,token,expires FROM leases WHERE resource=?", (lease["resource"],),
+        ).fetchone()
+        return row is not None and row["owner"] == lease["owner"] and row["token"] == lease["token"] and row["expires"] > self.ctx.store.clock()
+
+    def retry_fences_live(self):
+        if self.retry_policy is None:
+            return True
+        return self.live_lease(self.run_lease) and not self.process_lease_lost and all(self.live_lease(lease) for lease in (self.active_leases or []))
+
+    def fenced_deadline(self, deadline, leases=()):
+        """Cap one subject's monotonic budget at its original live lease fences."""
+        now = time.monotonic()
+        wall_now = self.ctx.store.clock()
+        active = [self.run_lease, *(leases or self.active_leases or [])]
+        for lease in active:
+            if lease is not None:
+                remaining = max(0.0, lease.get("expires", 0) - wall_now)
+                deadline = min(deadline, now + remaining)
+        return deadline
+
+    def attempt_context(self, subject, ordinal):
+        value = {
+            "schema": 1, "kind": "starlings-run-attempt-start",
+            "run_id": self.run_id, "plan_id": self.record["id"],
+            "candidate_id": self.record["candidate_id"],
+            "candidate_fingerprint": self.record["candidate_id"].removeprefix("candidate:"),
+            "policy_digest": self.record["policy_digest"],
+            "subject_id": subject, "ordinal": ordinal,
+            "candidate_commit": self.candidate["commit"],
+            "candidate_base": self.candidate.get("base") or self.candidate["commit"],
+        }
+        if subject == "@check-port-run":
+            value["check_port_run"] = self.record["check_port_run"]
+        return value
+
+    def begin_attempt(self, subject, ordinal):
+        if not self.retry_fences_live():
+            raise Failure("stale", "attempt-fence", "run or process-slot lease is no longer live")
+        context = self.attempt_context(subject, ordinal)
+        payload = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        previous = self.ctx.store.connection.execute(
+            "SELECT ordinal FROM run_attempt_starts WHERE run_id=? AND subject_id=? ORDER BY ordinal",
+            (self.run_id, subject),
+        ).fetchall()
+        if [row["ordinal"] for row in previous] != list(range(1, ordinal)):
+            raise Failure("invalid", "attempt-chain", "attempt sequence is incomplete; uncertain attempts are never replayed")
+        if ordinal > 1:
+            prior = self.ctx.store.connection.execute(
+                "SELECT outcome_json FROM run_attempt_outcomes WHERE run_id=? AND subject_id=? AND ordinal=?",
+                (self.run_id, subject, ordinal - 1),
+            ).fetchone()
+            if prior is None:
+                raise Failure("invalid", "attempt-chain", "prior attempt has no finalized outcome; it is never replayed")
+            outcome = json.loads(prior["outcome_json"])
+            if (outcome.get("status") != "infrastructure_failure"
+                    or outcome.get("failure_class") not in self.retry_policy.get("classes", [])
+                    or outcome.get("cleanup_complete") is not True
+                    or not self.retry_fences_live()):
+                raise Failure("stale", "attempt-fence", "prior attempt is terminal, unreaped or outside its live run/slot lease")
+        with self.ctx.store.transaction() as tx:
+            tx.execute(
+                "INSERT INTO run_attempt_starts(run_id,subject_id,ordinal,context_json,context_sha256,started) VALUES (?,?,?,?,?,?)",
+                (self.run_id, subject, ordinal, payload, hashlib.sha256(payload.encode("ascii")).hexdigest(), self.ctx.store.clock()),
+            )
+        return context
+
+    def finish_attempt(self, subject, ordinal, start, outcome):
+        record = {
+            "schema": 1, "kind": "starlings-run-attempt-outcome",
+            "run_id": self.run_id, "subject_id": subject, "ordinal": ordinal,
+            **outcome,
+        }
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        with self.ctx.store.transaction() as tx:
+            tx.execute(
+                "INSERT INTO run_attempt_outcomes(run_id,subject_id,ordinal,outcome_json,outcome_sha256,finished) VALUES (?,?,?,?,?,?)",
+                (self.run_id, subject, ordinal, payload, hashlib.sha256(payload.encode("ascii")).hexdigest(), self.ctx.store.clock()),
+            )
+        return record
+
+    def finalize_attempt_chain(self, subject):
+        rows = self.ctx.store.connection.execute(
+            "SELECT s.*,o.outcome_json,o.outcome_sha256 FROM run_attempt_starts s LEFT JOIN run_attempt_outcomes o USING(run_id,subject_id,ordinal) WHERE s.run_id=? AND s.subject_id=? ORDER BY s.ordinal",
+            (self.run_id, subject),
+        ).fetchall()
+        if not rows or any(row["outcome_json"] is None for row in rows):
+            raise Failure("failed", "attempt-chain", "attempt chain is incomplete; no result can be signed")
+        attempts = []
+        previous = "0" * 64
+        for row in rows:
+            start_sha = row["context_sha256"]
+            expected_start = hashlib.sha256(row["context_json"].encode("ascii")).hexdigest()
+            if start_sha != expected_start or hashlib.sha256(row["outcome_json"].encode("ascii")).hexdigest() != row["outcome_sha256"]:
+                raise Failure("invalid", "attempt-chain", "durable attempt record digest mismatch")
+            link = hashlib.sha256((previous + start_sha + row["outcome_sha256"]).encode("ascii")).hexdigest()
+            attempts.append({"ordinal": row["ordinal"], "start": json.loads(row["context_json"]), "start_sha256": start_sha,
+                             "outcome": json.loads(row["outcome_json"]), "outcome_sha256": row["outcome_sha256"], "chain_sha256": link})
+            previous = link
+        path_key = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:24]
+        relative = f"logs/{self.run_id}/retry-attempts/{path_key}.json"
+        destination = private_dir(self.ctx.root, "logs", self.run_id, "retry-attempts") / f"{path_key}.json"
+        payload = {"schema": 1, "kind": "starlings-retry-attempt-chain", "registry_sha256": retries.contract_digest(),
+                   "subject_id": subject, "attempts": attempts, "chain_sha256": previous}
+        with os.fdopen(create_private(destination), "w", encoding="ascii") as stream:
+            stream.write(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+        return relative
 
     def cancelled(self):
         if self.cancel_reason:
@@ -355,10 +482,13 @@ class Run:
     def groups(self, check):
         return process_resource_groups(self.policy, [check], self.guest)
 
-    def admit(self, check):
+    def admit(self, check, deadline=None):
         seconds = min(86400, self.timeout + int(self.grace) + 300)
         waited = False
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                self.cancel_reason = "timeout"
+                return None, waited
             leases = self.ctx.store.acquire_set(self.groups(check), self.run_id, seconds)
             if leases is not None:
                 self.ctx.hook("admitted", {"run": self.run_id, "check": check, "resources": [lease["resource"] for lease in leases]})
@@ -386,6 +516,43 @@ class Run:
         return manifest
 
     def execute_port(self):
+        retry = self.retry_policy
+        if retry is None:
+            return self.execute_port_attempt()
+        max_attempts = retry["max_attempts"] if retry else 1
+        deadline = self.fenced_deadline(time.monotonic() + self.timeout)
+        self.port_retry_deadline = deadline
+        final = None
+        for ordinal in range(1, max_attempts + 1):
+            deadline = min(deadline, self.port_retry_deadline)
+            if ordinal > 1 and (time.monotonic() >= deadline or not self.retry_fences_live()):
+                break
+            start = self.begin_attempt("@check-port-run", ordinal)
+            final = self.execute_port_attempt(ordinal, deadline)
+            failure_class = final.get("failure_class")
+            retry_classes = final.get("failure_classes") or ([failure_class] if failure_class else [])
+            diagnostics = bounded_diagnostic(final.get("diagnostics", ""))
+            self.finish_attempt("@check-port-run", ordinal, start, {
+                "status": final["status"], "failure_class": failure_class,
+                "failure_classes": retry_classes,
+                "origin": "project_claim" if failure_class == "dependency_unavailable" else "caller_observed" if failure_class else None,
+                "exit_code": final.get("exit_code"), "response_sha256": final.get("response_sha256"),
+                "diagnostics": diagnostics,
+                "diagnostics_sha256": hashlib.sha256(diagnostics.encode("utf-8", "replace")).hexdigest(),
+                "cleanup_complete": final.get("cleanup_complete") is True,
+            })
+            retryable = bool(retry) and final["status"] == "infrastructure_failure" and bool(retry_classes) and set(retry_classes) <= set(retry["classes"])
+            if not retryable or ordinal == max_attempts:
+                break
+            if self.cancelled():
+                break
+        chain = self.finalize_attempt_chain("@check-port-run")
+        self.port_artifacts = self.port_artifacts or {}
+        self.port_artifacts[chain] = None
+        final["attempt_chain"] = chain
+        return final
+
+    def execute_port_attempt(self, ordinal=None, attempt_deadline=None):
         """Execute and validate the exact stored head-plan check-port run."""
         context = self.record["check_port_run"]
         head_plan = context["head_plan"]
@@ -399,7 +566,10 @@ class Run:
         worktree = private_dir(self.ctx.root, "worktrees", "runs", self.run_id) / ("port-" + secrets.token_hex(8))
         job = Path(tempfile.mkdtemp(prefix="starlings-port-job-"))
         log_dir = private_dir(self.ctx.root, "logs", self.run_id)
-        stdout_path, stderr_path = log_dir / "check-port.stdout", log_dir / "check-port.stderr"
+        stem = "check-port" if ordinal is None else f"retry-attempts/check-port-{ordinal:04d}"
+        if ordinal is not None:
+            (log_dir / "retry-attempts").mkdir(mode=0o700, exist_ok=True)
+        stdout_path, stderr_path = log_dir / f"{stem}.stdout", log_dir / f"{stem}.stderr"
         metadata_path = log_dir / "check-port.accepted.json"
         name = f"starlings-{self.run_id.removeprefix('run-')}-check-port"
         leases = None
@@ -412,25 +582,32 @@ class Run:
                 gitops.git(self.mirror, "worktree", "add", "--quiet", "--detach", str(worktree), context["head"])
                 worktree_added = True
             except (OSError, gitops.GitError) as exc:
-                return {"status": "infrastructure_failure", "reason": f"could not prepare the exact check-port head checkout: {exc}"}
+                return {"status": "infrastructure_failure", "failure_class": "runner_start_error", "reason": f"could not prepare the exact check-port head checkout: {exc}", "diagnostics": str(exc), "cleanup_complete": True}
             groups = process_resource_groups(self.policy, self.record["checks"], self.guest)
             seconds = min(86400, self.timeout + int(self.grace) + 300)
             waited = False
             while leases is None:
+                if attempt_deadline is not None and time.monotonic() >= attempt_deadline:
+                    return {"status": "infrastructure_failure", "reason": "check-port retry budget expired during admission", "diagnostics": "", "cleanup_complete": True}
                 leases = self.ctx.store.acquire_set(groups, self.run_id, seconds)
                 if leases is not None:
+                    self.process_lease_lost = False
+                    self.active_leases = leases
+                    if attempt_deadline is not None:
+                        self.port_retry_deadline = min(self.port_retry_deadline, self.fenced_deadline(attempt_deadline, leases))
+                        attempt_deadline = self.port_retry_deadline
                     self.ctx.hook("admitted", {"run": self.run_id, "check": process_key, "resources": [lease["resource"] for lease in leases]})
                     break
                 if not waited:
                     waited = True
                     self.ctx.hook("admission-wait", {"run": self.run_id, "check": process_key})
                 if self.cancelled():
-                    return {"status": "cancelled", "reason": self.cancel_reason}
+                    return {"status": "cancelled", "reason": self.cancel_reason, "cleanup_complete": True}
                 time.sleep(POLL)
             argv = [*self.policy["port"]["argv"], *args]
             if self.guest:
                 if "," in str(worktree):
-                    return {"status": "guest-unavailable", "reason": "check-port checkout path cannot be bind-mounted"}
+                    return {"status": "guest-unavailable", "reason": "check-port checkout path cannot be bind-mounted", "cleanup_complete": True}
                 memory = max(6, self.limits["memory_mib"] // max(1, self.limits["max_guests"]))
                 argv = [
                     docker_binary() or "docker", "run", "--rm", "--pull", "never",
@@ -444,10 +621,15 @@ class Run:
             def started(child):
                 self.record_process(process_key, child, job, worktree)
                 self.ctx.hook("process-started", {"run": self.run_id, "check": process_key, "pid": child.pid, "worktree": str(worktree)})
+            remaining = self.timeout if attempt_deadline is None else max(0, attempt_deadline - time.monotonic())
+            cleanup_reserve = 0 if attempt_deadline is None else min(self.grace + REAP, remaining * 0.25)
+            process_timeout = max(0, remaining - cleanup_reserve)
+            if process_timeout <= 0:
+                return {"status": "infrastructure_failure", "reason": "check-port retry budget expired before process start", "diagnostics": "", "cleanup_complete": True}
             process = supervise_port(
-                argv, worktree, env, self.timeout, output_limit=check_adapter.MAX_BYTES,
+                argv, worktree, env, process_timeout, output_limit=check_adapter.MAX_BYTES,
                 grace=self.grace, interrupt=self.interrupt, cancel_check=self.cancelled,
-                on_start=started,
+                on_start=started, attempt_deadline=attempt_deadline,
             )
             reaped = process["process_group_reaped"]
             if self.guest:
@@ -458,47 +640,74 @@ class Run:
                 reaped = reaped and removed
             if not reaped:
                 self.port_unreaped = True
-                return {"status": "unreaped", "reason": "check-port process group cleanup could not be confirmed"}
+                return {"status": "unreaped", "reason": "check-port process group cleanup could not be confirmed", "diagnostics": process["stderr"].decode("utf-8", "replace"), "cleanup_complete": False}
             with self.ctx.store.transaction() as c:
                 c.execute("DELETE FROM run_processes WHERE run_id = ? AND check_id = ?", (self.run_id, process_key))
             if process["cancelled"]:
                 self.cancelled()
-                return {"status": "cancelled", "reason": self.cancel_reason or "cancelled"}
+                return {"status": "cancelled", "reason": self.cancel_reason or "cancelled", "cleanup_complete": True}
+            for path, content in ((stdout_path, process["stdout"]), (stderr_path, process["stderr"])):
+                with os.fdopen(create_private(path), "wb") as stream:
+                    stream.write(content)
+            if self.retry_policy:
+                self.port_artifacts = self.port_artifacts or {}
+                self.port_artifacts[f"logs/{self.run_id}/{stem}.stdout"] = None
+                self.port_artifacts[f"logs/{self.run_id}/{stem}.stderr"] = None
             if process["timed_out"]:
-                return {"status": "infrastructure_failure", "reason": "check-port run timed out"}
-            if process["start_error"] is not None or process["supervisor_error"] is not None or process["exit_code"] is None:
-                return {"status": "infrastructure_failure", "reason": process["start_error"] or process["supervisor_error"] or "check-port process did not exit"}
+                return {"status": "infrastructure_failure", "reason": "check-port run timed out", "response_sha256": hashlib.sha256(process["stdout"]).hexdigest(), "diagnostics": process["stderr"].decode("utf-8", "replace"), "cleanup_complete": True}
+            if process["start_error"] is not None:
+                return {"status": "infrastructure_failure", "failure_class": "runner_start_error", "reason": process["start_error"], "response_sha256": hashlib.sha256(process["stdout"]).hexdigest(), "diagnostics": process["stderr"].decode("utf-8", "replace"), "cleanup_complete": True}
+            if process["supervisor_error"] is not None or process["exit_code"] is None:
+                return {"status": "infrastructure_failure", "failure_class": "runner_supervision_error", "reason": process["supervisor_error"] or "check-port process did not exit", "response_sha256": hashlib.sha256(process["stdout"]).hexdigest(), "diagnostics": process["stderr"].decode("utf-8", "replace"), "cleanup_complete": True}
             if process["output_limit_reached"]:
-                return {"status": "protocol_error", "reason": "check-port stdout or stderr exceeded the 1 MiB stream bound"}
+                return {"status": "protocol_error", "reason": "check-port stdout or stderr exceeded the 1 MiB stream bound", "response_sha256": hashlib.sha256(process["stdout"]).hexdigest(), "cleanup_complete": True}
             if process["exit_code"] == 3:
-                return {"status": "protocol_error", "reason": "check-port run exited with protocol-error status 3"}
+                return {"status": "protocol_error", "reason": "check-port run exited with protocol-error status 3", "response_sha256": hashlib.sha256(process["stdout"]).hexdigest(), "cleanup_complete": True}
             try:
                 evidence = check_adapter.parse_response(process["stdout"])
                 check_adapter.validate_run_exit(process["exit_code"], evidence, head_plan, context["count_ids"])
             except check_adapter.ContractError as exc:
-                return {"status": "protocol_error", "reason": f"check-port run response was rejected: {exc}"}
-            for path, content in ((stdout_path, process["stdout"]), (stderr_path, process["stderr"])):
-                with os.fdopen(create_private(path), "wb") as stream:
-                    stream.write(content)
+                return {"status": "protocol_error", "reason": f"check-port run response was rejected: {exc}", "diagnostics": process["stderr"].decode("utf-8", "replace"), "cleanup_complete": True}
+            retry_classes = retries.run_extension(evidence, self.retry_policy, head_plan, context["count_ids"]) if self.retry_policy else {}
+            response_sha = hashlib.sha256(process["stdout"]).hexdigest()
+            should_retry = bool(self.retry_policy) and evidence["status"] == "infrastructure_failure" and bool(retry_classes) and set(retry_classes.values()) <= set(self.retry_policy["classes"]) and ordinal < self.retry_policy["max_attempts"]
+            if should_retry:
+                return {"status": evidence["status"], "reason": evidence.get("reason"), "response_sha256": response_sha,
+                        "failure_class": next(iter(retry_classes.values()), None), "failure_classes": list(retry_classes.values()),
+                        "diagnostics": process["stderr"].decode("utf-8", "replace"), "exit_code": process["exit_code"], "checks": len(evidence["checks"]), "cleanup_complete": True}
+            if self.retry_policy:
+                for path, content in ((log_dir / "check-port.stdout", process["stdout"]), (log_dir / "check-port.stderr", process["stderr"])):
+                    with os.fdopen(create_private(path), "wb") as stream:
+                        stream.write(content)
+                self.port_artifacts = self.port_artifacts or {}
+                self.port_artifacts[f"logs/{self.run_id}/{stem}.stdout"] = None
+                self.port_artifacts[f"logs/{self.run_id}/{stem}.stderr"] = None
             metadata = {
-                "schema": 1,
+                "schema": 2 if self.retry_policy else 1,
                 "kind": "starlings-check-port-accepted-run",
                 "exit_code": process["exit_code"],
-                "stdout_sha256": hashlib.sha256(process["stdout"]).hexdigest(),
+                "stdout_sha256": response_sha,
             }
+            if self.retry_policy:
+                metadata["failure_classes"] = retry_classes
             with os.fdopen(create_private(metadata_path), "w", encoding="ascii") as stream:
                 stream.write(json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
             self.port_artifacts = {
                 f"logs/{self.run_id}/check-port.stdout": None,
                 f"logs/{self.run_id}/check-port.accepted.json": None,
-            }
-            return {"status": evidence["status"], "reason": evidence.get("reason"), "stdout_sha256": metadata["stdout_sha256"], "checks": len(evidence["checks"])}
+            } | (self.port_artifacts or {})
+            return {"status": evidence["status"], "reason": evidence.get("reason"), "stdout_sha256": response_sha,
+                    "response_sha256": response_sha, "failure_class": next(iter(retry_classes.values()), None), "failure_classes": list(retry_classes.values()),
+                    "diagnostics": process["stderr"].decode("utf-8", "replace"), "exit_code": process["exit_code"], "checks": len(evidence["checks"]), "cleanup_complete": True}
         finally:
             if process is not None and reaped:
                 with self.ctx.store.transaction() as c:
                     c.execute("DELETE FROM run_processes WHERE run_id = ? AND check_id = ?", (self.run_id, process_key))
             if leases is not None and reaped:
-                self.release(leases)
+                if not self.release(leases):
+                    self.process_lease_lost = True
+            if leases is not None:
+                self.active_leases = None
             if worktree_added and reaped:
                 try:
                     gitops.git(self.mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
@@ -519,17 +728,21 @@ class Run:
         candidate = {key: self.candidate.get(key) for key in ("id", "commit", "tree", "parents", "target")}
         return {"schema": 1, "kind": "check-context", "plan_id": plan_id, "run_id": self.run_id, "check": check, "gate": self.record["gate"], "batch": self.plan_row["batch"], **self.values(), "candidate": candidate, "approvals": approvals}
 
-    def execute(self, check, position):
+    def execute(self, check, position, attempt=None, finalize=True, attempt_deadline=None):
         template = list(self.policy["checks"][check])
-        worktree = private_dir(self.ctx.root, "worktrees", "runs", self.run_id) / check
+        worktree = private_dir(self.ctx.root, "worktrees", "runs", self.run_id) / (check if attempt is None else f"{check}-attempt-{attempt:04d}")
         gitops.git(self.mirror, "worktree", "add", "--quiet", "--detach", str(worktree), self.candidate["commit"])
         job = Path(tempfile.mkdtemp(prefix="starlings-job-"))
         logs = private_dir(self.ctx.root, "logs", self.run_id)
-        out_path, err_path = logs / f"{check}.out", logs / f"{check}.err"
+        if attempt is None:
+            out_path, err_path = logs / f"{check}.out", logs / f"{check}.err"
+        else:
+            attempt_logs = private_dir(self.ctx.root, "logs", self.run_id, "retry-attempts")
+            out_path, err_path = attempt_logs / f"{check}-{attempt:04d}.out", attempt_logs / f"{check}-{attempt:04d}.err"
         values = self.values()
         context_path = None
         if any("{context}" in arg for arg in template):
-            context_path = logs / f"{check}.context.json"
+            context_path = logs / (f"{check}.context.json" if attempt is None else f"retry-attempts/{check}-{attempt:04d}.context.json")
             content = json.dumps(self.context(check), sort_keys=True, indent=2) + "\n"
             for target in (context_path, *(() if self.guest else (job / "starlings-context.json",))):
                 with os.fdopen(create_private(target), "w", encoding="utf-8") as stream:
@@ -555,39 +768,55 @@ class Run:
             env = candidate_environment(job, settings)
             metrics.update({"home": settings.get("home", "isolated"), "env_passed": [name for name in settings.get("pass", []) if name in env], "env_missing": [name for name in settings.get("pass", []) if name not in env]})
         status, code, reaped = "passed", 0, True
+        failure_class = None
         started = time.monotonic()
+        cleanup_reserve = 0 if attempt_deadline is None else min(self.grace + REAP, max(0, attempt_deadline - started) * 0.25)
+        exec_deadline = attempt_deadline - cleanup_reserve if attempt_deadline is not None else started + self.timeout
+        if attempt_deadline is not None and exec_deadline <= started:
+            shutil.rmtree(job, ignore_errors=True)
+            gitops.git(self.mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
+            return {"check": check, "status": "infrastructure_failure", "exit_code": -1,
+                    "files": {}, "metrics": {"timeout_seconds": self.timeout}, "failure_class": None}, True
         with os.fdopen(create_private(out_path), "wb") as out, os.fdopen(create_private(err_path), "wb") as err:
             try:
                 process = subprocess.Popen(argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True, close_fds=True)
             except OSError as exc:
                 err.write(f"starlings: could not start {argv[0]!r}: {exc}\n".encode("utf-8"))
                 process = None
-                status, code = "failed", 127
+                status, code = "runner_start_error", 127
+                failure_class = "runner_start_error"
             if process is not None:
                 self.record_process(check, process, job, worktree)
                 self.ctx.hook("process-started", {"run": self.run_id, "check": check, "pid": process.pid, "worktree": str(worktree)})
-                deadline = started + self.timeout
-                stop = None
-                while True:
-                    try:
-                        code = process.wait(timeout=POLL)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    if time.monotonic() >= deadline:
-                        stop = "timeout"
-                    elif self.cancelled():
-                        stop = self.cancel_reason
-                    if stop:
-                        break
+                stop, supervision_error = None, None
+                try:
+                    while True:
+                        try:
+                            code = process.wait(timeout=POLL)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if time.monotonic() >= exec_deadline:
+                            stop = "timeout"
+                        elif self.cancelled():
+                            stop = self.cancel_reason
+                        if stop:
+                            break
+                except OSError as exc:
+                    supervision_error = str(exc)
                 if self.guest and (stop or process.poll() is None):
                     metrics["container_removed"] = stop_container(name)
-                reaped = reap_group(process, self.grace)
+                reaped = reap_group(process, self.grace, attempt_deadline)
                 if self.guest:
                     metrics.setdefault("container_removed", container_gone(name))
                     reaped = reaped and metrics["container_removed"]
                 code = process.returncode if process.returncode is not None else -9
-                if stop == "timeout":
+                if not reaped:
+                    status = "unreaped"
+                elif supervision_error is not None:
+                    status, failure_class = "runner_supervision_error", "runner_supervision_error"
+                    err.write(f"starlings: process supervision failed: {supervision_error}\n".encode("utf-8", "replace"))
+                elif stop == "timeout":
                     status = "timeout"
                 elif stop:
                     status = "cancelled"
@@ -597,13 +826,19 @@ class Run:
                     err.flush()
                     if "bind source path does not exist" in err_path.read_text(errors="replace"):
                         status = "guest-unavailable"
+        if not reaped:
+            status = "unreaped"
         metrics.update({"duration_seconds": round(time.monotonic() - started, 3), "peak_child_rss_bytes_high_water": peak_rss(), "checkout_disk_bytes": disk_usage(worktree), "process_group_reaped": reaped})
-        files = {f"logs/{self.run_id}/{check}.out": None, f"logs/{self.run_id}/{check}.err": None}
+        files = {
+            str(out_path.relative_to(self.ctx.root)): None,
+            str(err_path.relative_to(self.ctx.root)): None,
+        }
         if context_path is not None:
-            files[f"logs/{self.run_id}/{check}.context.json"] = None
+            files[str(context_path.relative_to(self.ctx.root))] = None
         missing = []
         if status not in ("cancelled", "guest-unavailable"):
-            artifacts, missing = collect(self.ctx, self.run_id, check, worktree, self.policy.get("artifacts", {}).get(check, []))
+            artifact_check = check if attempt is None else f"{check}-attempt-{attempt:04d}"
+            artifacts, missing = collect(self.ctx, self.run_id, artifact_check, worktree, self.policy.get("artifacts", {}).get(check, []))
             files.update(artifacts)
             if missing and status == "passed":
                 status = "missing-artifact"
@@ -614,8 +849,56 @@ class Run:
         removal = gitops.git(self.mirror, "worktree", "remove", "--force", str(worktree), ok=(0, 128))
         metrics["worktree_removed"] = removal.returncode == 0
         shutil.rmtree(job, ignore_errors=True)
-        self.record_evidence(check, position, evidence, status, manifest, metrics, reaped)
-        return {"check": check, "status": status, "exit_code": evidence.exit_code, "evidence_id": evidence.id, "files": manifest, "metrics": metrics}, reaped
+        metrics["failure_class"] = failure_class
+        if finalize:
+            self.record_evidence(check, position, evidence, status, manifest, metrics, reaped)
+        return {"check": check, "status": status, "exit_code": evidence.exit_code, "evidence_id": evidence.id, "files": manifest, "metrics": metrics, "failure_class": failure_class}, reaped
+
+    def execute_with_retries(self, check, position, deadline=None):
+        retry = self.retry_policy
+        if retry is None:
+            return self.execute(check, position)
+        max_attempts = retry["max_attempts"] if retry else 1
+        deadline = self.fenced_deadline(deadline or time.monotonic() + self.timeout)
+        all_files = {}
+        final = None
+        reaped = True
+        for ordinal in range(1, max_attempts + 1):
+            if ordinal > 1 and (time.monotonic() >= deadline or not self.retry_fences_live()):
+                break
+            start = self.begin_attempt(check, ordinal)
+            deadline = self.fenced_deadline(deadline)
+            final, reaped = self.execute(check, position, ordinal, finalize=False, attempt_deadline=deadline)
+            files = final.get("files", {})
+            all_files.update(files)
+            failure_class = final.get("failure_class")
+            stdout_path = f"logs/{self.run_id}/retry-attempts/{check}-{ordinal:04d}.out"
+            stderr_path = f"logs/{self.run_id}/retry-attempts/{check}-{ordinal:04d}.err"
+            diagnostics = ""
+            diagnostic_file = safe_file(self.ctx.root, stderr_path)
+            if diagnostic_file is not None:
+                with diagnostic_file.open("rb") as stream:
+                    diagnostics = bounded_diagnostic(stream.read(4096).decode("utf-8", "replace"))
+            self.finish_attempt(check, ordinal, start, {
+                "status": "infrastructure_failure" if failure_class else final["status"], "failure_class": failure_class,
+                "origin": "caller_observed" if failure_class else None,
+                "exit_code": final.get("exit_code"),
+                "response_sha256": files.get(stdout_path),
+                "diagnostics": diagnostics,
+                "diagnostics_sha256": hashlib.sha256(diagnostics.encode("utf-8")).hexdigest(),
+                "cleanup_complete": reaped,
+            })
+            if final.get("failure_class") not in retry["classes"] or not reaped or ordinal == max_attempts:
+                break
+            if self.cancelled():
+                break
+        chain = self.finalize_attempt_chain(check)
+        all_files[chain] = file_digest(self.ctx.root / chain)
+        manifest = all_files
+        evidence = Evidence(self.record["id"], check, final["exit_code"], request_digest(manifest))
+        final.update({"files": manifest, "evidence_id": evidence.id})
+        self.record_evidence(check, position, evidence, final["status"], manifest, final.get("metrics", {}), reaped)
+        return final, reaped
 
     def collect_hosted(self, check, artifacts):
         files = {}
@@ -713,7 +996,7 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         plan_model, candidate_record, policy, context_valid = validate_stored_plan(plan_row)
     except (KeyError, TypeError, ValueError) as exc:
         raise Failure("invalid", "invalid", f"stored plan record is invalid: {exc}") from exc
-    if policy.get("port") is not None and plan_model.schema != 3:
+    if policy.get("port") is not None and plan_model.schema not in (3, 5):
         raise Failure("stale", "stale-plan", f"plan {plan_id} predates bound check-port run evidence; replan before running")
     if policy.get("port") is not None and not context_valid:
         raise Failure("invalid", "invalid", "stored check-port run context is not bound to the trusted candidate and policy")
@@ -742,7 +1025,8 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     if not signer.present(ctx.root):
         raise Failure("blocked", "no-signer", "no verifier signer in the state directory; run starlings signer init before running")
     try:
-        lease = ctx.store.acquire(f"run:{plan_id}", owner, min(86400, timeout * len(record["checks"]) + 900))
+        port_count = 1 if record.get("schema") in (3, 5) else 0
+        lease = ctx.store.acquire(f"run:{plan_id}", owner, min(86400, timeout * (len(record["checks"]) + port_count) + 900))
     except LeaseHeld as exc:
         raise Failure("blocked", "lease-held", f"plan {plan_id} is already running: {exc}") from exc
     try:
@@ -774,11 +1058,11 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         with ctx.store.transaction() as tx:
             tx.execute("INSERT INTO runs(id, plan_id, owner, state, started) VALUES (?, ?, ?, 'running', ?)", (run_id, plan_id, owner, ctx.store.clock()))
         ctx.hook("run-started", {"run": run_id, "plan": plan_id})
-        job = Run(ctx, plan_row, run_id, owner, timeout, grace, interrupt)
+        job = Run(ctx, plan_row, run_id, owner, timeout, grace, interrupt, lease)
         results, leaked = [], []
         result = {"plan_id": plan_id, "run_id": run_id, "reused": False, "gate": record["gate"], "selection": record["selection"], "environment": record["environment"], "checks": results, "logs": str(ctx.root / "logs" / run_id), "artifacts": str(ctx.root / "artifacts" / run_id), "admission": "wait", "guest_docker_version": guest_version}
         try:
-            port_result = job.execute_port() if record.get("schema") == 3 else None
+            port_result = job.execute_port() if record.get("schema") in (3, 5) else None
             if port_result is not None:
                 result["check_port"] = {key: value for key, value in port_result.items() if key != "response"}
                 if port_result["status"] == "unreaped":
@@ -791,17 +1075,23 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
                     break
                 if job.cancelled():
                     break
-                leases, waited = job.admit(check)
+                subject_deadline = job.fenced_deadline(time.monotonic() + timeout) if job.retry_policy is not None else None
+                leases, waited = job.admit(check, subject_deadline)
                 if leases is None:
                     break
+                job.active_leases = leases
+                if job.retry_policy is not None:
+                    subject_deadline = job.fenced_deadline(subject_deadline, leases)
                 reaped = False
                 try:
-                    outcome, reaped = job.execute_hosted(check, position, binding, event) if hosted else job.execute(check, position)
+                    outcome, reaped = job.execute_hosted(check, position, binding, event) if hosted else job.execute_with_retries(check, position, subject_deadline)
                     outcome["admission_waited"] = waited
                     results.append(outcome)
                 finally:
+                    job.active_leases = None
                     if reaped:
-                        job.release(leases)
+                        if not job.release(leases):
+                            job.process_lease_lost = True
                     else:
                         leaked.append(check)
                 if outcome["status"] in ("cancelled", "guest-unavailable", "host-pending"):
@@ -830,6 +1120,13 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         if port_result is not None and port_result["status"] in ("infrastructure_failure", "guest-unavailable"):
             finish(ctx, run_id, "failed", "check-port infrastructure failure")
             raise Failure("failed", "check-port-infrastructure", f"{port_result['reason']}; no receipt was signed", result)
+        infra = [item for item in results if item.get("failure_class")]
+        if infra:
+            finish(ctx, run_id, "failed", "runner infrastructure failure")
+            raise Failure("failed", "runner-infrastructure", f"check {infra[0]['check']} ended with caller-observed infrastructure failure {infra[0]['failure_class']}; no receipt was signed", result)
+        if job.retry_policy is not None and not job.retry_fences_live():
+            finish(ctx, run_id, "failed", "retry run or process-slot lease expired")
+            raise Failure("stale", "attempt-fence", "the original run or process-slot lease expired before receipt issue; no receipt was signed", result)
         candidate = candidate_record
         outcome = "passed" if all(item["status"] == "passed" for item in results) and (port_result is None or port_result["status"] == "passed") else "failed"
         receipt = Receipt(candidate["id"], plan_id, candidate["target"], candidate["base"], candidate["commit"], candidate["tree"], record["policy_digest"], outcome, tuple(item["evidence_id"] for item in results), tuple((path, value) for item in results for path, value in item["files"].items()), {"version": __version__, "fingerprint": signer.fingerprint(ctx.root)}, record["executor"], record["environment"], toolchain(image), ctx.store.clock())
@@ -840,13 +1137,15 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
                 stream.write(content)
         try:
             with ctx.store.transaction() as tx:
+                if job.retry_policy is not None and not job.live_lease(lease):
+                    raise Failure("stale", "attempt-fence", "the original run lease expired before receipt issue")
                 weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row, ctx.store.clock())
                 if not weakening_ok:
                     raise Failure("blocked", "test-weakening-approval", "the test-weakening approval expired or was revoked before receipt issue", {"plan_id": plan_id, "test_weakening": weakening})
                 tx.execute("INSERT INTO receipts(id, run_id, plan_id, authority, outcome, record, signature, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (receipt.id, run_id, plan_id, plan_row["authority"], outcome, receipt.payload().decode("ascii"), signature, receipt.issued_at))
-        except Failure:
+        except Failure as exc:
             shutil.rmtree(directory, ignore_errors=True)
-            finish(ctx, run_id, "failed", "test-weakening approval changed before receipt issue")
+            finish(ctx, run_id, "failed", exc.code)
             raise
         finish(ctx, run_id, "completed", None, receipt.id)
         result.update({"receipt_id": receipt.id, "outcome": outcome, "receipt": receipt.to_dict(), "receipt_path": str(directory / "receipt.json"), "signature_path": str(directory / "receipt.json.sig")})
