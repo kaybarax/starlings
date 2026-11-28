@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import secrets
+from contextvars import ContextVar
 
 from .errors import ApiError, from_stored
 from . import audit
@@ -20,6 +21,12 @@ from . import audit
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_TERMINAL_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
+_dispatch_admission: ContextVar[object | None] = ContextVar("operation_dispatch_admission", default=None)
+
+
+def current_dispatch_admission():
+    """Internal service-to-owner handoff; never serialized or request supplied."""
+    return _dispatch_admission.get()
 
 
 class InvalidOperation(ValueError):
@@ -85,13 +92,16 @@ def snapshot_request(request):
 class OperationManager:
     """Persist handles and make a single compare-and-set owner dispatch."""
 
-    def __init__(self, store, authority_context, dispatcher, audit_evaluator=None):
+    def __init__(self, store, authority_context, dispatcher, audit_evaluator=None,
+                 dispatch_admission=None, dispatch_admission_cleanup=None):
         self.store = store
         self.authority_context = authority_context
         self.dispatcher = dispatcher
         self.audit_evaluator = audit_evaluator
+        self.dispatch_admission = dispatch_admission
+        self.dispatch_admission_cleanup = dispatch_admission_cleanup
 
-    def accept(self, request, validate_new=None, authority_evaluation=None):
+    def accept(self, request, validate_new=None, authority_evaluation=None, acceptance_hook=None):
         detached, digest, request_json = snapshot_request(request)
         key = detached.idempotency_key
         if type(key) is not str or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
@@ -117,6 +127,19 @@ class OperationManager:
                 validation_error = validate_new()
                 if validation_error is not None:
                     return None, validation_error
+            acceptance = acceptance_hook(connection, detached, operation_id, now) if acceptance_hook is not None else None
+            if acceptance is not None and type(acceptance) is not dict:
+                raise InvalidOperation("operation acceptance metadata must be an object")
+            initial_phase = acceptance.get("phase", "accepted") if acceptance else "accepted"
+            initial_progress = [{"phase": "accepted", "at": now}]
+            if acceptance is not None:
+                initial_progress.extend(acceptance.get("progress", []))
+            audit_expected = detached.expected
+            if acceptance is not None and acceptance.get("auditExpected") is not None:
+                audit_expected = {
+                    **detached.expected,
+                    "stagingQueue": acceptance["auditExpected"],
+                }
             connection.execute(
                 "INSERT INTO operations(id, method, principal_id, service_mode, mode_generation, idempotency_key, "
                 "request_digest, request_json, state, phase, progress_json, terminal_json, "
@@ -124,7 +147,7 @@ class OperationManager:
                 (
                     operation_id, detached.method, context.principal_id,
                     context.mode.deployment_mode, context.mode.generation, key, digest, request_json,
-                    "accepted", json.dumps([{"phase": "accepted", "at": now}], separators=(",", ":")),
+                    initial_phase, json.dumps(initial_progress[-32:], separators=(",", ":")),
                     "[]", now, now,
                 ),
             )
@@ -135,7 +158,7 @@ class OperationManager:
                 (authority_evaluation,) if authority_evaluation else (),
             )
             audit.append(self.store, context_value, "intent", connection=connection,
-                         expected=detached.expected, requestDigest=digest,
+                         expected=audit_expected, requestDigest=digest,
                          authority_evaluations=[authority_evaluation] if authority_evaluation else [])
         return operation_id, None
 
@@ -150,6 +173,11 @@ class OperationManager:
                 if not self._in_scope(row):
                     return None
                 if row["state"] != "accepted":
+                    return self._resource(row)
+                # A queued stage is intentionally not client-dispatchable. MS1-11
+                # may add an owner-only readiness drain; reconnect/retry and the
+                # generic operation endpoint must never cross that boundary.
+                if row["phase"] == "release-window-queued":
                     return self._resource(row)
                 accepted_record = connection.execute(
                     "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
@@ -184,6 +212,38 @@ class OperationManager:
                     row["principal_id"], row["service_mode"], row["mode_generation"],
                     self.authority_context.mode.digest, evaluations,
                 )
+                request_value = json.loads(row["request_json"])
+                now = self.store.clock()
+                progress = json.loads(row["progress_json"])
+                dispatch_admission = None
+                if self.dispatch_admission is not None:
+                    decision = self.dispatch_admission(connection, row, request_value, context_value)
+                    if decision and decision.get("queued") is not None:
+                        queued = decision["queued"]
+                        progress.extend(queued.get("progress", []))
+                        queue_expected = queued.get("auditExpected", {})
+                        audit.append(self.store, context_value, "intent", connection=connection,
+                                     expected={**request_value["expected"], "stagingQueue": queue_expected},
+                                     requestDigest=row["request_digest"])
+                        now = self.store.clock()
+                        connection.execute(
+                            "UPDATE operations SET phase = 'release-window-queued', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
+                            (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                        )
+                        return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
+                    if decision and decision.get("terminal") is not None:
+                        outcome = decision["terminal"]
+                        terminal, encoded = _canonical(outcome, MAX_TERMINAL_BYTES)
+                        state = "succeeded" if terminal.get("ok") is True else "failed"
+                        audit.append(self.store, context_value, "outcome", connection=connection, outcome=state)
+                        progress.append({"phase": state, "at": now})
+                        connection.execute(
+                            "UPDATE operations SET state = ?, phase = ?, progress_json = ?, terminal_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
+                            (state, state, json.dumps(progress[-32:], separators=(",", ":")), encoded.decode("ascii"), now, operation_id),
+                        )
+                        return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
+                    if decision is not None:
+                        dispatch_admission = decision.get("admission")
                 now = self.store.clock()
                 progress = json.loads(row["progress_json"])
                 progress.append({"phase": "running", "at": now})
@@ -194,7 +254,6 @@ class OperationManager:
                 if claimed != 1:
                     current = connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
                     return self._resource(current) if current is not None else None
-                request_value = json.loads(row["request_json"])
                 audit.append(self.store, context_value, "dispatch-intent", connection=connection,
                              expected=request_value["expected"], requestDigest=row["request_digest"])
         # The running CAS is committed before crossing the owner boundary. If
@@ -202,13 +261,24 @@ class OperationManager:
         try:
             from .service import Request
 
-            with audit.operation_scope(self.store, context_value):
-                response = self.dispatcher(Request(
-                    request_value["method"], request_value["arguments"], request_value["expected"],
-                    row["idempotency_key"],
-                ))
-                outcome = self._response_value(response)
+            admission_token = _dispatch_admission.set(dispatch_admission)
+            owner_called = False
+            try:
+                with audit.operation_scope(self.store, context_value):
+                    owner_called = True
+                    response = self.dispatcher(Request(
+                        request_value["method"], request_value["arguments"], request_value["expected"],
+                        row["idempotency_key"],
+                    ))
+            finally:
+                _dispatch_admission.reset(admission_token)
+            outcome = self._response_value(response)
         except Exception:
+            if not locals().get("owner_called", False) and self.dispatch_admission_cleanup is not None:
+                try:
+                    self.dispatch_admission_cleanup(dispatch_admission)
+                except Exception:
+                    pass
             return self._park(operation_id, "owner_outcome_uncertain", context_value)
         try:
             outcome, encoded = _canonical(outcome, MAX_TERMINAL_BYTES)
@@ -304,6 +374,25 @@ class OperationManager:
         if type(terminal) is dict and terminal.get("ok") is False:
             terminal = dict(terminal)
             terminal["error"] = from_stored(terminal.get("error")).to_dict()
+        progress = json.loads(row["progress_json"])
+        visible_progress = []
+        for item in progress:
+            item = dict(item)
+            queue = item.get("stageQueue")
+            if type(queue) is dict:
+                snapshot = queue.get("snapshot") if type(queue.get("snapshot")) is dict else {}
+                item["stageQueue"] = {
+                    "releaseWindowId": queue.get("releaseWindowId"),
+                    "activeWindowId": queue.get("activeWindowId"),
+                    "queueOrder": queue.get("queueOrder"),
+                    "snapshotDigest": queue.get("snapshotDigest"),
+                    "disposition": snapshot.get("disposition"),
+                    "batch": (snapshot.get("batch") or {}).get("name") if type(snapshot.get("batch")) is dict else None,
+                    "laneIds": [lane.get("id") for lane in snapshot.get("selectedLanes", []) if type(lane) is dict],
+                    "requesterPrincipalId": queue.get("requesterPrincipalId"),
+                    "stagedBy": queue.get("stagedBy"),
+                }
+            visible_progress.append(item)
         return {
             "id": row["id"],
             "method": row["method"],
@@ -314,7 +403,7 @@ class OperationManager:
             "requestDigest": row["request_digest"],
             "state": state,
             "phase": row["phase"],
-            "progress": json.loads(row["progress_json"]),
+            "progress": visible_progress,
             "terminalOutcome": terminal,
             "evidenceRefs": json.loads(row["evidence_json"]),
             "reconciliationRequired": state in {"running", "parked"},

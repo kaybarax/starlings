@@ -14,13 +14,14 @@ from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, provenance, verifier
+from . import audit, batches, gitops, provenance, staging_queue, verifier
 from .errors import ApiError
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     IdempotencyConflict,
     InvalidOperation,
     OperationManager,
+    current_dispatch_admission,
     snapshot_request,
 )
 from .store import LeaseLost
@@ -167,13 +168,15 @@ class AuthorityService:
         self.operations = OperationManager(
             self.context.store, self.authority_context, self._dispatch,
             self._audit_evaluation,
+            self._admit_operation_dispatch,
+            self._cleanup_dispatch_admission,
         )
 
     @property
     def supported_methods(self):
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
-            "provenance.baseline.set", "history.accept_out_of_band",
+            "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
         })
 
     def capabilities(self):
@@ -185,10 +188,7 @@ class AuthorityService:
             "modeSource": mode.source,
             "capabilityIds": ["authority.service.in_process.v1", "authority.operations.durable.v1"],
             "supportedMethods": sorted(self.supported_methods),
-            "deferredFeatures": [
-                "release_windows",
-                "socket_transport", "mcp_adapter"
-            ],
+            "deferredFeatures": ["socket_transport", "mcp_adapter"],
         }
 
     def _authorize(self, method):
@@ -256,7 +256,7 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "provenance.baseline.set":
             return self.submit(request)
-        if isinstance(request, Request) and request.method == "history.accept_out_of_band":
+        if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
             return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
@@ -285,6 +285,12 @@ class AuthorityService:
             return self._set_baseline(request, authority_result)
         if request.method == "history.accept_out_of_band":
             return self._accept_out_of_band(request, authority_result)
+        if request.method == "candidate.stage":
+            return self._stage_candidate(request)
+        if request.method == "release.enqueue":
+            # This method is a queue-only worker request. All accepted rows are
+            # parked in the durable queue and generic execute cannot dispatch it.
+            return _failure("parked_conflict")
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def accept_operation(self, request: Request) -> Response:
@@ -296,7 +302,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method)
         if denial:
@@ -307,13 +313,13 @@ class AuthorityService:
             return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
         # Shape and trusted-context validation must still hold on a retry. The
         # current ref fence runs only for a key that has not been accepted.
-        validator = (
-            self._validate_baseline_request
-            if request.method == "provenance.baseline.set"
-            else self._validate_trust_request
-            if request.method == "policy.trust"
-            else self._validate_out_of_band_request
-        )
+        validator = {
+            "provenance.baseline.set": self._validate_baseline_request,
+            "policy.trust": self._validate_trust_request,
+            "history.accept_out_of_band": self._validate_out_of_band_request,
+            "candidate.stage": self._validate_candidate_stage_request,
+            "release.enqueue": self._validate_release_enqueue_request,
+        }[request.method]
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
             return shape_error
@@ -323,9 +329,14 @@ class AuthorityService:
                 request,
                 validate_new=lambda: validator(request, require_key=True),
                 authority_evaluation=evaluation,
+                acceptance_hook=lambda connection, detached, opid, created: self._queue_acceptance(
+                    connection, detached, opid, created,
+                ) if detached.method in {"candidate.stage", "release.enqueue"} else None,
             )
-            if validation_error is not None:
+            if operation_id is None and validation_error is not None:
                 return validation_error
+        except staging_queue.QueueRefusal as exc:
+            return _failure(exc.code, details=exc.details)
         except IdempotencyConflict:
             return _failure("idempotency_conflict", "idempotency key is already bound to another request")
         except InvalidOperation as exc:
@@ -355,6 +366,144 @@ class AuthorityService:
         audit.append(self.context.store, audit_context, "intent")
         audit.append(self.context.store, audit_context, "outcome", outcome="denied")
         return operation_id
+
+    def _queue_acceptance(self, connection, request, operation_id, created):
+        if self.authority is None:
+            raise ValueError("stage queue requires an authority bound to the service")
+        authority = str(self.authority)
+        assignment = None
+        if request.method == "release.enqueue":
+            assignment = request.arguments["assignmentId"]
+            task = connection.execute(
+                "SELECT name, lane, owner FROM tasks WHERE batch = ? AND name = ?",
+                (request.arguments["batch"], assignment),
+            ).fetchone()
+            if task is None or task["lane"] != request.arguments["laneId"] or task["owner"] != self.authority_context.principal_id:
+                raise staging_queue.QueueRefusal(details={"reason": "assignment_not_owned_by_authenticated_worker"})
+        return staging_queue.acceptance_metadata(
+            self.context.store, connection, request, operation_id, created, authority,
+            mode_generation=self.authority_context.mode.generation,
+            mode_configuration_digest=self.authority_context.mode.digest,
+            queue_only=request.method == "release.enqueue",
+            requester=self.authority_context.principal_id, assignment=assignment,
+        )
+
+    def _validate_candidate_stage_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request")
+        if set(request.arguments) != {"batch", "laneIds"} or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}:
+            return _failure("invalid_request")
+        batch, lanes = request.arguments["batch"], request.arguments["laneIds"]
+        if (type(batch) is not str or not batch or type(lanes) is not list or not lanes
+                or any(type(lane) is not str or not lane for lane in lanes) or len(set(lanes)) != len(lanes)):
+            return _failure("invalid_request")
+        row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
+        if row is None or self.authority is None or row["authority"] != str(self.authority):
+            return _failure("invalid_request")
+        target = f"refs/heads/{row['staging']}"
+        if row["staging"] == row["release"] or any(
+            self.context.store.connection.execute("SELECT 1 FROM lanes WHERE batch = ? AND name = ?", (batch, lane)).fetchone() is None
+            for lane in lanes
+        ):
+            return _failure("invalid_request")
+        version = request.expected["resourceVersion"]
+        if type(version) is not int or version < 0 or request.expected["expectedRef"] != target:
+            return _failure("invalid_request")
+        if check_head and not staging_queue.validate_expected(self.context.store, str(self.authority), target, request.expected):
+            return _failure("stale_candidate")
+        return None
+
+    def _validate_release_enqueue_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request")
+        if set(request.arguments) != {"batch", "laneId", "assignmentId"} or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}:
+            return _failure("invalid_request")
+        batch, lane, assignment = request.arguments["batch"], request.arguments["laneId"], request.arguments["assignmentId"]
+        if any(type(value) is not str or not value for value in (batch, lane, assignment)):
+            return _failure("invalid_request")
+        row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
+        task = self.context.store.connection.execute("SELECT * FROM tasks WHERE batch = ? AND name = ?", (batch, assignment)).fetchone()
+        if row is None or task is None or self.authority is None or row["authority"] != str(self.authority) or task["lane"] != lane or task["owner"] != self.authority_context.principal_id:
+            return _failure("policy_denied", details={"reason": "assignment_not_owned_by_authenticated_worker"})
+        target = f"refs/heads/{row['staging']}"
+        version = request.expected["resourceVersion"]
+        if type(version) is not int or version < 0 or request.expected["expectedRef"] != target:
+            return _failure("invalid_request")
+        if check_head and not staging_queue.validate_expected(self.context.store, str(self.authority), target, request.expected):
+            return _failure("stale_candidate")
+        return None
+
+    def _admit_operation_dispatch(self, connection, row, request_value, audit_context):
+        if row["method"] != "candidate.stage":
+            return None
+        request = Request(row["method"], request_value["arguments"], request_value["expected"], row["idempotency_key"])
+        validation = self._validate_candidate_stage_request(request)
+        if validation is not None:
+            return {"terminal": OperationManager._response_value(validation)}
+        authority = str(self.authority)
+        metadata = staging_queue.acceptance_metadata(
+            self.context.store, connection, request, row["id"], row["created"], authority,
+            mode_generation=row["mode_generation"],
+            mode_configuration_digest=audit_context.configuration_digest,
+            requester=row["principal_id"],
+        )
+        if metadata["phase"] == "release-window-queued":
+            return {"queued": metadata}
+        batch_row = connection.execute("SELECT staging FROM batches WHERE name = ?", (request.arguments["batch"],)).fetchone()
+        target = f"refs/heads/{batch_row['staging']}"
+        reserved = staging_queue.reserve_stage_lease(
+            connection, self.context.store, authority=authority, target=target,
+            owner=row["id"], seconds=600, principal_id=row["principal_id"],
+            mode_generation=row["mode_generation"],
+            mode_configuration_digest=audit_context.configuration_digest,
+            audit_context=audit_context,
+        )
+        if reserved.get("queue"):
+            queued = staging_queue.acceptance_metadata(
+                self.context.store, connection, request, row["id"], row["created"], authority,
+                mode_generation=row["mode_generation"],
+                mode_configuration_digest=audit_context.configuration_digest,
+                requester=row["principal_id"],
+            )
+            return {"queued": queued}
+        if reserved.get("busy"):
+            return {"terminal": {"ok": False, "error": ServiceError.create("parked_conflict").to_dict()}}
+        return {"admission": reserved["admission"]}
+
+    def _stage_candidate(self, request):
+        current = audit.current()
+        audit_context = current[1] if current is not None and current[0] is self.context.store else None
+        admission = current_dispatch_admission()
+        row = self.context.store.connection.execute("SELECT staging FROM batches WHERE name = ?", (request.arguments["batch"],)).fetchone()
+        if row is None or audit_context is None or self.authority is None:
+            staging_queue.release_unstarted_admission(admission, store=self.context.store)
+            return _failure("parked_conflict")
+        target = f"refs/heads/{row['staging']}"
+        lease = staging_queue.get_admitted_stage_lease(
+            admission, store=self.context.store, authority=str(self.authority),
+            target=target, owner=audit_context.operation_id, audit_context=audit_context,
+        )
+        if lease is None:
+            staging_queue.release_unstarted_admission(admission, store=self.context.store)
+            return _failure("parked_conflict")
+        try:
+            status, result = batches.stage(
+                self.context, request.arguments["batch"], request.arguments["laneIds"],
+                owner=audit_context.operation_id, allow_unprotected=False,
+                _admitted_lease=lease, _expected_head=request.expected["expectedObjectId"],
+            )
+        except batches.Failure as exc:
+            code = "stale_candidate" if exc.status == "stale" else ("invalid_request" if exc.status == "invalid" else "parked_conflict")
+            return _failure(code)
+        finally:
+            # The owner normally releases the lease in its own finally. This
+            # exact-token cleanup also covers failures before its lease guard
+            # (for example hook policy refusal); it cannot delete a replacement.
+            staging_queue.release_unstarted_admission(admission, store=self.context.store)
+        return Response(True, {"status": status, "value": result})
+
+    def _cleanup_dispatch_admission(self, admission):
+        staging_queue.release_unstarted_admission(admission, store=self.context.store)
 
     def submit(self, request: Request) -> Response:
         """Accept and execute one operation while returning its durable handle."""

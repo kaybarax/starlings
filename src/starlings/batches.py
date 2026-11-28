@@ -750,7 +750,8 @@ def apply_resolution(ctx, b, old, tips, names, resolution, review, result):
 
 
 def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
-          allow_unprotected=False, *, _release_permit=None):
+          allow_unprotected=False, *, _release_permit=None, _admitted_lease=None,
+          _expected_head=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
@@ -776,12 +777,32 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     from . import enforcement
     hooks = enforcement.hook_guard(c, str(authority), allow_unprotected)
     try:
-        lease = ctx.store.acquire(
-            f"target:{authority}:{target}", owner, seconds,
-            admission_check=lambda connection: release_windows.require_write_admission(
-                ctx.store, str(authority), _release_permit, connection=connection,
-            ),
-        )
+        if _admitted_lease is not None:
+            current = __import__("starlings.audit", fromlist=["current"]).current()
+            audit_context = current[1] if current is not None and current[0] is ctx.store else None
+            if (_admitted_lease.get("resource") != f"target:{authority}:{target}"
+                    or _admitted_lease.get("owner") != owner or audit_context is None
+                    or audit_context.operation_id != owner):
+                raise Failure("blocked", "lease-held", "the internal stage admission does not match this operation")
+            with ctx.store.transaction() as connection:
+                ctx.store.check(connection, _admitted_lease)
+                release_windows.require_write_admission(
+                    ctx.store, str(authority), _release_permit, connection=connection,
+                )
+                from . import staging_queue
+                staging_queue.require_no_backlog(connection, str(authority))
+            lease = _admitted_lease
+        else:
+            def admit(connection):
+                release_windows.require_write_admission(
+                    ctx.store, str(authority), _release_permit, connection=connection,
+                )
+                from . import staging_queue
+                staging_queue.require_no_backlog(connection, str(authority))
+            lease = ctx.store.acquire(
+                f"target:{authority}:{target}", owner, seconds,
+                admission_check=admit,
+            )
     except LeaseHeld as exc:
         raise Failure("blocked", "lease-held", str(exc)) from exc
     except release_windows.WindowConflict as exc:
@@ -794,6 +815,8 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     result = {"batch": batch, "mode": gate["mode"], "scope": gate["scope"], "target": target, "authority": str(authority), "candidates": [], "lease_taken_over": lease["taken_over"]}
     status = "ok"
     try:
+        if _expected_head is not None and gitops.resolve(authority, target) != _expected_head:
+            raise Failure("stale", "stale", f"{target} moved after the request fence was accepted; nothing was written")
         ctx.hook("target-lease", {"batch": batch, "lanes": lanes})
         from . import promotion
         from .adapters import host as adapters_host

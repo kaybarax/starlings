@@ -218,7 +218,7 @@
       "method": "release.enqueue",
       "authority": "worker",
       "rationale": "A worker may request staging for its assignment; the request is queued and not self-approved.",
-      "requestSchema": "release"
+      "requestSchema": "release_enqueue"
     },
     {
       "method": "release.execute",

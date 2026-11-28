@@ -740,15 +740,30 @@ class Store:
         if not 0 < seconds <= 86400:
             raise ValueError("lease seconds must be between 1 and 86400")
         with self.transaction() as c:
-            now = self.clock()
-            if admission_check is not None:
-                admission_check(c)
-            row = c.execute("SELECT owner, expires FROM leases WHERE resource = ?", (resource,)).fetchone()
-            if row is not None and row["expires"] > now:
-                raise LeaseHeld(f"lease {resource} is held by {row['owner']} until {row['expires']}")
-            token = secrets.token_hex(16)
-            c.execute("INSERT OR REPLACE INTO leases(resource, owner, token, acquired, expires) VALUES (?, ?, ?, ?, ?)", (resource, owner, token, now, now + seconds))
-            return {"resource": resource, "owner": owner, "token": token, "expires": now + seconds, "taken_over": row is not None}
+            return self.acquire_in(c, resource, owner, seconds, admission_check=admission_check)
+
+    def acquire_in(self, connection, resource, owner, seconds, *, admission_check=None):
+        """Acquire a lease inside the caller's already-open Store transaction.
+
+        The same collision, expiry, and admission checks as ``acquire`` apply;
+        callers cannot select their own token or replace a live lease.
+        """
+        if connection is not self.connection or not connection.in_transaction:
+            raise ValueError("transaction-scoped lease acquisition requires this Store's active transaction")
+        if not 0 < seconds <= 86400:
+            raise ValueError("lease seconds must be between 1 and 86400")
+        now = self.clock()
+        if admission_check is not None:
+            admission_check(connection)
+        row = connection.execute("SELECT owner, expires FROM leases WHERE resource = ?", (resource,)).fetchone()
+        if row is not None and row["expires"] > now:
+            raise LeaseHeld(f"lease {resource} is held by {row['owner']} until {row['expires']}")
+        token = secrets.token_hex(16)
+        connection.execute(
+            "INSERT OR REPLACE INTO leases(resource, owner, token, acquired, expires) VALUES (?, ?, ?, ?, ?)",
+            (resource, owner, token, now, now + seconds),
+        )
+        return {"resource": resource, "owner": owner, "token": token, "expires": now + seconds, "taken_over": row is not None}
 
     def check(self, c, lease):
         row = c.execute("SELECT token, expires FROM leases WHERE resource = ?", (lease["resource"],)).fetchone()

@@ -1,0 +1,319 @@
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+from fixtures import Fixture, policy_text
+from starlings import audit, batches, release_windows, staging_queue
+from starlings.audit import AuditFailure
+from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
+from starlings.store import LeaseHeld
+from starlings.policy import parse, render
+
+
+def mode():
+    return ModeConfiguration.bootstrap({
+        "deploymentMode": "cooperative",
+        "modeGeneration": "queue-test",
+        "modeConfigurationDigest": "sha256:" + "c" * 64,
+    })
+
+
+class StagingQueueTests(unittest.TestCase):
+    def setUp(self):
+        policy = parse(policy_text())
+        policy["gates"]["staging"]["scope"] = "full"
+        self.fixture = Fixture(policy=render(policy))
+        self.addCleanup(self.fixture.close)
+        self.context = self.fixture.context()
+        self.addCleanup(lambda: self.context.close())
+        batches.prepare(self.context, "queue-batch", ["lane-a", "lane-b"], self.fixture.authority)
+        batches.freeze(self.context, "queue-batch", "lane-a")
+        batches.freeze(self.context, "queue-batch", "lane-b")
+        self.target = "refs/heads/dev"
+        self.head = self.fixture.head("dev")
+
+    def service(self, principal="stage-coordinator", roles=("staging",)):
+        authority = AuthorityContext(mode(), principal_id=principal, roles=frozenset(roles))
+        return InProcessClient(AuthorityService(self.context, authority, self.fixture.authority))
+
+    def stage_request(self, key="queue-stage-0001", lanes=None):
+        return Request(
+            "candidate.stage",
+            {"batch": "queue-batch", "laneIds": list(lanes or ["lane-a"])},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            key,
+        )
+
+    def open_window(self, operation="window-queue-test", protected_targets=()):
+        with audit.scope(
+            self.context.store, method="release.execute", operation_id=operation,
+            correlation_id="corr-" + operation, principal_id="release-owner",
+            mode="cooperative", generation="queue-test",
+            configuration_digest="sha256:" + "c" * 64,
+        ) as audit_context:
+            return release_windows.begin(
+                self.context.store, str(self.fixture.authority), "refs/heads/main",
+                operation_id=audit_context.operation_id,
+                correlation_id=audit_context.correlation_id,
+                request_digest="d" * 64,
+                protected_targets=protected_targets,
+            )
+
+    def close_window(self, window, operation="window-queue-test"):
+        with audit.scope(
+            self.context.store, method="release.execute", operation_id=operation,
+            correlation_id="corr-" + operation, principal_id="release-owner",
+            mode="cooperative", generation="queue-test",
+            configuration_digest="sha256:" + "c" * 64,
+        ):
+            return release_windows.close(
+                self.context.store, window["id"], window["version"], "success",
+                evidence={"observed": self.head},
+            )
+
+    def test_window_queue_survives_reopen_and_generic_execute_cannot_bypass(self):
+        window = self.open_window()
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request())
+        self.assertTrue(accepted.ok)
+        handle = accepted.data["operation"]
+        self.assertEqual((handle["state"], handle["phase"]), ("accepted", "release-window-queued"))
+        visible = json.dumps(handle)
+        self.assertNotIn("policy", visible)
+        self.assertNotIn(str(self.fixture.authority), visible)
+        public_queue = next(item["stageQueue"] for item in handle["progress"] if "stageQueue" in item)
+        self.assertEqual(public_queue["activeWindowId"], window["id"])
+        self.assertEqual(public_queue["laneIds"], ["lane-a"])
+        self.assertEqual(len(public_queue["snapshotDigest"]), 64)
+        private = staging_queue.snapshot_for_operation(self.context.store, handle["id"])
+        self.assertEqual(private["digest"], public_queue["snapshotDigest"])
+        snapshot = private["snapshot"]
+        self.assertEqual(snapshot["target"]["resourceVersion"], 0)
+        self.assertEqual(snapshot["target"]["baselineRecordId"], None)
+        self.assertEqual(snapshot["selectedLanes"][0]["frozenTip"], self.head)
+        self.assertEqual(snapshot["releaseWindow"]["id"], window["id"])
+
+        self.close_window(window)
+        self.context.close()
+        self.context = self.fixture.context()
+        resumed = self.service()
+        reattached = resumed.get_operation(handle["id"])
+        self.assertTrue(reattached.ok)
+        self.assertEqual(reattached.data["phase"], "release-window-queued")
+        self.assertNotIn("policy", json.dumps(reattached.data))
+        exact_retry = resumed.accept_operation(self.stage_request())
+        self.assertTrue(exact_retry.ok)
+        self.assertEqual(exact_retry.data["operation"]["id"], handle["id"])
+        executed = resumed.execute_operation(handle["id"])
+        self.assertTrue(executed.ok)
+        self.assertEqual(executed.operation_handle["phase"], "release-window-queued")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+    def test_same_key_changed_request_conflicts_and_audit_failure_leaves_no_queue(self):
+        self.open_window()
+        client = self.service()
+        first = client.accept_operation(self.stage_request())
+        self.assertTrue(first.ok)
+        conflicting = client.accept_operation(self.stage_request(lanes=["lane-a", "lane-b"]))
+        self.assertFalse(conflicting.ok)
+        self.assertEqual(conflicting.error.code, "idempotency_conflict")
+        other_principal = self.service("other-stage-coordinator", ("staging",))
+        principal_conflict = other_principal.accept_operation(self.stage_request())
+        self.assertFalse(principal_conflict.ok)
+        self.assertEqual(principal_conflict.error.code, "idempotency_conflict")
+
+        before = self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0]
+        with patch("starlings.operations.audit.append", side_effect=AuditFailure("injected")):
+            refused = client.accept_operation(self.stage_request(key="queue-stage-audit-fail"))
+        self.assertFalse(refused.ok)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
+
+    def test_no_window_candidate_stage_keeps_ordinary_validated_owner_path(self):
+        response = self.service().submit(self.stage_request(key="queue-stage-direct"))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.operation_handle["state"], "succeeded")
+        self.assertEqual(response.data["value"]["batch"], "queue-batch")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+
+    def test_window_opened_after_acceptance_moves_operation_to_queue_before_running(self):
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-window-race"))
+        self.assertTrue(accepted.ok)
+        operation_id = accepted.data["operation"]["id"]
+        window = self.open_window("window-before-dispatch")
+        result = client.execute_operation(operation_id)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.operation_handle["phase"], "release-window-queued")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.close_window(window, "window-before-dispatch")
+
+    def test_real_target_lease_closes_window_open_race_before_owner_stage(self):
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-lease-race"))
+        self.assertTrue(accepted.ok)
+        entered = threading.Event()
+        continue_stage = threading.Event()
+
+        def hook(name, payload):
+            if name == "target-lease":
+                entered.set()
+                if not continue_stage.wait(timeout=10):
+                    raise RuntimeError("test barrier timed out")
+
+        result = {}
+
+        # Build the service on the same connection-owning thread so the
+        # barrier models two real Store connections without sharing SQLite.
+        def run_with_reopened_service():
+            reopened = self.fixture.context(hook=hook)
+            try:
+                principal = AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"}))
+                client_on_thread = InProcessClient(AuthorityService(reopened, principal, self.fixture.authority))
+                result["operation"] = client_on_thread.execute_operation(accepted.data["operation"]["id"])
+            finally:
+                reopened.close()
+
+        thread = threading.Thread(target=run_with_reopened_service)
+        thread.start()
+        self.assertTrue(entered.wait(timeout=10), "stage owner did not reach its protected target fence")
+        held = self.context.store.connection.execute(
+            "SELECT owner FROM leases WHERE resource = ?",
+            (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone()
+        self.assertEqual(held["owner"], accepted.data["operation"]["id"])
+        with self.assertRaises(release_windows.WindowConflict):
+            self.open_window(
+                "window-blocked-by-stage-lease",
+                protected_targets=(f"target:{self.fixture.authority}:{self.target}",),
+            )
+        continue_stage.set()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result["operation"].ok, result["operation"].error)
+        self.assertEqual(result["operation"].operation_handle["state"], "succeeded")
+        self.assertIsNone(self.context.store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone())
+
+    def test_running_operation_lost_before_owner_is_parked_and_not_replayed(self):
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-preowner-crash"))
+        self.assertTrue(accepted.ok)
+        calls = []
+
+        def stop_before_owner(request):
+            calls.append(request.method)
+            raise RuntimeError("injected process loss before service owner")
+
+        self.context.store.clock = lambda: 100.0
+        service = client._service
+        service.operations.dispatcher = stop_before_owner
+        operation_id = accepted.data["operation"]["id"]
+        first = client.execute_operation(operation_id)
+        self.assertFalse(first.ok)
+        self.assertEqual(first.operation_handle["state"], "parked")
+        self.assertEqual(calls, ["candidate.stage"])
+        lease = self.context.store.connection.execute(
+            "SELECT owner, token FROM leases WHERE resource = ?",
+            (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone()
+        self.assertEqual(lease["owner"], operation_id)
+        second = client.execute_operation(operation_id)
+        self.assertEqual(second.operation_handle["state"], "parked")
+        self.assertEqual(calls, ["candidate.stage"])
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+    def test_pre_owner_audit_failure_releases_only_its_reserved_admission(self):
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-audit-scope"))
+        self.assertTrue(accepted.ok)
+        with patch("starlings.operations.audit.operation_scope", side_effect=AuditFailure("injected scope failure")):
+            result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.operation_handle["state"], "parked")
+        self.assertIsNone(self.context.store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone())
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM audit_events WHERE event = 'dispatch-intent' AND operation_id = ?", (accepted.data["operation"]["id"],)).fetchone()[0], 1)
+
+    def test_owner_prelease_refusal_releases_reserved_target_without_writes(self):
+        client = self.service()
+        accepted = client.accept_operation(self.stage_request(key="queue-stage-hook-refusal"))
+        self.assertTrue(accepted.ok)
+        refusal = batches.Failure("blocked", "unprotected-authority", "test hook refusal")
+        with patch("starlings.enforcement.hook_guard", side_effect=refusal):
+            result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.operation_handle["state"], "failed")
+        self.assertIsNone(self.context.store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", (f"target:{self.fixture.authority}:{self.target}",),
+        ).fetchone())
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+    def test_worker_enqueue_is_queue_only_and_bound_to_authenticated_assignment(self):
+        batches.assign(self.context, "queue-batch", "task-a", "lane-a", "worker-A", [])
+        window = self.open_window()
+        worker = self.service("worker-A", ("worker",))
+        request = Request(
+            "release.enqueue", {"batch": "queue-batch", "laneId": "lane-a", "assignmentId": "task-a"},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-worker-request-1",
+        )
+        queued = worker.submit(request)
+        self.assertTrue(queued.ok, queued.error)
+        self.assertEqual(queued.operation_handle["phase"], "release-window-queued")
+        self.assertEqual(queued.data["phase"], "release-window-queued")
+        private = staging_queue.snapshot_for_operation(self.context.store, queued.operation_handle["id"])
+        self.assertEqual(private["snapshot"]["requesterPrincipalId"], "worker-A")
+        self.assertEqual(private["snapshot"]["assignmentId"], "task-a")
+        self.assertIsNone(private["snapshot"]["stagedBy"])
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
+
+        forged = worker.accept_operation(Request(
+            "release.enqueue", {"batch": "queue-batch", "laneId": "lane-a", "assignmentId": "missing"},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-worker-forged-1",
+        ))
+        self.assertFalse(forged.ok)
+        self.assertEqual(forged.error.code, "policy_denied")
+        closed = self.close_window(window)
+        self.assertEqual(closed["state"], "closed")
+
+    def test_worker_enqueue_without_window_refuses_without_creating_handle(self):
+        batches.assign(self.context, "queue-batch", "task-a", "lane-a", "worker-A", [])
+        response = self.service("worker-A", ("worker",)).accept_operation(Request(
+            "release.enqueue", {"batch": "queue-batch", "laneId": "lane-a", "assignmentId": "task-a"},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-worker-no-window",
+        ))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "policy_denied")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    def test_store_scoped_lease_acquisition_preserves_collision_expiry_and_rollback(self):
+        now = [100.0]
+        store = self.context.store
+        store.clock = lambda: now[0]
+        with store.transaction() as connection:
+            first = store.acquire_in(connection, "target:test:refs/heads/dev", "first", 5)
+        with store.transaction() as connection:
+            with self.assertRaises(LeaseHeld):
+                store.acquire_in(connection, "target:test:refs/heads/dev", "second", 5)
+        now[0] = 106.0
+        with store.transaction() as connection:
+            second = store.acquire_in(connection, "target:test:refs/heads/dev", "second", 5)
+        self.assertTrue(second["taken_over"])
+        self.assertNotEqual(first["token"], second["token"])
+        with self.assertRaises(RuntimeError):
+            with store.transaction() as connection:
+                store.acquire_in(connection, "target:test:refs/heads/rollback", "owner", 5)
+                raise RuntimeError("rollback")
+        self.assertIsNone(store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", ("target:test:refs/heads/rollback",),
+        ).fetchone())
+
+
+if __name__ == "__main__":
+    unittest.main()
