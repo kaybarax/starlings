@@ -381,11 +381,13 @@ def colima_probe():
     return "running"
 
 
-def emit(data, json_output, code=0, error=None, status=None):
+def emit(data, json_output, code=0, error=None, status=None, extra=None):
     result = {"schema": 1, "ok": code == 0}
     if status is not None:
         result["status"] = status
     result["error" if error else "data"] = error or data
+    if extra:
+        result.update(extra)
     if json_output:
         print(json.dumps(result, sort_keys=True, ensure_ascii=True))
     elif error:
@@ -421,9 +423,13 @@ def main(argv=None):
         return emit(result, json_output)
     except batches.Failure as exc:
         error = {"code": exc.code, "message": exc.message}
-        if exc.data is not None:
+        if exc.data is not None or getattr(exc, "owner_data_present", False):
             error["data"] = exc.data
-        return emit(None, json_output, batches.EXIT[exc.status], error, exc.status)
+        extra = {}
+        recovery_result = getattr(exc, "recovery_result", None)
+        if recovery_result is not None:
+            extra["recoveryResult"] = recovery_result
+        return emit(None, json_output, batches.EXIT[exc.status], error, exc.status, extra)
     except audit.AuditFailure as exc:
         details = {"code": "parked_conflict", "message": "audit persistence failed; operation may require reconciliation"}
         if exc.operation_id:

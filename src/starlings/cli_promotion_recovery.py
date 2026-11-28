@@ -34,6 +34,22 @@ _MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _MAX_PAGE_BYTES = 32 * 1024
 
 
+class RecoveryOwnerFailure(batches.Failure):
+    """Exact owner error plus a separately captured confirmed partial result."""
+
+    def __init__(self, status, code, message, data=None, recovery_result=None, *, data_present=None):
+        super().__init__(status, code, message, data)
+        self.recovery_result = recovery_result
+        self.owner_data_present = data is not None if data_present is None else data_present
+
+
+def _has_confirmed_recovery_progress(value):
+    return type(value) is dict and any(
+        type(value.get(name)) is list and value[name]
+        for name in ("actions", "skipped", "parked")
+    )
+
+
 def _plain(value):
     if isinstance(value, Mapping):
         return {key: _plain(item) for key, item in value.items()}
@@ -129,7 +145,7 @@ def _service_details(error):
     }
 
 
-def _raise_service_error(response):
+def _raise_service_error(response, *, recovery_result=None):
     error = response.error
     code = error.code if error is not None else "parked_conflict"
     status = _ERROR_STATUS.get(code, "parked")
@@ -137,7 +153,21 @@ def _raise_service_error(response):
     data = _service_details(error)
     if response.operation_handle is not None:
         data["operationHandle"] = _plain(response.operation_handle)
-    raise batches.Failure(status, code, message, data)
+    failure = batches.Failure(status, code, message, data)
+    if recovery_result is not None:
+        failure.recovery_result = recovery_result
+    raise failure
+
+
+def _owner_result_unavailable(response, reason):
+    """Fail explicitly when a referenced full owner result cannot be used."""
+    data = _service_details(response.error)
+    data["ownerResult"] = {"available": False, "reason": reason}
+    raise batches.Failure(
+        "parked", "owner_result_unavailable",
+        "The full owner result could not be verified; the original owner response is unavailable.",
+        data,
+    )
 
 
 def _raise_promotion_owner_error(client, response, plan_id):
@@ -146,14 +176,19 @@ def _raise_promotion_owner_error(client, response, plan_id):
     if reference is not None:
         try:
             payload = _read_result(client, reference, kind="promotion.result", resource_id=plan_id)
-        except batches.Failure:
-            payload = None
-        if payload is not None and "error" in payload:
-            owner_error = payload["error"]
-            status, code, message = payload["status"], owner_error.get("code"), owner_error.get("message")
-            if (status in batches.EXIT and type(code) is str and type(message) is str
-                    and type(payload["data"]) in (dict, type(None))):
-                raise batches.Failure(status, code, message, payload["data"])
+        except batches.Failure as exc:
+            _owner_result_unavailable(response, exc.code)
+        if payload is None or "error" not in payload:
+            _owner_result_unavailable(response, "owner_error_profile_missing")
+        owner_error = payload["error"]
+        status, code, message = payload["status"], owner_error.get("code"), owner_error.get("message")
+        if (status not in batches.EXIT or type(code) is not str or type(message) is not str
+                or set(owner_error) - {"code", "message"}):
+            _owner_result_unavailable(response, "owner_error_profile_invalid")
+        # Promotion's legacy owner profile stores the full owner data as the
+        # artifact's data member; the error object carries status/code/message.
+        owner_data = payload["data"]
+        raise batches.Failure(status, code, message, owner_data)
     _raise_service_error(response)
 
 
@@ -163,30 +198,27 @@ def _raise_recovery_error(client, response, batch):
     if reference is not None:
         try:
             payload = _read_result(client, reference, kind="recovery.result", resource_id=batch)
-        except batches.Failure:
-            payload = None
-        if payload is not None:
-            # The current recovery API stores a full partial result, owner
-            # status/code and owner data, but replaces the original owner
-            # message with a service-owned sentinel. Keep that distinction
-            # explicit instead of claiming a reconstructed legacy error.
-            service_data = _service_details(response.error)
-            service_data["recoveryResult"] = payload["data"]
-            owner_error = payload.get("error")
-            owner_status = details.get("ownerStatus")
-            owner_code = details.get("ownerCode")
-            if owner_status is not None or owner_code is not None:
-                service_data["ownerError"] = {
-                    "status": owner_status,
-                    "code": owner_code,
-                    "data": owner_error.get("ownerData") if type(owner_error) is dict else None,
-                    "messageAvailable": False,
-                }
-            error = response.error
-            code = error.code if error is not None else "parked_conflict"
-            status = _ERROR_STATUS.get(code, "parked")
-            message = error.message if error is not None else "The service operation could not be completed."
-            raise batches.Failure(status, code, message, service_data)
+        except batches.Failure as exc:
+            _owner_result_unavailable(response, exc.code)
+        owner_error = payload.get("error") if payload is not None else None
+        if (type(owner_error) is dict
+                and type(owner_error.get("status")) is str
+                and owner_error["status"] in batches.EXIT
+                and type(owner_error.get("code")) is str
+                and type(owner_error.get("message")) is str
+                and set(owner_error) <= {"status", "code", "message", "data"}):
+            recovery_result = payload["data"]
+            has_confirmed_progress = _has_confirmed_recovery_progress(recovery_result)
+            owner_data = owner_error.get("data")
+            raise RecoveryOwnerFailure(
+                owner_error["status"], owner_error["code"], owner_error["message"],
+                owner_data, recovery_result if has_confirmed_progress else None,
+                data_present="data" in owner_error,
+            )
+        _raise_service_error(
+            response,
+            recovery_result=payload["data"] if _has_confirmed_recovery_progress(payload["data"]) else None,
+        )
     _raise_service_error(response)
 
 
