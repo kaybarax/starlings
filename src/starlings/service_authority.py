@@ -13,6 +13,7 @@ import re
 
 from . import gitops, upstream, verifier
 from .errors import ApiError
+from .service_artifacts import ArtifactError
 from .service import Response, _failure
 
 
@@ -158,7 +159,26 @@ class RequestForFence:
     idempotency_key = None
 
 
-def _failure_from_owner(exc):
+def _capture_owner(service, request, *, status, result=None, exc=None):
+    """Capture the full mirror owner result/error before bounded projection."""
+    from . import audit
+    from .service_compat_results import (
+        authority_resource_id, capture_owner_result, owner_failure,
+    )
+    current = audit.current()
+    if current is None or current[0] is not service.context.store or current[1].method != request.method:
+        return None, "artifact_operation_context_missing"
+    try:
+        return capture_owner_result(
+            service, request.method, authority_resource_id(service),
+            current[1].operation_id, status=status, result=result,
+            error=owner_failure(exc) if exc is not None else None,
+        ), None
+    except ArtifactError as artifact_error:
+        return None, artifact_error.code
+
+
+def _failure_from_owner(exc, *, artifact=None):
     owner_code = getattr(exc, "code", None)
     owner_status = getattr(exc, "status", None)
     code = {
@@ -183,6 +203,13 @@ def _failure_from_owner(exc):
                     "leaseReleased", "publicationState"):
             if key in projected:
                 details[key] = projected[key]
+    details = details or {}
+    if type(owner_status) is str:
+        details["ownerStatus"] = owner_status
+    if type(owner_code) is str:
+        details["ownerCode"] = owner_code
+    if artifact is not None:
+        details["resultArtifact"] = artifact
     return Response(False, error=ApiError.create(code, details=details,
                                                   resource_ref=(details or {}).get("journalId")))
 
@@ -313,11 +340,38 @@ def dispatch(service, request):
             **({"force": request.arguments.get("force", False)} if request.method == "authority.discard" else {}),
             _service_fence=check,
         )
-        return Response(status == "ok", _bounded_result(status, result),
-                        None if status == "ok" else ApiError.create("parked_conflict"))
+        artifact, capture_error = _capture_owner(service, request, status=status, result=result)
+        if capture_error is not None:
+            return _failure("parked_conflict", details={
+                "ownerStatus": status, "resultCaptureError": capture_error,
+            })
+        data = _bounded_result(status, result)
+        if artifact is not None:
+            data["resultArtifact"] = artifact
+        error = None if status == "ok" else ApiError.create("parked_conflict", details={
+            "ownerStatus": status,
+            **({"resultArtifact": artifact} if artifact is not None else {}),
+        })
+        return Response(status == "ok", data, error)
     except upstream.Failure as exc:
-        return _failure_from_owner(exc)
+        artifact, capture_error = _capture_owner(service, request, status=exc.status, exc=exc)
+        response = _failure_from_owner(exc, artifact=artifact)
+        if capture_error is not None:
+            return _failure(response.error.code, details={
+                "ownerStatus": getattr(exc, "status", "failed"),
+                "ownerCode": getattr(exc, "code", "owner-error"),
+                "resultCaptureError": capture_error,
+            })
+        return response
     except Exception:
         # Do not turn an uncertain publish into a replay or expose exception
         # text. Durable operation state and the owner's intent journal remain.
-        return _failure("parked_conflict")
+        artifact, capture_error = _capture_owner(
+            service, request, status="failed", exc=RuntimeError("owner operation failed"),
+        )
+        details = {"ownerStatus": "failed", "ownerCode": "owner-error"}
+        if artifact is not None:
+            details["resultArtifact"] = artifact
+        if capture_error is not None:
+            details["resultCaptureError"] = capture_error
+        return _failure("parked_conflict", details=details)
