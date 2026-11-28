@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import time
 
-from .batches import Failure
+from .batches import Context, Failure
 from .qualification import Driver, ensure_external, git, seed_project, task
 
 BATCH = "demo"
@@ -55,6 +55,11 @@ def run(directory, json_output=False):
     started = time.monotonic()
     try:
         seed_project(driver)
+        # The demo exclusively created this private state, config and bare
+        # authority. Materialize its local store/layout before the public
+        # trust call applies the normal existing-state checks.
+        with Context(driver.state, driver.project):
+            pass
         driver.trust_and_signer()
         driver.prepare()
         driver.assign_all()
