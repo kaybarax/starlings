@@ -156,18 +156,28 @@ def _audit_record_matches(store, operation_id: str, *, generation: str,
         return False
     record = intents[0]
     if (record.get("method") != "role.grant" or record.get("principalId") != PRINCIPAL_ID
+            or record.get("operationId") != operation_id
             or record.get("mode") != "cooperative" or record.get("modeGeneration") != generation
             or record.get("modeConfigurationDigest") != digest or record.get("event") != "intent"):
         return False
     expected = record.get("expected")
     evaluations = record.get("authorityEvaluations")
-    if (type(expected) is not dict or expected.get("bootstrap") != "legacy-owner-role-grant"
+    if (type(expected) is not dict
+            or set(expected) != {"bootstrap", "roles", "modeGeneration", "modeConfigurationDigest"}
+            or expected.get("bootstrap") != "legacy-owner-role-grant"
             or expected.get("roles") != roles or expected.get("modeGeneration") != generation
             or expected.get("modeConfigurationDigest") != digest
+            or record.get("requestDigest") != digest
+            or record.get("authorityDecision") != "not_enforced_cooperative"
             or type(evaluations) is not list or len(evaluations) != 1):
         return False
     evaluation = evaluations[0]
-    if (evaluation.get("rule") != "role.grant" or evaluation.get("mode") != "cooperative"
+    if (type(evaluation) is not dict
+            or set(evaluation) != {
+                "rule", "mode", "requiredAuthority", "result", "identitySource",
+                "modeGeneration", "modeConfigurationDigest",
+            }
+            or evaluation.get("rule") != "role.grant" or evaluation.get("mode") != "cooperative"
             or evaluation.get("requiredAuthority") != "uid-0"
             or evaluation.get("result") != "not_enforced_cooperative"
             or evaluation.get("identitySource") != "cooperative-local-owner"
@@ -175,8 +185,17 @@ def _audit_record_matches(store, operation_id: str, *, generation: str,
             or evaluation.get("modeConfigurationDigest") != digest
             or "peerUid" in evaluation):
         return False
-    if outcomes and outcomes[0].get("outcome") != "completed":
-        return False
+    if outcomes:
+        outcome = outcomes[0]
+        for field in (
+            "correlationId", "principalId", "operationId", "method", "mode",
+            "modeGeneration", "modeConfigurationDigest",
+        ):
+            if outcome.get(field) != record.get(field):
+                return False
+        if (outcome.get("event") != "outcome" or outcome.get("outcome") != "completed"
+                or outcome.get("authorityDecision") != "not_enforced_cooperative"):
+            return False
     return True
 
 
