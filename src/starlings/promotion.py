@@ -30,7 +30,10 @@ def acquire(ctx, resource, owner, seconds, *, write_authority=None, release_perm
                 release_windows.require_write_admission(
                     ctx.store, str(write_authority), release_permit, connection=connection,
                 )
-        return ctx.store.acquire(resource, owner, seconds, admission_check=admission_check)
+        lease = ctx.store.acquire(resource, owner, seconds, admission_check=admission_check)
+        if release_permit is not None:
+            lease["_release_permit"] = release_permit
+        return lease
     except LeaseHeld as exc:
         raise Failure("blocked", "lease-held", str(exc)) from exc
     except release_windows.WindowConflict as exc:

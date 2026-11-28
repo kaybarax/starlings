@@ -836,6 +836,8 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             "state": active["state"] if active else None,
             "assurance": "starlings-command-serialized; external-writes-detection-only",
         }) from exc
+    if _release_permit is not None:
+        lease["_release_permit"] = _release_permit
     result = {"batch": batch, "mode": gate["mode"], "scope": gate["scope"], "target": target, "authority": str(authority), "candidates": [], "lease_taken_over": lease["taken_over"]}
     status = "ok"
     try:

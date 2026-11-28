@@ -193,7 +193,7 @@
     {
       "method": "recovery.reconcile",
       "authority": "coordinator",
-      "rationale": "Reconciliation changes durable interpretations only from journal and observed-ref evidence.",
+      "rationale": "Reconciliation changes durable interpretations only from journal and observed-ref evidence; the release-window request variant is available only to the coordinator through trusted service context.",
       "requestSchema": "recovery"
     },
     {

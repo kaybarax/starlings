@@ -211,12 +211,15 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
     held = []
     try:
         for branch in sorted(set(branches(policy))):
-            held.append(ctx.store.acquire(
+            lease = ctx.store.acquire(
                 f"target:{authority}:refs/heads/{branch}", owner, seconds,
                 admission_check=lambda connection: release_windows.require_write_admission(
                     ctx.store, str(authority), release_permit, connection=connection,
                 ),
-            ))
+            )
+            if release_permit is not None:
+                lease["_release_permit"] = release_permit
+            held.append(lease)
     except LeaseHeld as exc:
         for lease in held:
             ctx.store.release(lease)
