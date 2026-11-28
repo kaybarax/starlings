@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import gitops, promotion
 from . import weakening
+from .contracts import Candidate, plan_from_dict
 from .service import Response, _failure
 
 _COMPARISON_ID = re.compile(r"test-weakening-comparison:[0-9a-f]{64}\Z")
@@ -45,11 +46,14 @@ def _linked_plan(service, comparison_id, candidate_id):
         return None
     connection = service.context.store.connection
     row = connection.execute(
-        "SELECT p.id,p.candidate,p.target,p.authority,p.batch,p.gate,pc.comparison_id,"
+        "SELECT p.id,p.candidate,p.candidate_id AS plan_candidate_id,p.record AS plan_record,"
+        "p.target,p.authority,p.batch,p.gate,b.authority AS batch_authority,"
+        "b.project AS batch_project,pc.comparison_id,"
         "c.id AS stored_comparison_id,c.candidate_id AS stored_candidate_id,"
         "c.policy_digest,c.binding_fingerprint,c.status,c.record "
         "FROM plan_weakening_comparisons pc "
         "JOIN plans p ON p.id=pc.plan_id "
+        "JOIN batches b ON b.name=p.batch "
         "JOIN test_weakening_comparisons c ON c.id=pc.comparison_id "
         "WHERE pc.comparison_id=? AND p.candidate_id=? AND p.authority=? "
         "ORDER BY p.created,p.id LIMIT 1",
@@ -61,19 +65,44 @@ def _linked_plan(service, comparison_id, candidate_id):
 def _validated_comparison(row, comparison_id, candidate_id):
     try:
         record = weakening.TestWeakeningComparison.from_dict(json.loads(row["record"]))
-        candidate = json.loads(row["candidate"])
+        candidate_value = json.loads(row["candidate"])
+        if type(candidate_value) is not dict or type(candidate_value.get("parents")) is not list:
+            return None, None
+        candidate = Candidate(
+            candidate_value["repository"], candidate_value["authority"],
+            candidate_value["target"], candidate_value["base"],
+            tuple(candidate_value["parents"]), candidate_value["tree"],
+            candidate_value["commit"],
+        )
+        plan_model = plan_from_dict(json.loads(row["plan_record"]))
     except (KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None, None
-    if (record.id != comparison_id or record.candidate_id != candidate_id
+    if (candidate_value != candidate.to_dict() or candidate.id != candidate_id
+            or record.id != comparison_id or record.candidate_id != candidate_id
             or row["stored_comparison_id"] != comparison_id
             or row["stored_candidate_id"] != candidate_id
+            or row["plan_candidate_id"] != candidate_id
             or row["policy_digest"] != record.policy_digest
             or row["binding_fingerprint"] != record.binding_fingerprint
             or row["status"] != record.comparison.get("status")
-            or type(candidate) is not dict or candidate.get("id") != candidate_id
-            or type(candidate.get("commit")) is not str
-            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", candidate["commit"])
-            or record.head != candidate["commit"]):
+            or plan_model.id != row["id"] or plan_model.candidate_id != candidate_id
+            or plan_model.gate != row["gate"]
+            or plan_model.policy_digest != record.policy_digest
+            or row["batch_authority"] != row["authority"]
+            or candidate.authority != row["authority"]
+            or candidate.repository != row["batch_project"]
+            or candidate.target != row["target"]
+            or record.base != candidate.base or record.head != candidate.commit):
+        return None, None
+    # Weakening comparisons are supported only for a content-addressed plan
+    # that records the exact protected check-port binding used to compare it.
+    if plan_model.schema not in (3, 5):
+        return None, None
+    port_run = plan_model.check_port_run
+    if (port_run.get("candidate_id") != candidate.id
+            or port_run.get("base") != candidate.base
+            or port_run.get("head") != candidate.commit
+            or port_run.get("binding_fingerprint") != record.binding_fingerprint):
         return None, None
     target = row["target"]
     if (record.comparison.get("status") not in {"compared", "incomplete", "unsupported"}
@@ -117,7 +146,7 @@ def _approval_fence(service, plan_id):
         "comparisonId": comparison_id,
         "candidateId": candidate_id,
         "expectedRef": row["target"],
-        "expectedHead": candidate["commit"],
+        "expectedHead": candidate.commit,
         "comparisonStatus": record.comparison["status"],
     })
 
@@ -164,4 +193,3 @@ def _revocation_fence(service, approval_id):
         "expectedHead": current_head,
         "grantStatus": "live" if approval.expires_at > service.context.store.clock() else "expired",
     })
-

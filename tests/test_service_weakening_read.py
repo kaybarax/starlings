@@ -112,6 +112,53 @@ class WeakeningReadPortTests(VerifierCase):
         self.assertFalse(after.ok)
         self.assertEqual(after.error.code, "invalid_request")
 
+    def test_candidate_record_fields_must_match_canonical_content_id_and_comparison(self):
+        fixture, planned, context, client, _ = self.planned_decrease()
+        plan_id = planned["plan_id"]
+        original = json.loads(context.store.connection.execute(
+            "SELECT candidate FROM plans WHERE id=?", (plan_id,),
+        ).fetchone()["candidate"])
+        alternate = "0" * len(original["base"])
+        if alternate == original["base"]:
+            alternate = "1" * len(original["base"])
+        tampering = {
+            "base": alternate,
+            "tree": "0" * len(original["tree"]),
+            "repository": "forged-repository",
+            "authority": "forged-authority",
+            "target": "refs/heads/forged-target",
+            "parents": ["0" * len(original["commit"])],
+        }
+        for field, value in tampering.items():
+            with self.subTest(field=field):
+                corrupted = dict(original)
+                corrupted[field] = value
+                context.store.connection.execute(
+                    "UPDATE plans SET candidate=? WHERE id=?",
+                    (json.dumps(corrupted, sort_keys=True), plan_id),
+                )
+                result = client.call(Request("test_weakening.fence.get", {"planId": plan_id}))
+                self.assertFalse(result.ok, f"read accepted candidate with altered {field}")
+        context.store.connection.execute(
+            "UPDATE plans SET candidate=? WHERE id=?",
+            (json.dumps(original, sort_keys=True), plan_id),
+        )
+
+    def test_plan_record_content_id_and_candidate_binding_are_validated(self):
+        fixture, planned, context, client, _ = self.planned_decrease()
+        plan_id = planned["plan_id"]
+        original = json.loads(context.store.connection.execute(
+            "SELECT record FROM plans WHERE id=?", (plan_id,),
+        ).fetchone()["record"])
+        corrupted = dict(original)
+        corrupted["candidate_id"] = "candidate:" + "f" * 64
+        context.store.connection.execute(
+            "UPDATE plans SET record=? WHERE id=?",
+            (json.dumps(corrupted, sort_keys=True), plan_id),
+        )
+        result = client.call(Request("test_weakening.fence.get", {"planId": plan_id}))
+        self.assertFalse(result.ok)
+
     def test_read_reuses_caller_transaction_and_owns_no_persistent_snapshot(self):
         fixture, planned, context, client, _ = self.planned_decrease()
         connection = context.store.connection
