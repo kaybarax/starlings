@@ -148,7 +148,7 @@ def _terminal_reference(response, handle):
     return reference if type(reference) is dict else None
 
 
-def _owner_error(client, *, method, resource_id, operation_id, reference):
+def _owner_error(client, *, method, resource_id, operation_id, reference, details):
     payload = _read_owner_result(
         client, reference, method=method, resource_id=resource_id, operation_id=operation_id,
     )
@@ -158,7 +158,9 @@ def _owner_error(client, *, method, resource_id, operation_id, reference):
             or type(value.get("status")) is not str or value["status"] not in _OWNER_STATUSES
             or value["status"] == "ok" or payload.get("status") != value["status"]
             or type(value.get("code")) is not str or not value["code"] or len(value["code"]) > 128
-            or type(value.get("message")) is not str or len(value["message"]) > 32 * 1024):
+            or type(value.get("message")) is not str or len(value["message"]) > 32 * 1024
+            or details.get("ownerStatus", value["status"]) != value["status"]
+            or details.get("ownerCode", value["code"]) != value["code"]):
         raise batches.Failure("parked", "owner_error_unavailable", "The operation is parked and needs reconciliation.")
     data = value.get("data")
     failure = batches.Failure(value["status"], value["code"], value["message"], data)
@@ -204,7 +206,7 @@ def _finish(client, response, request, *, method, resource_id):
         if reference is not None:
             _owner_error(
                 client, method=method, resource_id=resource_id,
-                operation_id=handle["id"], reference=reference,
+                operation_id=handle["id"], reference=reference, details=outcome["error"]["details"],
             )
         cli_client._raise_response(response)
     if reference is None:
@@ -213,8 +215,11 @@ def _finish(client, response, request, *, method, resource_id):
     payload = _read_owner_result(
         client, reference, method=method, resource_id=resource_id, operation_id=handle["id"],
     )
+    # Trust and stage report the owner status explicitly. Successful approvals
+    # omit it, and their owners return "ok".
+    status = outcome["data"].get("status", "ok")
     if (payload.get("error") is not None or type(payload.get("data")) is not dict
-            or payload.get("status") not in _OWNER_STATUSES):
+            or status != payload["status"]):
         raise batches.Failure("parked", "owner_result_unavailable", "The operation result is unavailable.")
     return payload["status"], payload["data"]
 

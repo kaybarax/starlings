@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import unittest
 from unittest.mock import patch
@@ -197,6 +198,91 @@ class CliGovernanceTests(unittest.TestCase):
                 )
         self.assertEqual((caught.exception.status, caught.exception.code),
                          ("parked", "owner_error_unavailable"))
+
+    def test_owner_error_artifact_agrees_with_optional_api_metadata(self):
+        commit = self.fixture.head("dev")
+        fence = self.client.call(Request("policy.trust.fence.get", {"commitId": commit})).data
+        request = Request(
+            "policy.trust", {"commitId": commit, "reviewRef": "review:owner-error"},
+            {"expectedRef": fence["expectedRef"], "expectedObjectId": fence["expectedObjectId"]},
+            "governance-owner-error-metadata",
+        )
+        original_failure = batches.Failure("conflict", "owner-conflict", "original owner message")
+        with patch("starlings.verifier.trust", side_effect=original_failure), patch(
+            "starlings.service_compat_results.owner_failure",
+            return_value={"status": original_failure.status, "code": original_failure.code,
+                          "message": original_failure.message},
+        ):
+            original = self.client.submit(request)
+        self.assertNotEqual(original.error.message, original_failure.message)
+        reference = dict(original.error.details["resultArtifact"])
+
+        for metadata, accepted in (
+            ({}, True),
+            ({"ownerStatus": "conflict"}, True),
+            ({"ownerCode": "owner-conflict"}, True),
+            ({"ownerStatus": "blocked"}, False),
+            ({"ownerStatus": "ok"}, False),
+            ({"ownerStatus": None}, False),
+            ({"ownerStatus": ["conflict"]}, False),
+            ({"ownerCode": "different-code"}, False),
+            ({"ownerCode": ""}, False),
+            ({"ownerCode": None}, False),
+            ({"ownerCode": ["owner-conflict"]}, False),
+        ):
+            with self.subTest(metadata=metadata):
+                # Keep the response and its terminal handle in agreement while
+                # changing only the summary metadata. Read the original artifact.
+                error = replace(original.error, details={"resultArtifact": reference, **metadata})
+                handle = {
+                    **original.operation_handle,
+                    "terminalOutcome": {"ok": False, "error": error.to_dict()},
+                }
+                response = replace(original, error=error, operation_handle=handle)
+                with self.assertRaises(batches.Failure) as caught:
+                    _finish(self.client, response, request, method=request.method,
+                            resource_id=fence["resourceId"])
+                if accepted:
+                    self.assertEqual((caught.exception.status, caught.exception.code,
+                                      caught.exception.message),
+                                     ("conflict", "owner-conflict", "original owner message"))
+                    self.assertFalse(getattr(caught.exception, "owner_data_present", False))
+                else:
+                    self.assertEqual((caught.exception.status, caught.exception.code),
+                                     ("parked", "owner_error_unavailable"))
+
+    def test_owner_result_artifact_agrees_with_explicit_stage_status(self):
+        batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
+        batches.freeze(self.context, "batch1", "ledger")
+        owner_result = {"paths": ["ledger.txt"]}
+
+        class AlteredClient:
+            def __init__(inner, status):
+                inner.status = status
+
+            def call(inner, request):
+                return self.client.call(request)
+
+            def submit(inner, request, *, interrupt=None):
+                original = self.client.submit(request, interrupt=interrupt)
+                self.assertTrue(original.ok)
+                self.assertEqual(original.data["status"], "conflict")
+                data = {**original.data, "status": inner.status}
+                handle = {
+                    **original.operation_handle,
+                    "terminalOutcome": {"ok": True, "data": data},
+                }
+                return replace(original, data=data, operation_handle=handle)
+
+        with patch("starlings.service.batches.stage", return_value=("conflict", owner_result)):
+            self.assertEqual(stage(self.client, batch="batch1", lanes=["ledger"]),
+                             ("conflict", owner_result))
+            for status in ("ok", None, ["conflict"]):
+                with self.subTest(status=status):
+                    with self.assertRaises(batches.Failure) as caught:
+                        stage(AlteredClient(status), batch="batch1", lanes=["ledger"])
+                    self.assertEqual((caught.exception.status, caught.exception.code),
+                                     ("parked", "owner_result_unavailable"))
 
     def test_queued_stage_is_pending_with_safe_bound_handle(self):
         batches.prepare(self.context, "queue-batch", ["lane-a"], str(self.fixture.authority))
