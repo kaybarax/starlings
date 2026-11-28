@@ -239,6 +239,25 @@ class ProtectedBindingTests(VerifierCase):
         self.assertEqual(failure.code, "untrusted-policy")
         self.assertIn("adds", failure.message)
 
+    def test_plan_refuses_noninteger_and_incompatible_binding_schemas_without_recording_plan(self):
+        valid_with_port = self.port_policy()
+        invalid_candidates = (
+            (valid_with_port.replace("[port]\nschema = 1", "[port]\nschema = true", 1), "port.schema = true"),
+            (valid_with_port.replace("schema = 2", "schema = 2.0", 1), "policy schema = 2.0"),
+            (standard_policy() + "\n[port]\nschema = 1\nargv = [\"./checks/port\"]\n", "[port] under schema 1"),
+        )
+        for candidate_manifest, name in invalid_candidates:
+            with self.subTest(candidate=name):
+                fixture = self.make(valid_with_port if "schema 1" not in name else standard_policy())
+                self.ready(fixture)
+                self.stage(fixture, {"starlings.toml": candidate_manifest})
+                failure = self.plan(fixture, expected="blocked")
+                self.assertEqual(failure.code, "untrusted-policy")
+                self.assertIn("invalid or unsupported", failure.message)
+                with fixture.context() as ctx:
+                    count = ctx.store.connection.execute("SELECT count(*) FROM plans").fetchone()[0]
+                self.assertEqual(count, 0)
+
     def test_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id(self):
         identity = []
         fingerprints = []

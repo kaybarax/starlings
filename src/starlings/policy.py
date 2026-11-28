@@ -43,17 +43,32 @@ def strings(value, path, nonempty=True):
     require(len(value) == len(set(value)), path, "duplicate entries are not allowed")
 
 
+def validate_port_binding(data):
+    """Validate and return the explicit port binding without checking other policy fields.
+
+    This narrow helper also lets planning validate an untrusted candidate's
+    binding interpretation without adopting or validating its other policy
+    settings.
+    """
+    require(type(data) is dict, "policy", "expected a table")
+    if "port" not in data:
+        return None
+    require(type(data.get("schema")) is int and data["schema"] == 2, "port", "the [port] binding requires policy schema 2")
+    table(data["port"], "port", ("schema", "argv"))
+    require(type(data["port"]["schema"]) is int and data["port"]["schema"] == 1, "port.schema", "only integer port binding schema version 1 is supported")
+    argv = data["port"]["argv"]
+    require(type(argv) is list and bool(argv), "port.argv", "expected a nonempty argv array, not a shell command")
+    for i, arg in enumerate(argv):
+        require(type(arg) is str and "\x00" not in arg and (i != 0 or bool(arg.strip())), f"port.argv[{i}]", "expected a string without NUL; executable must be nonempty")
+    return data["port"]
+
+
 def validate(data):
     table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port"))
     require(type(data["schema"]) is int and data["schema"] in (1, 2), "schema", "only integer schema versions 1 and 2 are supported")
     require(data["schema"] != 1 or "port" not in data, "port", "the [port] binding requires policy schema 2")
     if "port" in data:
-        table(data["port"], "port", ("schema", "argv"))
-        require(type(data["port"]["schema"]) is int and data["port"]["schema"] == 1, "port.schema", "only integer port binding schema version 1 is supported")
-        argv = data["port"]["argv"]
-        require(type(argv) is list and bool(argv), "port.argv", "expected a nonempty argv array, not a shell command")
-        for i, arg in enumerate(argv):
-            require(type(arg) is str and "\x00" not in arg and (i != 0 or bool(arg.strip())), f"port.argv[{i}]", "expected a string without NUL; executable must be nonempty")
+        validate_port_binding(data)
     text(data["project"], "project")
     if "requires_starlings" in data:
         wanted = data["requires_starlings"]

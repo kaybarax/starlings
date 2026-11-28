@@ -10,7 +10,7 @@ from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import LANE_REF, Candidate, Evidence, Plan, Receipt
 from . import check_adapter
-from .policy import PolicyError, parse, port_binding_status
+from .policy import PolicyError, parse, port_binding_status, validate_port_binding
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
 
@@ -205,7 +205,10 @@ def protect_candidate_binding(repository, candidate, trusted_policy):
     except (UnicodeError, tomllib.TOMLDecodeError, RecursionError):
         raise Failure("blocked", "untrusted-policy", "candidate starlings.toml cannot be parsed to verify its protected check-port binding; review and trust an authority policy, then prepare a new batch") from None
     trusted_binding = trusted_policy.get("port")
-    candidate_binding = candidate_policy.get("port") if type(candidate_policy) is dict and candidate_policy.get("schema") == 2 else None
+    try:
+        candidate_binding = validate_port_binding(candidate_policy)
+    except PolicyError:
+        raise Failure("blocked", "untrusted-policy", "candidate starlings.toml has an invalid or unsupported check-port binding or policy schema; no candidate binding was adopted. Review and trust an authority policy, then prepare a new batch") from None
     if candidate_binding != trusted_binding:
         if trusted_binding is None:
             change = "adds"
