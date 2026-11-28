@@ -17,12 +17,20 @@ import sqlite3
 import stat
 
 from . import batches, gitops, migrations, store as store_module
+from .cooperative_bootstrap import (
+    COOPERATIVE_ROLE_VOCABULARY,
+    PRINCIPAL_ID,
+    StartupBundle,
+    activate_configured_role_snapshot,
+    activate_legacy_owner_bridge,
+)
 from .service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration
 from .store import MIGRATION_NAMES, SCHEMA_VERSION
 
 
 CONFIG_NAME = "starlings-service.json"
-_CONFIG_FIELDS = {"schema", "authority", "deploymentMode", "modeGeneration"}
+_CONFIG_FIELDS_V1 = {"schema", "authority", "deploymentMode", "modeGeneration"}
+_CONFIG_FIELDS_V2 = _CONFIG_FIELDS_V1 | {"cooperativeRoles"}
 _MAX_CONFIG_BYTES = 64 * 1024
 
 
@@ -154,11 +162,20 @@ def _read_config(path):
 
 
 def _configuration(state_dir, version, ledger):
+    """Compatibility pair backed by the complete immutable startup snapshot."""
+    bundle = _startup_bundle(state_dir, version, ledger)
+    return bundle.mode, bundle.authority
+
+
+def _startup_bundle(state_dir, version, ledger):
     path = Path(state_dir) / CONFIG_NAME
     if path.exists() or path.is_symlink():
         value = _read_config(path)
-        if (type(value) is not dict or set(value) != _CONFIG_FIELDS
-                or type(value.get("schema")) is not int or value["schema"] != 1):
+        if type(value) is not dict or type(value.get("schema")) is not int:
+            _fail()
+        schema = value["schema"]
+        fields = _CONFIG_FIELDS_V1 if schema == 1 else _CONFIG_FIELDS_V2 if schema == 2 else None
+        if fields is None or set(value) != fields:
             _fail()
         authority = value.get("authority")
         generation = value.get("modeGeneration")
@@ -172,13 +189,28 @@ def _configuration(state_dir, version, ledger):
         if mode != "cooperative":
             _fail("enforced authority requires the authenticated local service connector")
         digest = "sha256:" + hashlib.sha256(_canonical(value)).hexdigest()
-        return ModeConfiguration.bootstrap({
+        mode_configuration = ModeConfiguration.bootstrap({
             "deploymentMode": mode,
             "modeGeneration": generation,
             "modeConfigurationDigest": digest,
-        }), _authority_path(Path(authority))
+        })
+        roles = frozenset({"policy_role"})
+        if schema == 2:
+            raw_roles = value.get("cooperativeRoles")
+            if (type(raw_roles) is not list or any(type(role) is not str for role in raw_roles)
+                    or len(raw_roles) != len(set(raw_roles))
+                    or not set(raw_roles) <= COOPERATIVE_ROLE_VOCABULARY):
+                _fail("cooperative role configuration is invalid")
+            roles = frozenset(raw_roles)
+        return StartupBundle(
+            mode_configuration, _authority_path(Path(authority)), roles=roles,
+            configuration_schema=schema,
+        )
     if _legacy_02_proven(version, ledger):
-        return ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None
+        return StartupBundle(
+            ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None,
+            roles=frozenset({"policy_role"}),
+        )
     _fail("local service configuration is required for this authority")
 
 
@@ -229,7 +261,8 @@ def local_quality_client(args, command, resource_id):
         _fail("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
     database, schema_version, ledger = _private_state(state_dir)
-    mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+    startup = _startup_bundle(state_dir, schema_version, ledger)
+    mode, configured_authority = startup.mode, startup.authority
     actual_authority = _readonly_resource_authority(database, command, resource_id)
     if configured_authority is not None and configured_authority != actual_authority:
         _fail("startup authority does not match the authority bound to this stored resource")
@@ -238,12 +271,21 @@ def local_quality_client(args, command, resource_id):
             context_authority = _resource_authority(context, command, resource_id)
             if context_authority != actual_authority:
                 _fail("startup authority does not match the authority bound to this stored resource")
+            if startup.mode.source == "legacy_compat_default":
+                startup = activate_legacy_owner_bridge(
+                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    expected_authority=actual_authority, store=context.store,
+                )
+            elif startup.configuration_schema == 2:
+                startup = activate_configured_role_snapshot(
+                    state_dir=state_dir, store=context.store, expected_bundle=startup,
+                )
             # The cooperative 0.2 owner could plan, run and verify its local
             # checks. This role means only the single OS state owner in the
             # cooperative model; no distinct approver or root persona is added.
             authority_context = AuthorityContext(
-                mode, principal_id="cooperative-local-owner",
-                roles=frozenset({"policy_role"}), local_state_owner=True,
+                startup.mode, principal_id=PRINCIPAL_ID,
+                roles=startup.roles, local_state_owner=True,
             )
             service = AuthorityService(context, authority_context, actual_authority)
             yield InProcessClient(service)
