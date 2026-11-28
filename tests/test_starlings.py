@@ -82,10 +82,9 @@ class CLITests(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def test_offline_preview_doctor_and_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home_tmp:
             root = Path(tmp).resolve()
-            home = root.parent / "fixture-home"
-            home.mkdir(mode=0o700)
+            home = Path(home_tmp).resolve()
             with patch.dict("os.environ", {"HOME": str(home)}), patch("subprocess.run", side_effect=AssertionError("subprocess")), patch("socket.socket", side_effect=AssertionError("network")):
                 for name in PRESETS:
                     code, result = self.call("init", "--directory", str(root), "--preset", name, "--json")
