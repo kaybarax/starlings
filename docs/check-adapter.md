@@ -119,8 +119,16 @@ If the adapter cannot produce an inventory suitable for comparison, it emits
 `status: "unsupported"` and a `reason`, without `groups`. Unsupported is not a
 pass and cannot be used as evidence that checks are complete. The legacy
 schema-1 opaque `[checks]` argv binding has no port inventory and therefore
-remains weakening-detection `unsupported` until a separately versioned port
-binding exists.
+remains weakening-detection `unsupported`; Starlings never converts that status
+to passed or manufactures a `test-weakening` result. Policy schema 2 may
+declare an explicit version-1 port binding with `[port] schema = 1` and an
+`argv` array (see [policy.md](policy.md)). That binding gives later runtime
+work a fixed port entry point; the current runtime does not invoke `describe`,
+`plan`, or `run`, so it does not yet compare weakening plans or report a
+comparison as passed. Schema-2 policies without `[port]` retain the opaque
+binding behavior and unsupported status. Policy inspection reports the
+declared states (`unsupported` for opaque bindings; `not-run` for a configured
+binding) without invoking the port. Neither state is a passing comparison.
 
 The `plan_fingerprint` is SHA-256 of the UTF-8 canonical JSON encoding of the
 whole plan object with the `plan_fingerprint` member omitted: recursively
@@ -178,8 +186,8 @@ The contract defines bytes and deterministic comparison behavior, not a
 security boundary. In cooperative mode the caller and adapter may share an OS
 identity. Later milestone work is responsible for protecting and fingerprinting
 the binding and port contract, comparing trusted base/head plans, and binding
-accepted execution evidence to the exact candidate, binding and plan. Until a
-port binding is available, Starlings must state weakening detection is
+accepted execution evidence to the exact candidate, binding and plan. Until
+that runtime comparison exists, Starlings must state weakening detection is
 unsupported; opaque checks are never treated as a passed inventory.
 
 The version 1 JSON Schema is packaged as `starlings/schemas/check-adapter-v1.json`.

@@ -1,0 +1,52 @@
+[
+  {
+    "name": "port-binding",
+    "command": [
+      "env",
+      "PYTHONPATH=src:tests",
+      "python3",
+      "-m",
+      "unittest",
+      "test_port_binding",
+      "-v"
+    ],
+    "exit": 0
+  },
+  {
+    "name": "policy-table",
+    "command": [
+      "env",
+      "PYTHONPATH=src:tests",
+      "python3",
+      "-m",
+      "unittest",
+      "test_verifier.PolicyTableTests",
+      "-v"
+    ],
+    "exit": 0
+  },
+  {
+    "name": "ruff",
+    "command": [
+      "ruff",
+      "check",
+      "src/starlings/policy.py",
+      "tests/test_port_binding.py"
+    ],
+    "exit": 0
+  },
+  {
+    "name": "operator-guard",
+    "command": [
+      "env",
+      "STARLINGS_DENYLIST=<external-operator-denylist>",
+      "PYTHONPATH=src:tests",
+      "python3",
+      "-m",
+      "unittest",
+      "test_no_private_terms",
+      "-v"
+    ],
+    "exit": 0
+  }
+]

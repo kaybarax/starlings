@@ -1,0 +1,12 @@
+test_port_argv_preserves_repeated_and_empty_fixed_arguments (test_port_binding.PortBindingTests.test_port_argv_preserves_repeated_and_empty_fixed_arguments) ... ok
+test_port_status_never_reports_a_pass_and_validates_before_inspection (test_port_binding.PortBindingTests.test_port_status_never_reports_a_pass_and_validates_before_inspection) ... ok
+test_schema1_opaque_checks_roundtrip_without_reinterpretation (test_port_binding.PortBindingTests.test_schema1_opaque_checks_roundtrip_without_reinterpretation) ... ok
+test_schema1_rejects_explicit_port_binding (test_port_binding.PortBindingTests.test_schema1_rejects_explicit_port_binding) ... ok
+test_schema2_accepts_versioned_port_and_roundtrips (test_port_binding.PortBindingTests.test_schema2_accepts_versioned_port_and_roundtrips) ... ok
+test_schema2_without_port_remains_valid_for_opaque_policy_migration (test_port_binding.PortBindingTests.test_schema2_without_port_remains_valid_for_opaque_policy_migration) ... ok
+test_schema_and_port_shapes_fail_closed (test_port_binding.PortBindingTests.test_schema_and_port_shapes_fail_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.004s
+
+OK

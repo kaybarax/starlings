@@ -44,8 +44,16 @@ def strings(value, path, nonempty=True):
 
 
 def validate(data):
-    table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings"))
-    require(type(data["schema"]) is int and data["schema"] == 1, "schema", "only integer schema version 1 is supported")
+    table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port"))
+    require(type(data["schema"]) is int and data["schema"] in (1, 2), "schema", "only integer schema versions 1 and 2 are supported")
+    require(data["schema"] != 1 or "port" not in data, "port", "the [port] binding requires policy schema 2")
+    if "port" in data:
+        table(data["port"], "port", ("schema", "argv"))
+        require(type(data["port"]["schema"]) is int and data["port"]["schema"] == 1, "port.schema", "only integer port binding schema version 1 is supported")
+        argv = data["port"]["argv"]
+        require(type(argv) is list and bool(argv), "port.argv", "expected a nonempty argv array, not a shell command")
+        for i, arg in enumerate(argv):
+            require(type(arg) is str and "\x00" not in arg and (i != 0 or bool(arg.strip())), f"port.argv[{i}]", "expected a string without NUL; executable must be nonempty")
     text(data["project"], "project")
     if "requires_starlings" in data:
         wanted = data["requires_starlings"]
@@ -164,6 +172,17 @@ def validate(data):
     return data
 
 
+def port_binding_status(data):
+    """Describe port-binding availability without claiming an evaluation.
+
+    This is policy inspection only: it never invokes a port or compares plans.
+    """
+    validate(data)
+    if "port" not in data:
+        return {"binding": "opaque", "weakening_detection": "unsupported"}
+    return {"binding": "configured", "weakening_detection": "not-run", "port_schema": data["port"]["schema"]}
+
+
 def version_tuple(value):
     parts = [int(part) for part in re.findall(r"\d+", value)[:3]]
     return tuple(parts + [0] * (3 - len(parts)))
@@ -202,7 +221,7 @@ def render(data):
     def value(item):
         return json.dumps(item, ensure_ascii=False).replace("\x7f", "\\u007f")
     lines = [f"{key} = {value(data[key])}" for key in ("schema", "project", "staging", "release", "fully_verified_release", "requires_starlings") if key in data]
-    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity") if section in data), ("limits", data["limits"])]:
+    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port") if section in data), ("limits", data["limits"])]:
         lines.extend(["", f"[{section}]"])
         lines.extend(f"{key} = {value(item)}" for key, item in entries.items())
     return "\n".join(lines) + "\n"

@@ -1,0 +1,6 @@
+test_tables_roundtrip_and_errors (test_verifier.PolicyTableTests.test_tables_roundtrip_and_errors) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.003s
+
+OK
