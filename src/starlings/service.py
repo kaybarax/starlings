@@ -448,9 +448,16 @@ class AuthorityService:
                                "version": closed["version"], "evidence": evidence})
 
     def _classify_publish_window(self, window, inputs, candidate, local_head, input_digest, evidence_ref):
-        """Classify publication only from a matching journal and fresh remote heads; never write or retry."""
+        """Classify the logical publish outcome using the audit, journal and current refs."""
         try:
+            connection = self.context.store.connection
+            authority = str(self.authority)
+            trust = verifier.current_trust(connection, authority)
+            if trust is None or trust["digest"] != inputs["policy"]["digest"]:
+                return None
             policy = upstream.governing(self.context, self.authority, trusted_only=True)
+            if policy != inputs["policy"]["canonical"]:
+                return None
             release_branch, staging_branch = upstream.branches(policy)
             release_ref, staging_ref = f"refs/heads/{release_branch}", f"refs/heads/{staging_branch}"
             if window["target"] != release_ref or candidate != local_head:
@@ -468,27 +475,32 @@ class AuthorityService:
             local_post_staging = candidate if publish_staging else local_pre_staging
             if type(local_pre_staging) is not str:
                 return None
-            journal_rows = self.context.store.connection.execute(
+            journal_rows = connection.execute(
                 "SELECT id, state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created",
             ).fetchall()
             matching = []
             for row in journal_rows:
                 details = json.loads(row["details"])
-                if details.get("authority") == str(self.authority) and details.get("commit") == candidate:
-                    if (details.get("operationId") != window["operation_id"]
-                            or details.get("correlationId") != window["correlation_id"]):
+                same_subject = details.get("authority") == authority and details.get("commit") == candidate
+                same_operation = details.get("operationId") == window["operation_id"]
+                same_correlation = details.get("correlationId") == window["correlation_id"]
+                if same_subject or same_operation or same_correlation:
+                    if not (same_subject and same_operation and same_correlation):
                         return None
                     matching.append((row, details))
             if len(matching) > 1:
                 return None
             if not matching and observed == pre and local_staging == local_pre_staging:
-                push_events = self.context.store.connection.execute(
+                # The immutable window intent binds the original audited operation.
+                # upstream.run commits a git/push event before starting Git.
+                push_events = connection.execute(
                     "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'",
                     (window["operation_id"],),
                 ).fetchall()
                 if any(json.loads(event["record"]).get("operation") == "push" for event in push_events):
                     return None
-                return {"resolution": "not-published", "target": window["target"], "localHead": local_head,
+                return {"resolution": "not-published", "basis": "no-publish-intent-or-push-dispatch",
+                        "target": window["target"], "localHead": local_head,
                         "upstreamHeads": observed, "inputDigest": input_digest, "evidenceRef": evidence_ref}
             if not matching:
                 return None
@@ -496,18 +508,19 @@ class AuthorityService:
             expected_refspecs = [f"{candidate}:refs/heads/{release_branch}"]
             if publish_staging:
                 expected_refspecs.append(f"{candidate}:refs/heads/{staging_branch}")
-            if (details.get("expected") != pre or details.get("publish_staging") is not publish_staging
+            if (details.get("upstream") != upstream.redact(policy["authority"]["upstream"])
+                    or details.get("expected") != pre or details.get("publish_staging") is not publish_staging
                     or details.get("refspecs") != expected_refspecs):
                 return None
-            if (row["state"] in {"intent", "ambiguous", "complete"} and observed == post
+            if (row["state"] in {"intent", "ambiguous", "complete"} and observed == post and post != pre
                     and local_staging == local_post_staging):
-                return {"resolution": "published", "journalId": row["id"], "journalState": row["state"],
+                # The classification is scoped to the observed publication postcondition.
+                return {"resolution": "published", "basis": "observed-publication-postcondition",
+                        "journalId": row["id"], "journalState": row["state"],
                         "target": window["target"], "localHead": local_head, "upstreamHeads": observed,
                         "inputDigest": input_digest, "evidenceRef": evidence_ref}
-            if row["state"] == "failed" and observed == pre and local_staging == local_pre_staging:
-                return {"resolution": "not-published", "journalId": row["id"], "journalState": row["state"],
-                        "target": window["target"], "localHead": local_head, "upstreamHeads": observed,
-                        "inputDigest": input_digest, "evidenceRef": evidence_ref}
+            # A dispatched push can have applied and then been externally reverted.
+            # Nonzero status plus pre-heads cannot establish historical nonpublication.
         except Exception:
             return None
         return None

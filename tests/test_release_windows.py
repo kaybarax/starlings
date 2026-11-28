@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import inspect
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -486,20 +487,7 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
             self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
             self.assertIsNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
 
-    def test_coordinator_reconciles_publish_only_from_matching_journal_and_fresh_remote_heads(self):
-        mirror = self.make()
-        mirror.commit({"feature.txt": "publish reconcile\n"})
-        self.ready(mirror)
-        close = release_windows.close
-
-        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
-            if outcome == "success":
-                raise RuntimeError("simulated crash before terminal close")
-            return close(store, window_id, expected_version, outcome, **kwargs)
-
-        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
-            with self.assertRaises(RuntimeError):
-                self.release(mirror, "publish")
+    def reconcile_publish_window(self, mirror, evidence_ref):
         with mirror.context() as ctx:
             window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
             frozen = release_windows.frozen_inputs(ctx.store, window["id"])
@@ -519,19 +507,53 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
                 ),
                 mirror.authority,
             )
-            response = service.call(Request(
+            request = Request(
                 "recovery.reconcile",
                 {"resourceType": "release-window", "windowId": window["id"],
                  "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
-                 "evidenceRef": "test:published-journal"},
+                 "evidenceRef": evidence_ref},
                 {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
-            ))
+            )
+            refs_before = [
+                gitops.git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+                for repository in (mirror.authority, mirror.upstream)
+            ]
+            journal_query = "SELECT * FROM authority_journal ORDER BY id"
+            journal_before = ctx.store.connection.execute(journal_query).fetchall()
+            with patch("starlings.upstream.run", wraps=upstream.run) as remote_git, patch(
+                    "starlings.upstream.recover_publish") as recover:
+                response = service.call(request)
+            recover.assert_not_called()
+            self.assertEqual([call.args[1] for call in remote_git.call_args_list], ["ls-remote"])
+            self.assertEqual(ctx.store.connection.execute(journal_query).fetchall(), journal_before)
+            self.assertEqual([
+                gitops.git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+                for repository in (mirror.authority, mirror.upstream)
+            ], refs_before)
             self.assertTrue(response.ok, response.error)
-            self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
-            self.assertEqual(response.data["evidence"]["resolution"], "published")
-            self.assertIsNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+            return response.data, release_windows.active_for_authority(ctx.store, str(mirror.authority))
 
-    def test_coordinator_keeps_publish_intent_ambiguous_when_fresh_remote_is_pre_state(self):
+    def test_coordinator_reconciles_publish_only_from_matching_journal_and_fresh_remote_heads(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish reconcile\n"})
+        self.ready(mirror)
+        close = release_windows.close
+
+        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
+            if outcome == "success":
+                raise RuntimeError("simulated crash before terminal close")
+            return close(store, window_id, expected_version, outcome, **kwargs)
+
+        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
+            with self.assertRaises(RuntimeError):
+                self.release(mirror, "publish")
+        data, active = self.reconcile_publish_window(mirror, "test:published-journal")
+        self.assertEqual((data["state"], data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(data["evidence"]["resolution"], "published")
+        self.assertEqual(data["evidence"]["basis"], "observed-publication-postcondition")
+        self.assertIsNone(active)
+
+    def test_coordinator_keeps_unconfirmed_publish_ambiguous_when_fresh_remote_is_pre_state(self):
         mirror = self.make()
         mirror.commit({"feature.txt": "unknown publish\n"})
         self.ready(mirror)
@@ -554,69 +576,70 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
                 "starlings.upstream.heads", side_effect=fail_owner_readback):
             refused = self.release(mirror, "publish", "failed")
         self.assertEqual(refused.code, "publish-unconfirmed")
-        with mirror.context() as ctx:
-            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
-            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
-            head = gitops.ref_value(mirror.authority, window["target"])
-            lease = ctx.store.connection.execute(
-                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
-            ).fetchone()
-            ctx.store.clock = lambda: lease["expires"] + 1
-            service = AuthorityService(
-                ctx,
-                AuthorityContext(
-                    ModeConfiguration.bootstrap({
-                        "deploymentMode": "cooperative", "modeGeneration": "1",
-                        "modeConfigurationDigest": "sha256:" + "a" * 64,
-                    }),
-                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
-                ),
-                mirror.authority,
-            )
-            response = service.call(Request(
-                "recovery.reconcile",
-                {"resourceType": "release-window", "windowId": window["id"],
-                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
-                 "evidenceRef": "test:ambiguous-publish"},
-                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
-            ))
-            self.assertTrue(response.ok, response.error)
-            self.assertEqual((response.data["state"], response.data["outcome"]), ("ambiguous", "ambiguous"))
-            self.assertIsNotNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+        data, active = self.reconcile_publish_window(mirror, "test:ambiguous-publish")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
 
-    def test_coordinator_reconciles_known_publish_refusal_from_failed_journal_and_pre_heads(self):
+    def test_coordinator_keeps_publish_intent_ambiguous_when_fresh_remote_is_pre_state(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish intent\n"})
+        self.ready(mirror)
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
+        actual_run = subprocess.run
+
+        def interrupt_dispatch(argv, *args, **kwargs):
+            if "push" in argv and "--atomic" in argv:
+                raise RuntimeError("interrupted after durable push dispatch record")
+            return actual_run(argv, *args, **kwargs)
+
+        with patch("starlings.upstream.subprocess.run", side_effect=interrupt_dispatch):
+            with self.assertRaisesRegex(RuntimeError, "after durable push dispatch record"):
+                self.release(mirror, "publish")
+        self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+        with mirror.context() as ctx:
+            row = ctx.store.connection.execute(
+                "SELECT state FROM authority_journal WHERE operation = 'publish'",
+            ).fetchone()
+            self.assertEqual(row["state"], "intent")
+
+        data, active = self.reconcile_publish_window(mirror, "test:publish-intent")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
+
+    def test_coordinator_keeps_applied_then_reverted_publish_ambiguous(self):
         mirror = self.make()
         mirror.commit({"feature.txt": "publish refused\n"})
         self.ready(mirror)
-        actual_run = upstream.run
+        actual_run = subprocess.run
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
 
-        def refuse_push(repository, *args):
-            if args and args[0] == "push":
-                return SimpleNamespace(returncode=1, stdout="", stderr="known refusal")
-            return actual_run(repository, *args)
+        def lose_acknowledgement_after_revert(argv, *args, **kwargs):
+            result = actual_run(argv, *args, **kwargs)
+            if "push" in argv and "--atomic" in argv:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                applied = {branch: mirror.head(branch) for branch in pre}
+                candidate = mirror.head("main", mirror.authority)
+                self.assertNotEqual(pre, applied)
+                self.assertEqual(applied, dict.fromkeys(pre, candidate))
+                transaction = "".join(
+                    f"update refs/heads/{branch} {old} {applied[branch]}\n"
+                    for branch, old in pre.items()
+                )
+                reverted = actual_run(
+                    ["git", "-C", str(mirror.upstream), "update-ref", "--stdin"],
+                    input=transaction, text=True, capture_output=True, check=True,
+                )
+                self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+                self.assertEqual(reverted.returncode, 0, reverted.stderr)
+                return subprocess.CompletedProcess(argv, 1, "", "injected lost push acknowledgement")
+            return result
 
-        with patch("starlings.upstream.run", side_effect=refuse_push):
+        with patch("starlings.upstream.subprocess.run", side_effect=lose_acknowledgement_after_revert):
             refused = self.release(mirror, "publish", "failed")
         self.assertEqual(refused.code, "publish-refused")
         with mirror.context() as ctx:
             window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
             frozen = release_windows.frozen_inputs(ctx.store, window["id"])
-            head = gitops.ref_value(mirror.authority, window["target"])
-            lease = ctx.store.connection.execute(
-                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
-            ).fetchone()
-            ctx.store.clock = lambda: lease["expires"] + 1
-            service = AuthorityService(
-                ctx,
-                AuthorityContext(
-                    ModeConfiguration.bootstrap({
-                        "deploymentMode": "cooperative", "modeGeneration": "1",
-                        "modeConfigurationDigest": "sha256:" + "a" * 64,
-                    }),
-                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
-                ),
-                mirror.authority,
-            )
             journal = ctx.store.connection.execute(
                 "SELECT state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created DESC LIMIT 1",
             ).fetchone()
@@ -634,21 +657,49 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
             if publish_staging:
                 expected_refspecs.append(f"{frozen['inputs']['candidate']['commit']}:refs/heads/dev")
             self.assertEqual(details["refspecs"], expected_refspecs)
-            classified = service._classify_publish_window(
-                window, frozen["inputs"], frozen["inputs"]["candidate"]["commit"], head,
-                frozen["digest"], "test:failed-publish-journal",
-            )
-            self.assertIsNotNone(classified, {"details": details, "refs": frozen["inputs"]["refs"]})
-            response = service.call(Request(
-                "recovery.reconcile",
-                {"resourceType": "release-window", "windowId": window["id"],
-                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
-                 "evidenceRef": "test:failed-publish-journal"},
-                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
-            ))
-            self.assertTrue(response.ok, response.error)
-            self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
-            self.assertEqual(response.data["evidence"]["resolution"], "not-published")
+            push_events = [
+                json.loads(event["record"]) for event in ctx.store.connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git' ORDER BY rowid",
+                    (window["operation_id"],),
+                )
+                if json.loads(event["record"])["operation"] == "push"
+            ]
+            self.assertEqual([event["status"] for event in push_events], [None, 1])
+            self.assertTrue(all(event["correlationId"] == window["correlation_id"] for event in push_events))
+
+        data, active = self.reconcile_publish_window(mirror, "test:reverted-publish")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
+
+    def test_coordinator_reconciles_publish_refused_before_intent_and_dispatch(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "pre-dispatch refusal\n"})
+        self.ready(mirror)
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
+
+        def refuse_before_dispatch(point, _details):
+            if point == "before-push":
+                raise upstream.Failure("failed", "test-pre-dispatch-refusal", "refused before Git dispatch")
+
+        refused = self.release(mirror, "publish", "failed", hook=refuse_before_dispatch)
+        self.assertEqual(refused.code, "test-pre-dispatch-refusal")
+        self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            self.assertIsNone(ctx.store.connection.execute(
+                "SELECT id FROM authority_journal WHERE operation = 'publish'",
+            ).fetchone())
+            events = [json.loads(row["record"]) for row in ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'",
+                (window["operation_id"],),
+            )]
+            self.assertNotIn("push", [event["operation"] for event in events])
+
+        data, active = self.reconcile_publish_window(mirror, "test:pre-dispatch-refusal")
+        self.assertEqual((data["state"], data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(data["evidence"]["resolution"], "not-published")
+        self.assertEqual(data["evidence"]["basis"], "no-publish-intent-or-push-dispatch")
+        self.assertIsNone(active)
 
     def test_release_capability_allows_own_journaled_writes_and_refuses_competitors(self):
         mirror = self.make()
