@@ -642,10 +642,11 @@ def _owner_failure(service, batch, exc, partial=None):
     data = (owner_result if type(owner_result) is dict else
             partial if type(partial) is dict and (partial.get("actions") or partial.get("skipped") or partial.get("parked")) else
             exc.data if type(exc.data) is dict else {})
+    owner_error = {"status": exc.status, "code": exc.code, "message": exc.message}
+    if exc.data is not None:
+        owner_error["data"] = exc.data
     try:
-        artifact = _capture(service, batch, exc.status, data,
-                            error={"code": exc.code, "message": "owner_rejected_request",
-                                   "ownerData": exc.data if type(exc.data) is dict else None})
+        artifact = _capture(service, batch, exc.status, data, error=owner_error)
     except ArtifactError as artifact_error:
         reason = artifact_error.code[:64]
         return Response(False, error=ApiError.create(
