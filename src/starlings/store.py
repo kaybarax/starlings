@@ -688,11 +688,13 @@ class Store:
             raise RequestConflict(f"{scope} {key} was already recorded with different arguments")
         return True
 
-    def acquire(self, resource, owner, seconds):
+    def acquire(self, resource, owner, seconds, *, admission_check=None):
         if not 0 < seconds <= 86400:
             raise ValueError("lease seconds must be between 1 and 86400")
         with self.transaction() as c:
             now = self.clock()
+            if admission_check is not None:
+                admission_check(c)
             row = c.execute("SELECT owner, expires FROM leases WHERE resource = ?", (resource,)).fetchone()
             if row is not None and row["expires"] > now:
                 raise LeaseHeld(f"lease {resource} is held by {row['owner']} until {row['expires']}")

@@ -1,13 +1,16 @@
-"""Durable cooperative release-window lifecycle.
+"""Durable cooperative release-window lifecycle and command serialization.
 
-The release window is deliberately a small lifecycle record. It does not freeze
-release inputs, hold staging writes, queue requests, or replace the existing
-promotion/publication journals. An unresolved effect stays active until an
-operator or a later recovery path can establish its outcome.
+The window freezes release inputs and serializes Starlings-owned integration
+writes. An opaque in-process permit lets the release operation perform its own
+expected-value, journaled writes. This is request-bound command authority only;
+it is not an OS or same-process security boundary and cannot stop direct Git or
+provider writes. Those remain detection-only and are parked by provenance
+verification. Queueing and abandoned-window reconciliation are later work.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import secrets
@@ -25,6 +28,80 @@ class WindowConflict(WindowError):
 
 class StaleWindowVersion(WindowError):
     """A caller attempted to mutate a stale release-window version."""
+
+
+_PERMIT_MINT = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _ReleaseWritePermit:
+    """Unforgeable-in-request-process permission for one composed release."""
+
+    _mint: object
+    store: object
+    window_id: str
+    authority: str
+    operation_id: str
+    correlation_id: str
+    audit_context: object
+
+    @classmethod
+    def issue(cls, mint, store, row, context):
+        if mint is not _PERMIT_MINT:
+            raise TypeError("release write permits are issued by the release-window owner")
+        return cls(mint, store, row["id"], row["authority"], row["operation_id"], row["correlation_id"], context)
+
+
+def issue_write_permit(store, window_id):
+    """Issue an internal capability bound to the active release's server context."""
+    event = audit.current()
+    if event is None or event[0] is not store:
+        raise audit.AuditFailure("release write permit requires the current store audit context")
+    _, context = event
+    if context.method != "release.execute":
+        raise audit.AuditFailure("release write permit requires the internal release operation")
+    row = store.connection.execute("SELECT * FROM release_windows WHERE id = ?", (window_id,)).fetchone()
+    if row is None or row["state"] != "open":
+        raise WindowConflict("release write permit requires an open release window")
+    if context.operation_id != row["operation_id"] or context.correlation_id != row["correlation_id"]:
+        raise audit.AuditFailure("release write permit context does not match the window operation")
+    return _ReleaseWritePermit.issue(_PERMIT_MINT, store, row, context)
+
+
+def require_write_admission(store, authority, permit=None, *, connection=None):
+    """Refuse competing Starlings writes while an authority release is active.
+
+    This serializes cooperating Starlings commands. It cannot prevent direct Git
+    or provider writes, which remain subject to provenance detection and parks.
+    """
+    c = connection or store.connection
+    row = c.execute(
+        "SELECT * FROM release_windows WHERE authority = ? "
+        "AND state IN ('open', 'parked', 'closing', 'ambiguous') ORDER BY opened LIMIT 1",
+        (authority,),
+    ).fetchone()
+    if row is None:
+        return
+    event = audit.current()
+    context = event[1] if event is not None and event[0] is store else None
+    valid = (
+        isinstance(permit, _ReleaseWritePermit)
+        and permit._mint is _PERMIT_MINT
+        and permit.store is store
+        and permit.window_id == row["id"]
+        and permit.authority == authority
+        and permit.operation_id == row["operation_id"]
+        and permit.correlation_id == row["correlation_id"]
+        and context is permit.audit_context
+        and context is not None
+        and context.method == "release.execute"
+        and context.operation_id == permit.operation_id
+        and context.correlation_id == permit.correlation_id
+    )
+    if not valid:
+        raise WindowConflict(
+            f"release window {row['id']} is {row['state']}; competing Starlings writes are serialized until it closes"
+        )
 
 
 _OUTCOMES = ("success", "failure", "reconciled")
@@ -63,6 +140,16 @@ def active(store, authority, target):
         "SELECT * FROM release_windows WHERE authority = ? AND target = ? "
         "AND state IN ('open', 'parked', 'closing', 'ambiguous')",
         (authority, target),
+    ).fetchone()
+    return _row(row)
+
+
+def active_for_authority(store, authority):
+    """Return any unresolved window for an authority."""
+    row = store.connection.execute(
+        "SELECT * FROM release_windows WHERE authority = ? "
+        "AND state IN ('open', 'parked', 'closing', 'ambiguous') ORDER BY opened LIMIT 1",
+        (authority,),
     ).fetchone()
     return _row(row)
 
@@ -119,7 +206,8 @@ def freeze_inputs(store, window_id, inputs):
         return {"inputs": snapshot, "digest": digest, "frozen": now, "replayed": False}
 
 
-def begin(store, authority, target, *, operation_id, correlation_id, request_digest):
+def begin(store, authority, target, *, operation_id, correlation_id, request_digest,
+          protected_targets=()):
     """Open a window once; exact retries return the original durable record."""
     for value, name in ((authority, "authority"), (target, "target"),
                         (operation_id, "operation id"), (correlation_id, "correlation id"),
@@ -151,6 +239,14 @@ def begin(store, authority, target, *, operation_id, correlation_id, request_dig
         if held is not None:
             raise WindowConflict(f"release window {held['id']} is still {held['state']}")
         now = store.clock()
+        for resource in protected_targets:
+            lease = connection.execute(
+                "SELECT owner, expires FROM leases WHERE resource = ?", (resource,),
+            ).fetchone()
+            if lease is not None and lease["expires"] > now:
+                raise WindowConflict(
+                    f"cannot open release window while Starlings command lease {resource} is held by {lease['owner']}"
+                )
         identifier = "window_" + secrets.token_hex(16)
         evidence = _json({"phase": "release-started"})
         audit.append(store, context, "intent", expected={

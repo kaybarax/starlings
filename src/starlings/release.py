@@ -223,11 +223,11 @@ def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, al
 
 
 def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say):
-    _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds)
-    authority = upstream.location(ctx, authority)
-    release_branch, staging_branch = synced["release"], synced["staging"]
-    release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
-    result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
+    # Resolve the trusted integration target without refreshing it. The durable
+    # window must exist before sync can update authority refs.
+    authority = upstream.location(ctx, authority, create=True)
+    policy = upstream.governing(ctx, authority, result=result)
+    release_branch, staging_branch = upstream.branches(policy)
     active_audit = audit.current()
     if active_audit is None or active_audit[0] is not ctx.store:
         raise audit.AuditFailure("release window requires the current store audit context")
@@ -243,6 +243,10 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
             operation_id=audit_context.operation_id,
             correlation_id=audit_context.correlation_id,
             request_digest=request_digest,
+            protected_targets=(
+                f"target:{authority}:refs/heads/{release_branch}",
+                f"target:{authority}:refs/heads/{staging_branch}",
+            ),
         )
     except WindowConflict as exc:
         held = release_windows.active(ctx.store, str(authority), target)
@@ -255,10 +259,16 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
             "release_window_id": window["id"], "state": window["state"], "version": window["version"],
         })
     result["release_window"] = {"id": window["id"]}
+    permit = release_windows.issue_write_permit(ctx.store, window["id"])
     try:
+        _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds,
+                         _release_permit=permit)
+        release_branch, staging_branch = synced["release"], synced["staging"]
+        release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
+        result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
         outcome = _run_synced_release(
             ctx, authority, mode, approve, by, timeout, owner, seconds,
-            allow_unprotected, interrupt, result, step, say, synced,
+            allow_unprotected, interrupt, result, step, say, synced, permit,
         )
     except BaseException as exc:
         current = release_windows.get(ctx.store, window["id"])
@@ -294,7 +304,7 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
 
 
 def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, seconds,
-                        allow_unprotected, interrupt, result, step, say, synced):
+                        allow_unprotected, interrupt, result, step, say, synced, permit):
     release_branch, staging_branch = synced["release"], synced["staging"]
     release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
     if synced.get("note"):
@@ -307,7 +317,7 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, result["plan_id"])
         result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": result["plan_id"]}
         say(f"unpublished promotion {promoted} (receipt {synced['unpublished']['receipt_id']}) is already verified against these heads")
-        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted)
+        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
     if gitops.is_ancestor(authority, staging_head, release_head):
         result["state"] = "nothing-to-release"
         say(f"Nothing to release: {release_branch} already contains {staging_branch}.")
@@ -362,29 +372,36 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         return "ok", result
     ctx.hook("release-before-promote", {"batch": batch, "plan": plan["plan_id"], "receipt": run["receipt_id"]})
     validate_frozen_release_inputs(ctx, result["release_window"]["id"], "promote", authority)
-    if step("reread", upstream.heads, authority, policy) != (release_head, staging_head):
+    reread = step("reread", upstream.heads, authority, policy)
+    if reread != (release_head, staging_head):
+        if upstream.has_enrolled_provenance(ctx, authority):
+            step(
+                "verify-upstream-movement", upstream.verify_release_window_movement,
+                ctx, authority, owner, seconds, _release_permit=permit,
+            )
         raise Failure("stale", "upstream-moved", f"the upstream {release_branch} or {staging_branch} moved during the checks. Nothing was promoted or published. Run the release again for the new heads.")
     target = f"refs/heads/{release_branch}"
-    _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected)
+    _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit)
     if landed.get("repeated") and gitops.resolve(authority, target) == release_head:
-        step("restore", promotion.restore, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected)
+        step("restore", promotion.restore, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit)
         say("restored the recorded landing of this verified candidate, which had been set aside")
     promoted = gitops.resolve(authority, target)
     if promoted != candidate:
         raise Failure("stale", "stale", f"authority {release_branch} is {promoted}, not the verified candidate {candidate}. Nothing was published.")
     result["promotion_id"] = landed.get("promotion_id")
     say(f"promoted: authority {release_branch} is {promoted}")
-    return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted)
+    return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
 
 
-def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted):
+def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit):
     if mode != "publish":
         result["state"] = "unpublished" if mode == "dry-run" or "promote" not in result["steps"] else "promoted"
         say(f"Not published: authority {result['release']} {promoted} waits for starlings release --publish.")
         return "ok", result
     if result.get("release_window"):
         validate_frozen_release_inputs(ctx, result["release_window"]["id"], "publish", authority)
-    _, published = step("publish", upstream.publish, ctx, authority, owner, seconds)
+    _, published = step("publish", upstream.publish, ctx, authority, owner, seconds,
+                        _release_permit=permit)
     result.update({"state": "published", "published": published["refspecs"] if published.get("published") else [], "upstream_heads": published["upstream_heads"]})
     say(f"published: upstream {' and '.join(sorted(name for name, sha in published['upstream_heads'].items() if sha == promoted))} at {promoted}")
     return "ok", result

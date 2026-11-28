@@ -196,7 +196,7 @@ def batch_command(args):
                 expected["authorityDigest"] = hashlib.sha256(str(value).encode("utf-8")).hexdigest()
             elif type(value) is str and value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
                 expected[name] = value
-        method = args.command + ("." + args.action if getattr(args, "action", None) else "")
+        method = "release.execute" if args.command == "release" else args.command + ("." + args.action if getattr(args, "action", None) else "")
         with audit.scope(ctx.store, method=method, expected=expected) as audit_context:
             result = _batch_command(ctx, args)
             audit.set_outcome(audit_context, "returned:" + result[0] if isinstance(result, tuple) and result else "returned:ok")

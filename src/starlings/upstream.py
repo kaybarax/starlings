@@ -19,7 +19,7 @@ import re
 import secrets
 import subprocess
 
-from . import audit, gitops, provenance, signer
+from . import audit, gitops, provenance, release_windows, signer
 from .batches import Failure, default_owner, invalid
 from .policy import PolicyError, parse
 from .store import LeaseHeld, LeaseLost
@@ -183,16 +183,30 @@ def landed_release(ctx, authority, policy, commit, release_head, staging_head):
 
 
 @contextmanager
-def target_leases(ctx, authority, policy, owner, seconds, result):
+def target_leases(ctx, authority, policy, owner, seconds, result, *, release_permit=None):
     owner = owner or default_owner()
     held = []
     try:
         for branch in sorted(set(branches(policy))):
-            held.append(ctx.store.acquire(f"target:{authority}:refs/heads/{branch}", owner, seconds))
+            held.append(ctx.store.acquire(
+                f"target:{authority}:refs/heads/{branch}", owner, seconds,
+                admission_check=lambda connection: release_windows.require_write_admission(
+                    ctx.store, str(authority), release_permit, connection=connection,
+                ),
+            ))
     except LeaseHeld as exc:
         for lease in held:
             ctx.store.release(lease)
         raise Failure("blocked", "lease-held", f"{exc}; another promotion, trust or authority command holds it; retry") from exc
+    except release_windows.WindowConflict as exc:
+        for lease in held:
+            ctx.store.release(lease)
+        active = release_windows.active_for_authority(ctx.store, str(authority))
+        raise Failure("blocked", "release-window-active", str(exc), {
+            "release_window_id": active["id"] if active else None,
+            "state": active["state"] if active else None,
+            "assurance": "starlings-command-serialized; external-writes-detection-only",
+        }) from exc
 
     def still_held():
         with ctx.store.transaction() as tx:
@@ -369,6 +383,62 @@ def verify_enrolled_heads(ctx, authority, policy, ours, upstream_heads, result, 
     return pending_publish is not None
 
 
+def has_enrolled_provenance(ctx, authority):
+    """Whether either mirror integration target has an active baseline.
+
+    Corrupt baseline state counts as enrolled so the verification path can
+    persist a park instead of silently falling back to legacy mirror behavior.
+    """
+    authority = location(ctx, authority)
+    authority_identity = str(authority)
+    policy = governing(ctx, authority, trusted_only=True)
+    for branch in branches(policy):
+        target_ref = f"refs/heads/{branch}"
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, authority_identity, target_ref)
+        except (ValueError, TypeError):
+            return True
+        if baseline is not None:
+            return True
+    return False
+
+
+def verify_release_window_movement(ctx, authority, owner=None, seconds=600, *, _release_permit=None):
+    """Verify current remote heads without refreshing authority integration refs.
+
+    This is used after a release's frozen upstream heads move during checks.
+    The mirror fetch updates only ``refs/upstream/*``; the existing staged-only
+    verifier parks unexplained remote movement, while authority branch refs
+    remain at the frozen release inputs.
+    """
+    authority = location(ctx, authority)
+    result = {}
+    initial_trust = current_trust(ctx.store.connection, str(authority))
+    initial_trust_digest = initial_trust["digest"] if initial_trust is not None else None
+    policy = governing(ctx, authority, trusted_only=True, result=result)
+    lease_context = target_leases(
+        ctx, authority, policy, owner, seconds, result,
+        release_permit=_release_permit,
+    )
+    with lease_context as still_held:
+        ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_only=True)
+        release, staging = branches(policy)
+        remote_heads = heads(authority, policy)
+        fetch(authority, policy, remote_heads)
+        still_held()
+        ours = {
+            release: gitops.resolve(authority, f"refs/heads/{release}"),
+            staging: gitops.resolve(authority, f"refs/heads/{staging}"),
+        }
+        verify_enrolled_heads(
+            ctx, authority, policy, ours,
+            {release: remote_heads[0], staging: remote_heads[1]}, result,
+        )
+        still_held()
+    return {"remote_heads": {release: remote_heads[0], staging: remote_heads[1]},
+            "authority_heads": ours, "provenance": result.get("provenance", {})}
+
+
 def unresolved_failure(operation, row, details, observed):
     return Failure("stale", f"{operation}-recovery", f"{operation} journal {row['id']} is unresolved: the observed refs match neither its recorded precondition nor postcondition. Nothing further was written; inspect the journal details and refs, then resolve the mismatch before retrying.", {"journal_id": row["id"], "expected": details, "observed": observed})
 
@@ -458,7 +528,7 @@ def recover_discard(ctx, authority, policy, upstream_heads):
     return retry
 
 
-def sync(ctx, authority=None, owner=None, seconds=600):
+def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
     wanted = Path(authority) if authority is not None else ctx.root / "authority.git"
     result = {}
     identity = str(wanted.resolve())
@@ -468,7 +538,12 @@ def sync(ctx, authority=None, owner=None, seconds=600):
     authority = location(ctx, authority, create=True)
     result["first_use"] = not gitops.git(authority, "for-each-ref", "--count=1", "refs/heads").stdout.strip()
     release, staging = branches(policy)
-    with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
+    lease_context = (
+        target_leases(ctx, authority, policy, owner, seconds, result)
+        if _release_permit is None
+        else target_leases(ctx, authority, policy, owner, seconds, result, release_permit=_release_permit)
+    )
+    with lease_context as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest)
         for branch in branches(policy):
             try:
@@ -517,7 +592,7 @@ def sync(ctx, authority=None, owner=None, seconds=600):
     return "ok", result
 
 
-def publish(ctx, authority=None, owner=None, seconds=600):
+def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
     authority = location(ctx, authority)
     result = {}
     initial_trust = current_trust(ctx.store.connection, str(authority))
@@ -525,7 +600,12 @@ def publish(ctx, authority=None, owner=None, seconds=600):
     policy = governing(ctx, authority, trusted_only=True, result=result)
     url, with_staging = policy["authority"]["upstream"], bool(policy["authority"].get("publish_staging", False))
     release, staging = branches(policy)
-    with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
+    lease_context = (
+        target_leases(ctx, authority, policy, owner, seconds, result)
+        if _release_permit is None
+        else target_leases(ctx, authority, policy, owner, seconds, result, release_permit=_release_permit)
+    )
+    with lease_context as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_only=True)
         for branch in (release, staging):
             target_ref = f"refs/heads/{branch}"
@@ -639,14 +719,19 @@ def publish(ctx, authority=None, owner=None, seconds=600):
     return "ok", result
 
 
-def discard(ctx, authority=None, force=False, owner=None, seconds=600):
+def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _release_permit=None):
     authority = location(ctx, authority)
     result = {"discarded": []}
     initial_trust = current_trust(ctx.store.connection, str(authority))
     initial_trust_digest = initial_trust["digest"] if initial_trust is not None else None
     policy = governing(ctx, authority, result=result)
     release, staging = branches(policy)
-    with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
+    lease_context = (
+        target_leases(ctx, authority, policy, owner, seconds, result)
+        if _release_permit is None
+        else target_leases(ctx, authority, policy, owner, seconds, result, release_permit=_release_permit)
+    )
+    with lease_context as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest)
         for branch in (release, staging):
             target_ref = f"refs/heads/{branch}"

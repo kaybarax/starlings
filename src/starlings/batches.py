@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import socket
 
-from . import gitops, provenance
+from . import gitops, provenance, release_windows
 from .contracts import Assembly, Candidate
 from .policy import parse
 from .state import prepare as prepare_state
@@ -749,7 +749,8 @@ def apply_resolution(ctx, b, old, tips, names, resolution, review, result):
     return gitops.commit_tree(mirror, tree, (old, *tips), message, b["created"], batch_identity(b)), tree
 
 
-def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None, allow_unprotected=False):
+def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
+          allow_unprotected=False, *, _release_permit=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
@@ -775,9 +776,21 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     from . import enforcement
     hooks = enforcement.hook_guard(c, str(authority), allow_unprotected)
     try:
-        lease = ctx.store.acquire(f"target:{authority}:{target}", owner, seconds)
+        lease = ctx.store.acquire(
+            f"target:{authority}:{target}", owner, seconds,
+            admission_check=lambda connection: release_windows.require_write_admission(
+                ctx.store, str(authority), _release_permit, connection=connection,
+            ),
+        )
     except LeaseHeld as exc:
         raise Failure("blocked", "lease-held", str(exc)) from exc
+    except release_windows.WindowConflict as exc:
+        active = release_windows.active_for_authority(ctx.store, str(authority))
+        raise Failure("blocked", "release-window-active", str(exc), {
+            "release_window_id": active["id"] if active else None,
+            "state": active["state"] if active else None,
+            "assurance": "starlings-command-serialized; external-writes-detection-only",
+        }) from exc
     result = {"batch": batch, "mode": gate["mode"], "scope": gate["scope"], "target": target, "authority": str(authority), "candidates": [], "lease_taken_over": lease["taken_over"]}
     status = "ok"
     try:

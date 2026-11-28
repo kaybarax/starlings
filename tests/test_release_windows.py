@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from starlings import audit, release_windows, store, upstream
+from starlings import audit, batches, promotion, provenance, release_windows, store, upstream
 from test_release import FAIL, ReleaseCase
 
 
@@ -111,6 +111,97 @@ class ReleaseWindowStateTests(unittest.TestCase):
         self.store.close()
         self.store = store.Store(self.path)
         self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["id"], opened["id"])
+
+    def test_begin_and_writer_admission_serialize_both_sides_of_the_race(self):
+        authority = "authority-A"
+        targets = ("target:authority-A:refs/heads/main", "target:authority-A:refs/heads/dev")
+        clock = [100.0]
+        self.store.clock = lambda: clock[0]
+
+        # A command that got its integration lease first prevents the window
+        # from opening while its admitted write is still in flight.
+        writer = self.store.acquire(targets[1], "writer-first", 30)
+        barrier = threading.Barrier(2, timeout=5)
+        result = {}
+
+        def opener_after_writer():
+            barrier.wait()
+            other_store = store.Store(self.path, clock=lambda: clock[0])
+            try:
+                with audit.scope(other_store, method="release.execute", operation_id="op-writer-first") as context:
+                    result["first"] = release_windows.begin(
+                        other_store, authority, "refs/heads/main",
+                        operation_id=context.operation_id, correlation_id=context.correlation_id,
+                        request_digest="a" * 64, protected_targets=targets,
+                    )
+            except release_windows.WindowConflict as exc:
+                result["first"] = exc
+            finally:
+                other_store.close()
+
+        thread = threading.Thread(target=opener_after_writer)
+        thread.start()
+        barrier.wait()
+        thread.join()
+        self.assertIsInstance(result["first"], release_windows.WindowConflict)
+        self.assertEqual(self.store.connection.execute("SELECT count(*) FROM release_windows").fetchone()[0], 0)
+        self.store.release(writer)
+
+        # If the opener gets the transaction first, a later target lease and
+        # the admission check are one transaction: no competing ref writer can
+        # slip between them. The injected clock keeps expiry deterministic.
+        with audit.scope(self.store, method="release.execute", operation_id="op-window-first") as context:
+            opened = release_windows.begin(
+                self.store, authority, "refs/heads/main",
+                operation_id=context.operation_id, correlation_id=context.correlation_id,
+                request_digest="b" * 64, protected_targets=targets,
+            )
+        writer_barrier = threading.Barrier(2, timeout=5)
+        writer_result = {}
+
+        def writer_after_window():
+            writer_store = store.Store(self.path, clock=lambda: clock[0])
+            try:
+                writer_barrier.wait()
+                writer_store.acquire(
+                    targets[1], "writer-after-window", 30,
+                    admission_check=lambda connection: release_windows.require_write_admission(
+                        writer_store, authority, connection=connection,
+                    ),
+                )
+            except release_windows.WindowConflict as exc:
+                writer_result["outcome"] = exc
+            finally:
+                writer_store.close()
+
+        thread = threading.Thread(target=writer_after_window)
+        thread.start()
+        writer_barrier.wait()
+        thread.join()
+        self.assertIsInstance(writer_result.get("outcome"), release_windows.WindowConflict)
+        self.assertIsNone(self.store.connection.execute(
+            "SELECT 1 FROM leases WHERE resource = ?", (targets[1],),
+        ).fetchone())
+        self.assertEqual(opened["state"], "open")
+        with audit.scope(self.store, method="release.execute", operation_id="op-window-first"):
+            release_windows.close(
+                self.store, opened["id"], opened["version"], "success",
+                evidence={"fixture": "writer-admission-checked"},
+            )
+
+        # Even a matching persisted operation ID and correlation ID in a new
+        # audit context does not reproduce the request-bound capability.
+        with audit.scope(self.store, method="release.execute", operation_id="op-capability", correlation_id="corr-capability") as context:
+            window = release_windows.begin(
+                self.store, authority, "refs/heads/main",
+                operation_id=context.operation_id, correlation_id=context.correlation_id,
+                request_digest="c" * 64,
+            )
+            permit = release_windows.issue_write_permit(self.store, window["id"])
+        with audit.scope(self.store, method="release.execute", operation_id="op-capability", correlation_id="corr-capability"):
+            with self.assertRaises(release_windows.WindowConflict):
+                release_windows.require_write_admission(self.store, authority, permit)
+        clock[0] += 1
 
     def test_frozen_inputs_are_immutable_across_retry_and_store_reopen(self):
         opened = self.start()
@@ -247,6 +338,102 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
         self.assertEqual(refused.code, "checks-failed")
         rows = self.window_rows(failed)
         self.assertEqual((rows[0]["state"], rows[0]["outcome"]), ("closed", "failure"))
+
+    def test_release_capability_allows_own_journaled_writes_and_refuses_competitors(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "serialized\n"})
+        self.ready(mirror)
+        self.call(mirror, batches.prepare, "competitor", ["ledger"], str(mirror.authority))
+        self.call(mirror, batches.freeze, "competitor", "ledger")
+        refusals = []
+
+        def compete(point, info):
+            if point != "release-before-promote":
+                return
+            attempts = (
+                (upstream.sync, (), {}),
+                (upstream.publish, (), {}),
+                (upstream.discard, (), {}),
+                (upstream.sync, (), {"_release_permit": {"held": True, "soleWriter": True}}),
+                (promotion.promote, (info["plan"], info["receipt"]), {}),
+                (batches.stage, ("competitor", ["ledger"]), {}),
+            )
+            for function, args, kwargs in attempts:
+                refused = self.call(mirror, function, *args, expected="blocked", **kwargs)
+                refusals.append(refused.code)
+
+        outcome = self.release(mirror, "publish", hook=compete)
+        self.assertEqual(outcome["state"], "published")
+        self.assertEqual(refusals, ["release-window-active"] * 6)
+        self.assertEqual(len(self.landed(mirror)), 1)
+        with mirror.context() as ctx:
+            rows = [dict(row) for row in ctx.store.connection.execute(
+                "SELECT operation, state FROM authority_journal ORDER BY created"
+            )]
+        self.assertTrue(any(row == {"operation": "publish", "state": "complete"} for row in rows))
+
+    def test_release_opens_window_before_sync_and_parks_real_remote_movement(self):
+        mirror = self.make()
+        self.ready(mirror)
+        original = {branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")}
+        with mirror.context() as ctx:
+            for branch, head in original.items():
+                provenance.set_active_baseline(
+                    ctx.store, mirror.authority, str(mirror.authority),
+                    f"refs/heads/{branch}", head,
+                    expected_version=0, expected_record_id=None,
+                )
+        moved = mirror.commit({"external.txt": "out of band\n"}, branch="dev")
+        refused = self.release(mirror, "publish", "blocked")
+        self.assertEqual((refused.code, refused.data["stopped_at"]), ("provenance-unexplained", "sync"))
+        self.assertEqual(
+            {branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")},
+            original,
+        )
+        with mirror.context() as ctx:
+            park = provenance.active_park(ctx.store, str(mirror.authority), "refs/heads/dev")
+        self.assertEqual((park["expected_head"], park["observed_head"]), (original["dev"], moved))
+        rows = self.window_rows(mirror)
+        self.assertEqual((rows[0]["state"], rows[0]["outcome"]), ("closed", "failure"))
+
+    def test_release_parks_enrolled_remote_movement_during_checks_without_refresh_or_rerun(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "frozen input\n"})
+        self.ready(mirror)
+        original = {branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")}
+        with mirror.context() as ctx:
+            for branch, head in original.items():
+                provenance.set_active_baseline(
+                    ctx.store, mirror.authority, str(mirror.authority),
+                    f"refs/heads/{branch}", head,
+                    expected_version=0, expected_record_id=None,
+                )
+        moved = {}
+
+        def move_during_window(point, info):
+            if point == "release-before-promote":
+                moved["dev"] = mirror.commit({"external.txt": "out of band\n"}, branch="dev")
+
+        refused = self.release(mirror, "publish", "blocked", hook=move_during_window)
+        self.assertEqual((refused.code, refused.data["stopped_at"]), (
+            "provenance-unexplained", "verify-upstream-movement",
+        ))
+        self.assertEqual(
+            {branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")},
+            original,
+        )
+        with mirror.context() as ctx:
+            park = provenance.active_park(ctx.store, str(mirror.authority), "refs/heads/dev")
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
+        self.assertEqual((park["expected_head"], park["observed_head"]), (original["dev"], moved["dev"]))
+        self.assertEqual(self.window_rows(mirror)[0]["outcome"], "failure")
+
+    def test_unwindowed_mirror_sync_remains_compatible(self):
+        mirror = self.make()
+        synced = self.call(mirror, upstream.sync)
+        self.assertEqual(synced["state"], "synced")
+        self.assertEqual(self.window_rows(mirror), [])
 
     def test_lost_publish_ack_leaves_actual_release_window_ambiguous_and_active(self):
         mirror = self.make()

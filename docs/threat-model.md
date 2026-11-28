@@ -14,6 +14,8 @@ Cooperative mode is the local 0.2-style model. Starlings runs as the invoking us
 
 **Claim:** Starlings provides workflow coordination, recorded policy decisions, signed receipts, and local guardrails against mistakes and ordinary races, subject to the configured policy and installed controls.
 
+An open release window serializes Starlings-owned integration commands through the shared state lease/admission path. This does not prevent another same-user process from writing Git refs directly or changing the provider; mirror-mode external movement is detected and parked at sync when provenance is enrolled.
+
 **Do not claim:** separation of agents from credentials or state; resistance to a same-user malicious process; enforced reviewer independence; protection of the signing key from candidate checks; or provider-side prevention. Treat cooperative mode as weaker than enforced mode.
 
 ## Enforced mode on one Mac

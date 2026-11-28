@@ -6,7 +6,7 @@ import shutil
 import signal
 import time
 
-from . import enforcement, gitops, provenance
+from . import enforcement, gitops, provenance, release_windows
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, Promotion, Receipt
@@ -22,11 +22,24 @@ def target_resource(gate, b, target):
     return f"target:{b['authority']}:{target}"
 
 
-def acquire(ctx, resource, owner, seconds):
+def acquire(ctx, resource, owner, seconds, *, write_authority=None, release_permit=None):
     try:
-        return ctx.store.acquire(resource, owner, seconds)
+        admission_check = None
+        if write_authority is not None:
+            def admission_check(connection):
+                release_windows.require_write_admission(
+                    ctx.store, str(write_authority), release_permit, connection=connection,
+                )
+        return ctx.store.acquire(resource, owner, seconds, admission_check=admission_check)
     except LeaseHeld as exc:
         raise Failure("blocked", "lease-held", str(exc)) from exc
+    except release_windows.WindowConflict as exc:
+        active = release_windows.active_for_authority(ctx.store, str(write_authority))
+        raise Failure("blocked", "release-window-active", str(exc), {
+            "release_window_id": active["id"] if active else None,
+            "state": active["state"] if active else None,
+            "assurance": "starlings-command-serialized; external-writes-detection-only",
+        }) from exc
 
 
 def release(ctx, lease, result):
@@ -284,7 +297,8 @@ def sources(c, b, plan_row, candidate):
     return reasons, verify, found
 
 
-def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False):
+def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
+            *, _release_permit=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     plan_row = load_plan(c, plan_id)
@@ -301,7 +315,11 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     if landed is not None:
         return "ok", landed_view(landed, True)
     hooks = enforcement.hook_guard(c, repository, allow_unprotected)
-    lease = acquire(ctx, target_resource(gate, b, target), owner, seconds)
+    lease = acquire(
+        ctx, target_resource(gate, b, target), owner, seconds,
+        write_authority=b["authority"] if gate != "task" else None,
+        release_permit=_release_permit,
+    )
     result = {"plan_id": plan_id, "receipt_id": receipt_id, "batch": b["name"], "gate": gate, "target": target, "repository": repository, "lease_taken_over": lease["taken_over"]}
     info = {"plan": plan_id, "receipt": receipt_id, "target": target, "repository": repository, "old": candidate["base"], "new": candidate["commit"]}
     try:
@@ -401,7 +419,8 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     return "ok", result
 
 
-def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False):
+def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
+            *, _release_permit=None):
     """Put a landed release back on a release ref that `authority discard` set aside.
 
     Only for a promotion already journalled as landed whose commit is kept at
@@ -422,7 +441,10 @@ def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     candidate = json.loads(plan_row["candidate"])
     repository, target, old, new = row["repository"], row["target"], row["old"], row["new"]
     hooks = enforcement.hook_guard(c, repository, allow_unprotected)
-    lease = acquire(ctx, target_resource("release", b, target), owner, seconds)
+    lease = acquire(
+        ctx, target_resource("release", b, target), owner, seconds,
+        write_authority=b["authority"], release_permit=_release_permit,
+    )
     result = {"plan_id": plan_id, "receipt_id": receipt_id, "promotion_id": row["id"], "target": target, "old": old, "new": new}
     try:
         try:
