@@ -13,6 +13,8 @@ import json
 import math
 import secrets
 
+from .errors import ApiError, from_stored
+
 
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_TERMINAL_BYTES = 64 * 1024
@@ -185,12 +187,10 @@ class OperationManager:
             value = {"ok": True, "data": response.data}
         else:
             error = response.error
-            value = {"ok": False, "error": {
-                "code": error.code if error else "operation_failed",
-                "message": error.message if error else "operation failed",
-                "retryable": bool(error.retryable) if error else False,
-                "remediation": error.remediation if error else "correct_request",
-            }}
+            value = {"ok": False, "error": (
+                error.to_dict() if isinstance(error, ApiError)
+                else ApiError.create("parked_conflict").to_dict()
+            )}
         return value
 
     def _evidence_refs(self, outcome):
@@ -244,6 +244,10 @@ class OperationManager:
     @staticmethod
     def _resource(row):
         state = row["state"]
+        terminal = json.loads(row["terminal_json"]) if row["terminal_json"] else None
+        if type(terminal) is dict and terminal.get("ok") is False:
+            terminal = dict(terminal)
+            terminal["error"] = from_stored(terminal.get("error")).to_dict()
         return {
             "id": row["id"],
             "method": row["method"],
@@ -255,7 +259,7 @@ class OperationManager:
             "state": state,
             "phase": row["phase"],
             "progress": json.loads(row["progress_json"]),
-            "terminalOutcome": json.loads(row["terminal_json"]) if row["terminal_json"] else None,
+            "terminalOutcome": terminal,
             "evidenceRefs": json.loads(row["evidence_json"]),
             "reconciliationRequired": state in {"running", "parked"},
             "created": row["created"],

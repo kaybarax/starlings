@@ -1,6 +1,6 @@
 # Compatibility statement
 
-This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The published compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. The current source store is schema 8; the migration framework does not change these other compatibility surfaces.
+This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The published compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. The current source store is schema 9; the migration framework does not change these other compatibility surfaces.
 
 ## Defaults and policy files
 
@@ -12,7 +12,7 @@ Schema 2 introduces the `[port]` binding and managed-lane mode keys. The exact k
 
 ## State and receipts
 
-The Store migrates supported schema versions 1 through 7 to schema 8 in fixed adjacent steps. The schema ledger records each transition actually applied; a fresh schema-8 database records its initialization marker without inventing prior transitions. Schema 8 adds durable operation records while preserving prior batch, task, lane, approval, receipt, signer, and journal data. Before migration writes, the Store creates a recoverable SQLite online backup, including committed WAL data. Backup files and metadata are retained under the private state root. An interrupted or failed migration rolls back to the source schema, and the verified backup remains available. Missing, malformed, non-empty unversioned, or newer schemas are refused before persistent database changes.
+The Store migrates supported schema versions 1 through 8 to schema 9 in fixed adjacent steps. The schema ledger records each transition actually applied; a fresh schema-9 database records its initialization marker without inventing prior transitions. Schema 8 added durable operation records and schema 9 added idempotency keys while preserving prior batch, task, lane, approval, receipt, signer, journal, and operation data. Before migration writes, the Store creates a recoverable SQLite online backup, including committed WAL data. Backup files and metadata are retained under the private state root. An interrupted or failed migration rolls back to the source schema, and the verified backup remains available. Missing, malformed, non-empty unversioned, or newer schemas are refused before persistent database changes.
 
 Existing schema-1 receipts and schema-2 plans retain their original content identities and are checked with their original format rules. They are not rewritten during store migration. A receipt unsupported by the installed verifier is reported unsupported, never silently accepted as valid. New receipt fields or semantics require a new receipt schema, and new APIs or clients negotiate their own versions separately.
 
@@ -31,7 +31,7 @@ Human-readable help may gain options. Machine-readable JSON keeps a declared out
 ## Compatibility guarantees and limits
 
 - Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.
-- Supported Store schemas 1 through 7 migrate forward to schema 8; unsupported future versions are not opened for writes.
+- Supported Store schemas 1 through 8 migrate forward to schema 9; unsupported future versions are not opened for writes.
 - Existing receipts are verified under their original schema and are never rewritten to appear current.
 - Existing hooks remain defense in depth in cooperative mode; hook presence is not evidence of a one-Mac security boundary.
 - Existing commands are preserved or receive an explicit migration/error path; no command silently switches authority mode.

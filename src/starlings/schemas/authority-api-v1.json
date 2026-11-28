@@ -3885,12 +3885,14 @@
             "ambiguous_publication",
             "idempotency_conflict",
             "incompatible_version",
-            "invalid_request"
+            "invalid_request",
+            "unsupported"
           ]
         },
         "message": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 512
         },
         "retryable": {
           "type": "boolean"
@@ -3904,16 +3906,61 @@
           "properties": {
             "action": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "maxLength": 96
             },
             "resourceRef": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "maxLength": 512
             }
           }
         },
         "details": {
-          "type": "object"
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
         },
         "apiVersion": {
           "const": "1.0"

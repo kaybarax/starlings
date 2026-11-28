@@ -1,0 +1,4 @@
+{
+  "command": "git diff --check --cached",
+  "exitCode": 0
+}

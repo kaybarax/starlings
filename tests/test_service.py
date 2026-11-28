@@ -167,6 +167,24 @@ class AuthorityServiceTests(unittest.TestCase):
                 self.assertEqual(result.error.code, "unsupported")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
 
+    def test_immediate_errors_use_owned_versioned_messages_and_remediations(self):
+        results = (
+            self.client.call(Request("method-with-secret-/private/token")),
+            self.client.call(Request("capabilities.get", {"secret": "/private/token"})),
+        )
+        for result in results:
+            self.assertFalse(result.ok)
+            serialized = result.error.to_dict()
+            self.assertEqual(serialized["apiVersion"], "1.0")
+            self.assertEqual(serialized["schemaId"], "urn:starlings:authority-api:1")
+            self.assertFalse(serialized["retryable"])
+            self.assertNotIn("private", serialized["message"])
+            self.assertIsInstance(serialized["remediation"], dict)
+        self.assertEqual(results[0].error.code, "unsupported")
+        self.assertEqual(results[0].error.remediation.action, "inspect_supported_methods")
+        self.assertEqual(results[1].error.code, "invalid_request")
+        self.assertEqual(results[1].error.remediation.action, "correct_request")
+
     def test_bootstrap_requires_explicit_new_mode_and_only_legacy_gets_default(self):
         with self.assertRaises(ServiceConfigurationError):
             ModeConfiguration.bootstrap(None)

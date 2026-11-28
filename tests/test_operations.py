@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import threading
 import unittest
+from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
 from starlings.operations import IdempotencyConflict, OperationManager
@@ -313,6 +314,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(handle["state"], "running")
         self.assertTrue(handle["reconciliationRequired"])
         result = self.client.execute_operation(operation_id)
+        self.assertTrue(result.ok)
         self.assertEqual(result.data["state"], "running")
         self.assertEqual(result.operation_handle["state"], "running")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
@@ -335,11 +337,56 @@ class OperationTests(unittest.TestCase):
                 self.service.operations.dispatcher = dispatch
                 result = self.client.execute_operation(operation_id)
                 self.assertEqual(result.operation_handle["state"], "parked")
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error.code, "parked_conflict")
+                self.assertEqual(result.error.remediation.action, "inspect_operation_and_reconcile")
                 self.assertTrue(result.operation_handle["reconciliationRequired"])
                 self.assertIsNone(result.operation_handle["terminalOutcome"])
                 self.client.submit(request)
                 self.assertEqual(calls, [1])
                 self.service.operations.dispatcher = self.service._dispatch
+
+    def test_legacy_terminal_error_is_normalized_after_reopen_without_rewriting_storage(self):
+        ids = []
+        for state in ("failed", "parked"):
+            operation_id = self.client.accept_operation(self.request()).data["operation"]["id"]
+            ids.append(operation_id)
+            legacy = json.dumps({"ok": False, "error": {
+                "code": "stale_candidate", "message": "old unstructured message",
+                "retryable": False, "remediation": "refresh_candidate_and_replan",
+            }})
+            self.context.store.connection.execute(
+                "UPDATE operations SET state = ?, phase = ?, terminal_json = ? WHERE id = ?",
+                (state, state, legacy, operation_id),
+            )
+        stored_before = [self.context.store.connection.execute(
+            "SELECT terminal_json FROM operations WHERE id = ?", (operation_id,)
+        ).fetchone()[0] for operation_id in ids]
+        self.context.close()
+        self.context = self.fixture.context()
+        client = InProcessClient(AuthorityService(self.context, cooperative_context(), self.fixture.authority))
+        for operation_id in ids:
+            with self.subTest(operation_id=operation_id):
+                result = client.execute_operation(operation_id)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.error.code, "stale_candidate")
+                self.assertEqual(result.error.remediation.action, "refresh_candidate_and_replan")
+                self.assertEqual(result.operation_handle["terminalOutcome"]["error"]["apiVersion"], "1.0")
+                self.assertEqual(client.get_operation(operation_id).data["state"], "failed" if operation_id == ids[0] else "parked")
+        stored_after = [self.context.store.connection.execute(
+            "SELECT terminal_json FROM operations WHERE id = ?", (operation_id,)
+        ).fetchone()[0] for operation_id in ids]
+        self.assertEqual(stored_after, stored_before)
+
+    def test_parked_uncertainty_is_reported_as_reconciliation_conflict(self):
+        accepted = self.client.accept_operation(self.request())
+        operation_id = accepted.data["operation"]["id"]
+        self.service.operations.dispatcher = lambda _: (_ for _ in ()).throw(RuntimeError("secret path /private/token"))
+        result = self.client.execute_operation(operation_id)
+        self.assertEqual(result.operation_handle["state"], "parked")
+        self.assertEqual(result.error.code, "parked_conflict")
+        self.assertNotIn("secret", result.error.message)
+        self.assertEqual(result.error.to_dict()["remediation"]["action"], "inspect_operation_and_reconcile")
 
     def test_failed_terminal_write_leaves_running_and_does_not_repeat_owner(self):
         accepted = self.client.accept_operation(self.request())
@@ -348,14 +395,72 @@ class OperationTests(unittest.TestCase):
             "CREATE TRIGGER block_terminal BEFORE UPDATE ON operations "
             "WHEN NEW.state = 'succeeded' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); END"
         )
-        with self.assertRaisesRegex(Exception, "terminal write failed"):
-            self.client.execute_operation(operation_id)
+        failure = self.client.execute_operation(operation_id)
+        self.assertFalse(failure.ok)
+        self.assertEqual(failure.error.code, "parked_conflict")
+        self.assertNotIn("terminal write failed", failure.error.message)
+        self.assertEqual(failure.operation_handle["id"], operation_id)
+        self.assertEqual(failure.operation_handle["state"], "running")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
         handle = self.client.get_operation(operation_id).data
         self.assertEqual(handle["state"], "running")
         self.assertTrue(handle["reconciliationRequired"])
-        self.client.execute_operation(operation_id)
+        repeated = self.client.execute_operation(operation_id)
+        self.assertTrue(repeated.ok)
+        self.assertEqual(repeated.operation_handle["state"], "running")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
+    def test_public_operation_handle_methods_reject_malformed_ids_without_sql_binding(self):
+        for value in ({"id": "op"}, ["op"], True, ""):
+            for invoke in (self.client.get_operation, self.client.execute_operation):
+                with self.subTest(value=type(value).__name__, method=invoke.__name__):
+                    result = invoke(value)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.error.code, "invalid_request")
+                    self.assertNotIn("ProgrammingError", result.error.message)
+
+    def test_acceptance_storage_failure_is_a_safe_conflict_without_a_handle(self):
+        request = self.request()
+        self.context.store.connection.execute(
+            "CREATE TRIGGER block_accept BEFORE INSERT ON operations "
+            "BEGIN SELECT RAISE(ABORT, 'sensitive-marker'); END"
+        )
+        result = self.client.accept_operation(request)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "parked_conflict")
+        self.assertNotIn("sensitive-marker", result.error.message)
+        self.assertIsNone(result.operation_handle)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    def test_postaccept_read_failure_returns_known_reference_and_exact_retry_recovers_handle(self):
+        request = self.request()
+        with patch.object(self.service.operations, "get", side_effect=RuntimeError("sensitive-marker")):
+            failed_read = self.client.accept_operation(request)
+        self.assertFalse(failed_read.ok)
+        self.assertEqual(failed_read.error.code, "parked_conflict")
+        self.assertNotIn("sensitive-marker", failed_read.error.message)
+        operation_id = self.context.store.connection.execute("SELECT id FROM operations").fetchone()[0]
+        self.assertEqual(failed_read.error.remediation.resource_ref, operation_id)
+        self.assertIsNone(failed_read.operation_handle)
+        recovered = self.client.accept_operation(request)
+        self.assertTrue(recovered.ok)
+        self.assertEqual(recovered.data["operation"]["id"], operation_id)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        executed = self.client.execute_operation(operation_id)
+        self.assertTrue(executed.ok)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
+    def test_operation_and_resource_read_port_failures_return_safe_conflicts(self):
+        with patch.object(self.service.operations, "get", side_effect=RuntimeError("sensitive-marker")):
+            operation = self.client.get_operation("op_known")
+        self.assertFalse(operation.ok)
+        self.assertEqual(operation.error.code, "parked_conflict")
+        self.assertNotIn("sensitive-marker", operation.error.message)
+        with patch("starlings.service.batches.status", side_effect=RuntimeError("sensitive-marker")):
+            resource = self.client.call(Request("resource.list", {"batch": "b", "resourceType": "lane"}))
+        self.assertFalse(resource.ok)
+        self.assertEqual(resource.error.code, "parked_conflict")
+        self.assertNotIn("sensitive-marker", resource.error.message)
 
     def test_operation_handles_are_scoped_to_principal_and_mode_generation(self):
         accepted = self.client.accept_operation(self.request())

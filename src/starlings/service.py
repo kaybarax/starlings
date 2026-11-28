@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Mapping, Protocol
 
 from . import batches, gitops, verifier
+from .errors import ApiError
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     IdempotencyConflict,
@@ -110,12 +111,7 @@ class Request:
     idempotency_key: str | None = None
 
 
-@dataclass(frozen=True)
-class ServiceError:
-    code: str
-    message: str
-    retryable: bool = False
-    remediation: str = "correct_request"
+ServiceError = ApiError
 
 
 @dataclass(frozen=True)
@@ -149,8 +145,10 @@ def _protected_operations():
 _AUTHORITY_MATRIX = _protected_operations()
 
 
-def _failure(code, message, remediation="correct_request"):
-    return Response(False, error=ServiceError(code, message, False, remediation))
+def _failure(code, message=None, remediation=None, *, resource_ref=None, details=None):
+    # Caller text may include an untrusted method, ref or exception string.
+    # Public messages and remediation always come from the owned stable catalog.
+    return Response(False, error=ServiceError.create(code, resource_ref=resource_ref, details=details))
 
 
 class AuthorityService:
@@ -190,15 +188,15 @@ class AuthorityService:
     def _authorize(self, method):
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
-            return None, ServiceError("unsupported", f"method {method!r} is not in the protected-operation matrix")
+            return None, ServiceError.create("unsupported")
         authority = entry["authority"]
         mode = self.authority_context.mode.deployment_mode
         if authority == "uid-0":
             if mode == "cooperative" and self.authority_context.local_state_owner:
                 return "not_enforced_cooperative", None
-            return None, ServiceError("policy_denied", "uid-0 authority is not available in this context", False, "review_policy_or_request_approval")
+            return None, ServiceError.create("policy_denied")
         if authority not in self.authority_context.roles:
-            return None, ServiceError("policy_denied", f"trusted service context lacks required authority {authority!r}", False, "review_policy_or_request_approval")
+            return None, ServiceError.create("policy_denied")
         return "authorized_cooperative", None
 
     @staticmethod
@@ -235,7 +233,10 @@ class AuthorityService:
                 return _failure("invalid_request", "capabilities.get takes no arguments or fence")
             return Response(True, self.capabilities())
         if request.method == "resource.list":
-            return self._list_resources(request)
+            try:
+                return self._list_resources(request)
+            except Exception:
+                return _failure("parked_conflict")
         return self._dispatch(request)
 
     def _dispatch(self, request: Request) -> Response:
@@ -277,7 +278,15 @@ class AuthorityService:
             return _failure("idempotency_conflict", "idempotency key is already bound to another request")
         except InvalidOperation as exc:
             return _failure("invalid_request", str(exc))
-        return Response(True, {"operation": self.operations.get(operation_id)})
+        except Exception:
+            return _failure("parked_conflict")
+        try:
+            handle = self.operations.get(operation_id)
+        except Exception:
+            return _failure("parked_conflict", resource_ref=operation_id)
+        if handle is None:
+            return _failure("parked_conflict", resource_ref=operation_id)
+        return Response(True, {"operation": handle})
 
     def submit(self, request: Request) -> Response:
         """Accept and execute one operation while returning its durable handle."""
@@ -288,26 +297,40 @@ class AuthorityService:
         return self.execute_operation(operation_id)
 
     def execute_operation(self, operation_id: str) -> Response:
-        handle = self.operations.execute(operation_id)
+        try:
+            handle = self.operations.execute(operation_id)
+        except Exception:
+            # Domain execution or its durable outcome write may have crossed
+            # the owner boundary. Never claim success or replay; return the
+            # last retained handle if readable and keep the error generic.
+            try:
+                handle = self.operations.get(operation_id)
+            except Exception:
+                handle = None
+            return Response(False, error=ServiceError.create("parked_conflict"), operation_handle=handle)
         if handle is None:
             return _failure("invalid_request", "operation handle was not found")
         terminal = handle["terminalOutcome"]
         if terminal is None:
+            if handle["state"] == "parked":
+                return Response(False, error=ServiceError.create("parked_conflict"), operation_handle=handle)
             return Response(True, handle, operation_handle=handle)
         if terminal["ok"]:
             return Response(True, terminal.get("data"), operation_handle=handle)
         value = terminal["error"]
         return Response(
             False,
-            error=ServiceError(
-                value["code"], value["message"], value.get("retryable", False),
-                value.get("remediation", "correct_request"),
-            ),
+            error=ServiceError.create(value["code"], details=value.get("details"),
+                resource_ref=(value.get("remediation") or {}).get("resourceRef")
+                if type(value.get("remediation")) is dict else None),
             operation_handle=handle,
         )
 
     def get_operation(self, operation_id: str) -> Response:
-        handle = self.operations.get(operation_id)
+        try:
+            handle = self.operations.get(operation_id)
+        except Exception:
+            return _failure("parked_conflict")
         if handle is None:
             return _failure("invalid_request", "operation handle was not found")
         return Response(True, handle, operation_handle=handle)

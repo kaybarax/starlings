@@ -1,0 +1,4 @@
+{
+  "command": "PYTHONPATH=src:tests python3 -m unittest test_api_errors test_service test_operations test_authority_contract test_store_migrations -v",
+  "exitCode": 0
+}

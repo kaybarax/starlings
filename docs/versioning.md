@@ -1,8 +1,8 @@
 # Versioning and migration plan
 
-Starlings has several independent compatibility surfaces. Each version is explicit, validated before use, and migrated only by a deterministic, documented path. The published 0.2.0 baseline is package 0.2.0, policy schema 1, store schema 6, and receipt schema 1 (plan records are schema 2). The current source store schema is 7; this adds the transactional migration ledger without changing policy, receipt or plan records.
+Starlings has several independent compatibility surfaces. Each version is explicit, validated before use, and migrated only by a deterministic, documented path. The published 0.2.0 baseline is package 0.2.0, policy schema 1, store schema 6, and receipt schema 1 (plan records are schema 2). The current source store schema is 9, which adds durable operation records and idempotency keys without changing policy, receipt or plan records.
 
-The published baseline values are defined by the package metadata, [`policy.py`](../src/starlings/policy.py), [`store.py`](../src/starlings/store.py), and [`contracts.py`](../src/starlings/contracts.py). The current CLI JSON envelope is emitted in [`cli.py`](../src/starlings/cli.py). SQLite store migration through schema 8 is implemented with the tests described below; policy and wire protocol rules remain separate versioned surfaces.
+The published baseline values are defined by the package metadata, [`policy.py`](../src/starlings/policy.py), [`store.py`](../src/starlings/store.py), and [`contracts.py`](../src/starlings/contracts.py). The current CLI JSON envelope is emitted in [`cli.py`](../src/starlings/cli.py). SQLite store migration through schema 9 is implemented with the tests described below; policy and wire protocol rules remain separate versioned surfaces.
 
 ## Versioned surfaces
 
@@ -10,7 +10,7 @@ The published baseline values are defined by the package metadata, [`policy.py`]
 |---|---|---|---|
 | Package | `0.2.0` | Version chosen at the publication gate | Package version is not a substitute for any data or protocol version. |
 | Policy | Schema 1 | Schema 2 adds the `[port]` binding and versioned managed-lane mode keys | Preserve the schema-1 `authority.mode`: existing mirror policies stay mirror and local-bare policies stay local-bare. Managed lanes remain disabled. Preserve opaque bindings and report weakening detection as `unsupported`, never passed. |
-| State store | Published baseline schema 6; current source schema 8 | Next planned schema 9 | Apply ordered transactional migrations from supported prior schemas through schema 8. Keep migration deterministic and preserve IDs, journal meaning, and recoverability. |
+| State store | Published baseline schema 6; current source schema 9 | Next planned schema 10 | Apply ordered transactional migrations from supported prior schemas through schema 9. Keep migration deterministic and preserve IDs, journal meaning, and recoverability. |
 | Content records | Receipt schema 1; plan schema 2; other record schemas are explicit in each record | Version any changed record shape independently | Record schema participates in content identity. A change that alters canonical fields or meaning uses a new schema and new ID; never reinterpret an old ID. |
 | Authority API | No socket API in 0.2 | API major/minor handshake; JSON-RPC 2.0 with length-prefixed framing | Major must match. Negotiate a mutually supported minor and capabilities; reject incompatible majors before mutations. |
 | API schemas | None in 0.2 | Shipped JSON Schema 2020-12 documents | Each request/response schema has a stable identifier/version. Validate inputs and outputs at the boundary. |
@@ -22,7 +22,7 @@ The API transport, schema format, managed-lane opt-in, and mirror default follow
 
 ## Proposed deterministic migration acceptance rules
 
-These are design and acceptance requirements for migration behavior. The SQLite Store implements the store-specific rules through schema 8; policy and other record migrations remain separate work.
+These are design and acceptance requirements for migration behavior. The SQLite Store implements the store-specific rules through schema 9; policy and other record migrations remain separate work.
 
 1. Read and validate a source version before changing data. A missing, duplicated, malformed, negative, or unsupported version is an error. Do not guess from table shape or silently initialize over a non-empty unknown store.
 2. For the SQLite store, migrate one version at a time in a transaction, in a fixed order. Each step validates its preconditions and postconditions. A failure rolls back that step and leaves the previous schema usable. Record the resulting schema only after the migration succeeds. The schema ledger records each transition actually applied; a fresh database records only its current initialization marker, and a directly initialized schema-7 database retains that marker when migrated forward.

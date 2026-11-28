@@ -61,6 +61,9 @@ Every error result has a stable `code`, safe human-readable `message`, `retryabl
 | `idempotency_conflict` | Key was reused with different principal, method or request | no | `use_original_request_or_new_key` |
 | `incompatible_version` | No compatible API minor/schema/capability | no | `upgrade_client_or_negotiate_supported_range` |
 | `invalid_request` | Request shape or invariant is invalid | no | `correct_request` |
+| `unsupported` | Method or resource is not available on this service | no | `inspect_supported_methods` |
+
+`unsupported` was already promised for methods absent from negotiated capabilities and used by the cooperative service, but was accidentally omitted from the draft `ApiError` enum. This is a contract oversight repair before the MS1-33 freeze; it does not add a method, capability, or policy decision.
 
 A retryable transport interruption does not change the operation result; clients recover by reading the handle or retrying the byte-semantically equivalent request with the same identity/method/key/digest tuple. A consumed or expired token does not make an accepted operation new: lookup or exact retry returns the existing handle. For an action that was never accepted, mint new authority and use a fresh key only after checking the operation store; never submit another publication to resolve uncertainty. `ambiguous_publication` is a durable state, not a reason to issue a fresh publish.
 
