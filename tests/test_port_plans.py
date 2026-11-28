@@ -9,10 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from starlings import check_adapter, promotion, provenance, runner, upstream, verifier
+from starlings import batches, check_adapter, promotion, provenance, runner, upstream, verifier
 from starlings.batches import Failure
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
+from fixtures import git
 from test_verifier import VerifierCase, call, ok
 
 
@@ -77,6 +78,38 @@ print(json.dumps(out,separators=(",",":")))
 '''
 
 
+def project_inventory_port_source():
+    """Inventory real case files in each detached base/head project checkout."""
+    return '''#!/usr/bin/env python3
+import hashlib, json, pathlib, sys
+args = sys.argv[1:]
+verb = args[0]
+def option(name): return args[args.index(name) + 1]
+candidate_fp = option("--candidate-fingerprint")
+binding_fp = option("--binding-fingerprint")
+cases = sorted(pathlib.Path("tests/cases").glob("*.case"))
+case_ids = [path.stem for path in cases]
+counts = [{"id":"cases", "meaning":"discovered project check cases", "lower_is_weaker":True}]
+if verb == "describe":
+    out = {"schema":1,"kind":"check-port-description","status":"supported",
+           "candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,
+           "port_version":"fixture-1","groups":[{"id":"unit","steps":case_ids}],"counts":counts}
+elif verb == "plan":
+    steps = []
+    for path in cases:
+        state = path.read_text().strip()
+        steps.append({"id":path.stem,"status":"selected" if state == "enabled" else "not_selected"})
+    out = {"schema":1,"kind":"check-port-plan","status":"supported",
+           "candidate_id":option("--candidate-id"),"candidate_fingerprint":candidate_fp,
+           "binding_fingerprint":binding_fp,"base":option("--base"),"head":option("--head"),
+           "groups":[{"id":"unit","status":"selected","steps":steps,"counts":{"cases":len(cases)}}]}
+    out["plan_fingerprint"] = hashlib.sha256(json.dumps(out,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+else:
+    raise SystemExit(3)
+print(json.dumps(out,separators=(",",":")))
+'''
+
+
 class PortPlanDiffTests(unittest.TestCase):
     def test_reports_removed_groups_steps_selection_and_count_decreases(self):
         declared = [{"id": "tests", "meaning": "discovered tests", "lower_is_weaker": True}]
@@ -132,12 +165,131 @@ class PortPlanDiffTests(unittest.TestCase):
 
 
 class PortPlanIntegrationTests(VerifierCase):
-    def port_policy(self, timeout=5):
+    def port_policy(self, timeout=5, task_scope="none"):
         from test_verifier import parse, render, standard_policy
         policy_data = parse(standard_policy()) | {"schema": 2}
+        policy_data["checks"]["journey"] = ["python3", "-c", "pass"]
+        policy_data["artifacts"] = {}
         policy_data["port"] = {"schema": 1, "argv": ["python3", "checks/port.py"]}
         policy_data["limits"]["timeout_seconds"] = timeout
+        if task_scope != "none":
+            policy_data["gates"]["task"].update({"scope": task_scope, "checks": ["journey"]})
         return render(policy_data)
+
+    def inventory_fixture(self, *, task_scope="none"):
+        files = {
+            "checks/port.py": project_inventory_port_source(),
+            "tests/cases/one.case": "enabled\n",
+            "tests/cases/optional.case": "disabled\n",
+        }
+        fixture = self.make(self.port_policy(task_scope=task_scope), files=files)
+        self.ready(fixture)
+        return fixture
+
+    def approve_weakening(self, fixture, plan_result, review_ref="review:ordinary-removal"):
+        with fixture.context() as ctx:
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "independent-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            return service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": plan_result["candidate"]["id"], "comparisonId": plan_result["weakening_comparison_id"], "reviewRef": review_ref},
+                {"expectedRef": plan_result["target"], "expectedHead": plan_result["candidate"]["commit"]},
+                "ordinary-change-weakening-approval",
+            ))
+
+    def test_actual_project_check_addition_and_conditional_selection_are_ordinary(self):
+        fixture = self.inventory_fixture()
+        self.stage(fixture, {"tests/cases/two.case": "enabled\n"})
+        added = self.plan(fixture)
+        additions = [item for item in added["port_comparison"]["changes"] if item["direction"] == "addition"]
+        self.assertTrue(additions)
+        self.assertEqual(added["weakening_detection"], "compared")
+        self.assertEqual(self.run_plan(fixture, added["plan_id"])["outcome"], "passed")
+
+        fixture = self.inventory_fixture()
+        self.stage(fixture, {"tests/cases/optional.case": "enabled\n"})
+        conditional = self.plan(fixture)
+        self.assertIn("step_selection_changed", {item["kind"] for item in conditional["port_comparison"]["changes"]})
+        self.assertNotIn("decrease", {item["direction"] for item in conditional["port_comparison"]["changes"]})
+        self.assertEqual(self.run_plan(fixture, conditional["plan_id"])["outcome"], "passed")
+
+    def test_actual_project_check_removal_requires_independent_weakening_approval(self):
+        fixture = self.inventory_fixture()
+        ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        task = ok(self, fixture.call("assign", "b1", "solo", "ledger", "worker-a", []))
+        # The lane worktree is a real project checkout; remove one discovered case before its handoff.
+        case_path = Path(task["worktree"]) / "tests/cases/one.case"
+        case_path.unlink()
+        git(task["worktree"], "add", "-A")
+        git(task["worktree"], "commit", "--quiet", "-m", "remove ordinary check")
+        head = git(task["worktree"], "rev-parse", "HEAD")
+        ok(self, fixture.call("handoff", "b1", "solo", head, "review:remove-case", []))
+        # Rebuild the staged candidate from the modified task head.
+        ok(self, fixture.call("assemble", "b1", "ledger"))
+        ok(self, fixture.call("freeze", "b1", "ledger"))
+        ok(self, fixture.call("stage", "b1", ["ledger"]), "pending")
+        planned = self.plan(fixture)
+        self.assertIn("step_disappeared", {item["kind"] for item in planned["port_comparison"]["changes"]})
+        blocked = self.run_plan(fixture, planned["plan_id"], expected="blocked")
+        self.assertEqual(blocked.code, "test-weakening-approval")
+        approved = self.approve_weakening(fixture, planned)
+        self.assertTrue(approved.ok, approved.error)
+        self.assertEqual(approved.data["principal_id"], "independent-reviewer")
+        self.assertEqual(self.run_plan(fixture, planned["plan_id"])["outcome"], "passed")
+
+    def test_candidate_binding_change_is_refused_without_retrust(self):
+        fixture = self.inventory_fixture()
+        with fixture.context() as ctx:
+            before = ctx.store.connection.execute("SELECT digest FROM trusted_policies WHERE authority=?", (str(fixture.authority),)).fetchone()["digest"]
+        self.stage(fixture, {"starlings.toml": fixture.project.joinpath("starlings.toml").read_text().replace('"checks/port.py"', '"checks/other-port.py"')})
+        status, failure = call(fixture, verifier.plan, "b1", "staging")
+        self.assertEqual(status, "blocked")
+        self.assertEqual(failure.code, "untrusted-policy")
+        self.assertIn("trusted [port] binding", failure.message)
+        with fixture.context() as ctx:
+            after = ctx.store.connection.execute("SELECT digest FROM trusted_policies WHERE authority=?", (str(fixture.authority),)).fetchone()["digest"]
+        self.assertEqual(after, before)
+
+    def test_assigned_task_candidate_may_change_a_test_file_and_run_its_gate(self):
+        fixture = self.inventory_fixture(task_scope="full")
+        ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        work = ok(self, fixture.call("assign", "b1", "test-update", "ledger", "worker-test-update", []))
+        head = fixture.work(work["worktree"], {"tests/cases/two.case": "enabled\n"}, "add scoped project test")
+        ok(self, fixture.call("handoff", "b1", "test-update", head, "review:test-update", []))
+        pending = ok(self, fixture.call("assemble", "b1", "ledger"), "pending")["pending"]
+        planned = ok(self, call(fixture, verifier.plan, "b1", "task", candidate_id=pending["candidate_id"]))
+        self.assertIn("tests/cases/two.case", planned["changed"])
+        self.assertEqual(planned["checks"], ["journey"])
+        self.assertTrue(any(item["direction"] == "addition" for item in planned["port_comparison"]["changes"]))
+        self.assertEqual(self.run_plan(fixture, planned["plan_id"])["outcome"], "passed")
+
+    def test_assigned_task_test_change_does_not_authorize_undeclared_task_content(self):
+        fixture = self.inventory_fixture(task_scope="full")
+        ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        unrelated = ok(self, fixture.call("assign", "b1", "unrelated", "ledger", "worker-unrelated", []))
+        test_task = ok(self, fixture.call("assign", "b1", "test-update", "ledger", "worker-test-update", []))
+        unrelated_head = fixture.work(unrelated["worktree"], {"shared.txt": "unrelated content\n"}, "unrelated task change")
+        ok(self, fixture.call("handoff", "b1", "unrelated", unrelated_head, "review:unrelated", []))
+        fixture.work(test_task["worktree"], {"tests/cases/two.case": "enabled\n"}, "add scoped project test")
+        git(test_task["worktree"], "merge", "--quiet", "--no-edit", unrelated_head)
+        mixed_head = git(test_task["worktree"], "rev-parse", "HEAD")
+        ok(self, fixture.call("handoff", "b1", "test-update", mixed_head, "review:mixed-task", []))
+        first = ok(self, fixture.call("assemble", "b1", "ledger"), "pending")["pending"]
+        first_plan = ok(self, call(fixture, verifier.plan, "b1", "task", candidate_id=first["candidate_id"]))
+        first_run = self.run_plan(fixture, first_plan["plan_id"])
+        ok(self, call(fixture, promotion.promote, first_plan["plan_id"], first_run["receipt_id"]))
+        status, result = call(fixture, batches.assemble, "b1", "ledger")
+        self.assertIn(status, ("pending", "parked"))
+        parked = {item["task"]: item for item in result["parked"]}
+        self.assertIn("test-update", parked, result)
+        self.assertEqual(parked["test-update"]["kind"], "dependency")
+        self.assertIn("'unrelated'", parked["test-update"]["reason"])
 
     def assert_no_plan_record(self, fixture):
         with fixture.context() as ctx:
