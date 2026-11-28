@@ -91,8 +91,18 @@ reads do not create plans or runs. `receipt.check` still invokes the verifier
 on every call and only then captures that invocation's immutable result.
 
 The result reference is included on owner-produced plan creation, run start
-(including cached and failed outcomes), and receipt-check results. Durable
-operation replay returns the original terminal response and reference; it does
-not rerun the owner or replace the artifact. No thin CLI is routed through the
-method in this milestone, so this contract and its fixture tests do not claim
-routed CLI compatibility or complete the MS1-30/API-33 gates.
+(including cached and failed outcomes), receipt-check results, and protected
+promotion outcomes. Promotion snapshots use `kind=promotion.result` and the
+stored plan ID as `resourceId`; every page rechecks that the plan belongs to the
+service's bound authority. Successful and failed owner results are captured
+before the durable operation terminal is written. The bounded terminal keeps
+the immutable reference and the small status/journal summary; it does not
+silently truncate full legacy output. If capture exceeds the artifact limit or
+storage is unavailable after an owner effect, the operation reports a bounded
+parked conflict and retains any known promotion journal ID.
+
+Durable operation replay returns the original terminal response and artifact
+reference; it does not rerun the owner or create another snapshot. No thin CLI
+is routed through the method in this milestone, so this contract and its
+fixture tests do not claim routed CLI compatibility or complete the
+MS1-30/API-33 gates.

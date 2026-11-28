@@ -954,6 +954,41 @@
           "const": "1.0"
         },
         "method": {
+          "const": "promotion.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/PromotionFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
           "const": "quality.fence.get"
         },
         "params": {
@@ -1329,11 +1364,12 @@
               "$ref": "#/$defs/promotion"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/PromotionExpectedFence",
               "required": [
                 "resourceVersion",
                 "expectedRef",
                 "expectedObjectId",
+                "policyDigest",
                 "candidateId"
               ]
             },
@@ -4858,15 +4894,9 @@
     "promotion": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "candidateId",
-        "receiptId",
-        "expectedRef",
-        "expectedHead",
-        "expectedVersion"
-      ],
+      "required": ["planId"],
       "properties": {
-        "candidateId": {
+        "planId": {
           "type": "string",
           "minLength": 1
         },
@@ -4874,17 +4904,83 @@
           "type": "string",
           "minLength": 1
         },
-        "expectedRef": {
+        "owner": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional operational lease label; it does not assert caller identity or grant authority."
         },
-        "expectedHead": {
-          "type": "string",
-          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
-        },
-        "expectedVersion": {
+        "leaseSeconds": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "PromotionFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["planId"],
+      "properties": {
+        "planId": {"type": "string", "minLength": 1},
+        "receiptId": {"type": "string", "minLength": 1}
+      }
+    },
+    "PromotionExpectedFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceVersion", "expectedRef", "expectedObjectId", "policyDigest", "candidateId"],
+      "properties": {
+        "resourceVersion": {"type": "integer", "minimum": 1},
+        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "policyDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "candidateId": {"type": "string", "minLength": 1}
+      }
+    },
+    "PromotionFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "planId", "receiptId", "resourceVersion", "expectedRef",
+        "expectedObjectId", "policyDigest", "candidateId"
+      ],
+      "properties": {
+        "planId": {"type": "string", "minLength": 1},
+        "receiptId": {"type": ["string", "null"], "minLength": 1},
+        "resourceVersion": {"type": "integer", "minimum": 1},
+        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "policyDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "candidateId": {"type": "string", "minLength": 1}
+      }
+    },
+    "PromotionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "planId", "promotionId", "promotionJournalRef", "state", "authorityResult", "resultArtifact"],
+      "properties": {
+        "status": {"const": "ok"},
+        "planId": {"type": "string", "minLength": 1},
+        "receiptId": {"type": "string", "minLength": 1},
+        "promotionId": {"type": "string", "minLength": 1},
+        "promotionJournalRef": {"type": "string", "minLength": 1},
+        "state": {"const": "landed"},
+        "proofKind": {"enum": ["ci-receipt", "approval-authorization"]},
+        "qualityChecks": {"const": "not-executed"},
+        "targetRef": {"type": "string", "minLength": 1},
+        "gate": {"enum": ["task", "staging", "release"]},
+        "repeated": {"type": "boolean"},
+        "authorityResult": {"type": "string", "minLength": 1},
+        "resultArtifact": {"$ref": "#/$defs/ArtifactRef"},
+        "landed": {
+          "type": "object", "additionalProperties": false,
+          "required": ["commit", "tree", "parents"],
+          "properties": {
+            "commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+            "tree": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+            "parents": {"type": "array", "maxItems": 2, "items": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}}
+          }
         }
       }
     },
@@ -5284,6 +5380,12 @@
                 },
                 {
                   "$ref": "#/$defs/Plan"
+                },
+                {
+                  "$ref": "#/$defs/PromotionFence"
+                },
+                {
+                  "$ref": "#/$defs/PromotionResult"
                 },
                 {
                   "$ref": "#/$defs/Operation"
@@ -6929,6 +7031,24 @@
           "additionalProperties": false,
           "required": [
             "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "promotion"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
             "digest"
           ],
           "properties": {
@@ -7375,6 +7495,10 @@
     {
       "method": "policy.effective.get",
       "paramsSchema": "PolicyQuery"
+    },
+    {
+      "method": "promotion.fence.get",
+      "paramsSchema": "PromotionFenceQuery"
     },
     {
       "method": "principal.get",

@@ -380,6 +380,8 @@ class OperationManager:
         references = []
         run_id = projection.get("runId", projection.get("run_id")) if type(projection) is dict else None
         receipt_id = projection.get("receiptId", projection.get("receipt_id")) if type(projection) is dict else None
+        promotion_id = (projection.get("promotionJournalRef", projection.get("promotionId", projection.get("promotion_id")))
+                        if type(projection) is dict else None)
         with self.store._operation_lock:
             if type(run_id) is str and len(run_id) <= 128:
                 row = self.store.connection.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -389,6 +391,12 @@ class OperationManager:
                 row = self.store.connection.execute("SELECT 1 FROM receipts WHERE id=?", (receipt_id,)).fetchone()
                 if row is not None:
                     references.append({"type": "receipt", "id": receipt_id})
+            if type(promotion_id) is str and len(promotion_id) <= 128:
+                row = self.store.connection.execute(
+                    "SELECT 1 FROM promotions WHERE id=?", (promotion_id,),
+                ).fetchone()
+                if row is not None:
+                    references.append({"type": "promotion", "id": promotion_id})
         value = data.get("value") if type(data) is dict else None
         digest = value.get("digest") if type(value) is dict else None
         if type(digest) is str and len(digest) == 64 and not any(char not in "0123456789abcdef" for char in digest):
