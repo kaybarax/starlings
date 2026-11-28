@@ -8,7 +8,7 @@ import json
 import secrets
 from collections.abc import Mapping
 
-from . import batches, cli_client
+from . import batches, cli_client, operations
 from .service import Request
 
 
@@ -98,39 +98,67 @@ def _read(client, method, arguments):
     return cli_client._response_data(client.call(Request(method, arguments)))
 
 
-def _legacy_fallback(response, *, status_field=False):
-    data = dict(response.data or {})
-    data.pop("authorityResult", None)
-    data.pop("identity_kind", None)
-    data.pop("resultArtifact", None)
-    if status_field:
-        status = data.pop("status", "ok")
-        value = data.pop("value", {})
-        if type(value) is not dict:
-            raise batches.Failure("parked", "result_invalid", "The operation result is unavailable.")
-        value.update(data)
-        return status, value
-    return "ok", data
+def _invalid_handle():
+    raise batches.Failure("parked", "operation_handle_invalid", "The operation outcome could not be verified.")
 
 
-def _owner_error(client, response, *, method, resource_id):
-    error = response.error
-    details = _plain(error.details or {}) if error is not None else {}
-    reference = details.get("resultArtifact")
-    if reference is None:
-        cli_client._raise_response(response)
-    operation_id = (response.operation_handle or {}).get("id")
+def _bound_handle(response, request):
+    handle = _plain(response.operation_handle)
     try:
-        payload = _read_owner_result(
-            client, reference, method=method, resource_id=resource_id, operation_id=operation_id,
-        )
-    except batches.Failure:
-        raise
+        request_digest = operations.snapshot_request(request)[1]
+    except (TypeError, ValueError):
+        _invalid_handle()
+    if (type(handle) is not dict
+            or type(handle.get("id")) is not str or not handle["id"] or len(handle["id"]) > 256
+            or handle.get("method") != request.method
+            or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("requestDigest") != request_digest
+            or handle.get("state") not in {"accepted", "running", "parked", "succeeded", "failed"}):
+        _invalid_handle()
+    return handle
+
+
+def _terminal_reference(response, handle):
+    state = handle["state"]
+    outcome = handle.get("terminalOutcome")
+    if state not in {"succeeded", "failed"} or type(outcome) is not dict:
+        return None
+    if outcome.get("ok") is not response.ok:
+        return None
+    if response.ok:
+        if state != "succeeded" or set(outcome) != {"ok", "data"} or type(outcome["data"]) is not dict:
+            return None
+        data = _plain(response.data)
+        if type(data) is not dict or data != outcome["data"]:
+            return None
+        reference = outcome["data"].get("resultArtifact")
+        return reference if type(reference) is dict else None
+    if state != "failed" or set(outcome) != {"ok", "error"} or type(outcome["error"]) is not dict:
+        return None
+    if response.error is None:
+        return None
+    try:
+        response_error = _plain(response.error.to_dict())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if response_error != outcome["error"]:
+        return None
+    details = outcome["error"].get("details")
+    reference = details.get("resultArtifact") if type(details) is dict else None
+    return reference if type(reference) is dict else None
+
+
+def _owner_error(client, *, method, resource_id, operation_id, reference):
+    payload = _read_owner_result(
+        client, reference, method=method, resource_id=resource_id, operation_id=operation_id,
+    )
     value = payload.get("error")
-    if (type(value) is not dict or type(value.get("status")) is not str
-            or value.get("status") not in _OWNER_STATUSES
-            or type(value.get("code")) is not str or not value["code"]
-            or type(value.get("message")) is not str):
+    if (type(value) is not dict
+            or set(value) not in ({"status", "code", "message"}, {"status", "code", "message", "data"})
+            or type(value.get("status")) is not str or value["status"] not in _OWNER_STATUSES
+            or value["status"] == "ok" or payload.get("status") != value["status"]
+            or type(value.get("code")) is not str or not value["code"] or len(value["code"]) > 128
+            or type(value.get("message")) is not str or len(value["message"]) > 32 * 1024):
         raise batches.Failure("parked", "owner_error_unavailable", "The operation is parked and needs reconciliation.")
     data = value.get("data")
     failure = batches.Failure(value["status"], value["code"], value["message"], data)
@@ -139,18 +167,54 @@ def _owner_error(client, response, *, method, resource_id):
     raise failure
 
 
-def _finish(client, response, *, method, resource_id, status_field=False):
+def _finish(client, response, request, *, method, resource_id):
+    supplied_reference = None
+    if response.ok:
+        response_data = _plain(response.data)
+        if type(response_data) is dict:
+            supplied_reference = response_data.get("resultArtifact")
+    elif response.error is not None:
+        error_details = _plain(response.error.details or {})
+        if type(error_details) is dict:
+            supplied_reference = error_details.get("resultArtifact")
+
+    if response.operation_handle is None:
+        if supplied_reference is not None or response.ok:
+            _invalid_handle()
+        cli_client._raise_response(response)
+
+    handle = _bound_handle(response, request)
+    state = handle["state"]
+    outcome = handle.get("terminalOutcome")
+    if state in {"accepted", "running"}:
+        response_data = _plain(response.data)
+        if (not response.ok or response.error is not None or outcome is not None
+                or response_data != handle or supplied_reference is not None):
+            _invalid_handle()
+        return "pending", {"operation_handle": handle}
+    if state == "parked":
+        if response.ok or type(outcome) not in (dict, type(None)):
+            _invalid_handle()
+        cli_client._raise_response(response)
+
+    reference = _terminal_reference(response, handle)
+    if supplied_reference is not None and (reference is None or supplied_reference != reference):
+        _invalid_handle()
     if not response.ok:
-        return _owner_error(client, response, method=method, resource_id=resource_id)
-    data = dict(response.data or {})
-    reference = data.get("resultArtifact")
+        if reference is not None:
+            _owner_error(
+                client, method=method, resource_id=resource_id,
+                operation_id=handle["id"], reference=reference,
+            )
+        cli_client._raise_response(response)
     if reference is None:
-        return _legacy_fallback(response, status_field=status_field)
-    operation_id = (response.operation_handle or {}).get("id")
+        raise batches.Failure("parked", "owner_result_unavailable", "The operation result is unavailable.")
+
     payload = _read_owner_result(
-        client, reference, method=method, resource_id=resource_id, operation_id=operation_id,
+        client, reference, method=method, resource_id=resource_id, operation_id=handle["id"],
     )
-    if payload.get("error") is not None or type(payload.get("data")) is not dict:
+    if (payload.get("error") is not None or type(payload.get("data")) is not dict
+            or payload.get("status") not in _OWNER_STATUSES):
         raise batches.Failure("parked", "owner_result_unavailable", "The operation result is unavailable.")
     return payload["status"], payload["data"]
 
@@ -169,9 +233,7 @@ def policy_trust(client, *, commit, review, supersedes=None, owner=None, lease_s
     )
     response = client.submit(request)
     return _finish(
-        client, response, method="policy.trust",
-        resource_id=fence["resourceId"],
-        status_field=True,
+        client, response, request, method="policy.trust", resource_id=fence["resourceId"],
     )
 
 
@@ -188,8 +250,9 @@ def stage(client, *, batch, lanes, resolution=None, review=None, allow_unprotect
         arguments["review"] = review
     if owner is not None:
         arguments["owner"] = owner
-    response = client.submit(Request("candidate.stage", arguments, fence["expected"], _key("stage")))
-    return _finish(client, response, method="candidate.stage", resource_id=batch, status_field=True)
+    request = Request("candidate.stage", arguments, fence["expected"], _key("stage"))
+    response = client.submit(request)
+    return _finish(client, response, request, method="candidate.stage", resource_id=batch)
 
 
 def approve(client, *, plan_id, expires_in, review=None):
@@ -201,8 +264,9 @@ def approve(client, *, plan_id, expires_in, review=None):
     if review is not None:
         arguments["reviewRef"] = review
     expected = {"expectedRef": fence["expectedRef"], "expectedHead": fence["expectedHead"]}
-    response = client.submit(Request("approval.create", arguments, expected, _key("approval-create")))
-    return _finish(client, response, method="approval.create", resource_id=plan_id)
+    request = Request("approval.create", arguments, expected, _key("approval-create"))
+    response = client.submit(request)
+    return _finish(client, response, request, method="approval.create", resource_id=plan_id)
 
 
 def revoke(client, *, approval_id, owner=None, lease_seconds=600):
@@ -214,8 +278,9 @@ def revoke(client, *, approval_id, owner=None, lease_seconds=600):
     if owner is not None:
         arguments["owner"] = owner
     expected = {"expectedRef": fence["expectedRef"], "expectedHead": fence["expectedHead"]}
-    response = client.submit(Request("approval.revoke", arguments, expected, _key("approval-revoke")))
-    return _finish(client, response, method="approval.revoke", resource_id=fence["planId"])
+    request = Request("approval.revoke", arguments, expected, _key("approval-revoke"))
+    response = client.submit(request)
+    return _finish(client, response, request, method="approval.revoke", resource_id=fence["planId"])
 
 
 def perform(args):

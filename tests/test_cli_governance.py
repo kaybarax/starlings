@@ -9,8 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, git, policy_text
-from starlings import batches, gitops, provenance, verifier
-from starlings.cli_governance import approve, policy_trust, revoke, stage
+from starlings import audit, batches, gitops, provenance, release_windows, verifier
+from starlings.cli_governance import _finish, approve, policy_trust, revoke, stage
 from starlings.cli import main
 from starlings.cooperative_bootstrap import PRINCIPAL_ID
 from starlings.policy import preset, render
@@ -91,6 +91,183 @@ class CliGovernanceTests(unittest.TestCase):
         request = json.loads(operation["request_json"])
         self.assertEqual(request["arguments"]["owner"], "trust-label")
         self.assertEqual(request["arguments"]["leaseSeconds"], 37)
+
+    def test_policy_trust_rejects_prior_terminal_response_for_current_request(self):
+        commit = self.fixture.head("dev")
+        fence = self.client.call(Request("policy.trust.fence.get", {"commitId": commit}))
+        prior_request = Request(
+            "policy.trust", {"commitId": commit, "reviewRef": "review:prior", "leaseSeconds": 600},
+            {"expectedRef": fence.data["expectedRef"],
+             "expectedObjectId": fence.data["expectedObjectId"]},
+            "governance-prior-response",
+        )
+        prior = self.client.submit(prior_request)
+        self.assertTrue(prior.ok, prior.error)
+        self.assertEqual(prior.data["resultArtifact"]["resourceId"], fence.data["resourceId"])
+
+        class PriorResponseClient:
+            def call(inner, request):
+                return self.client.call(request)
+
+            def submit(inner, request, *, interrupt=None):
+                self.assertNotEqual(request.idempotency_key, prior_request.idempotency_key)
+                return prior
+
+        with self.assertRaises(batches.Failure) as caught:
+            policy_trust(PriorResponseClient(), commit=commit, review="review:current-new-request")
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         ("parked", "operation_handle_invalid"))
+
+    def test_policy_trust_rejects_malformed_nonterminal_and_mismatched_terminal_responses(self):
+        commit = self.fixture.head("dev")
+        original = self.client.submit(Request(
+            "policy.trust", {"commitId": commit, "reviewRef": "review:terminal"},
+            {"expectedRef": "refs/heads/dev", "expectedObjectId": commit},
+            "governance-handle-source",
+        ))
+        self.assertTrue(original.ok, original.error)
+        self.assertEqual(original.operation_handle["state"], "succeeded")
+        variants = [
+            None,
+            {},
+            {**dict(original.operation_handle), "state": "accepted", "terminalOutcome": None},
+            {**dict(original.operation_handle), "state": "running", "terminalOutcome": None},
+            {**dict(original.operation_handle), "method": "approval.create"},
+            {**dict(original.operation_handle), "idempotencyKey": "different-key"},
+            {**dict(original.operation_handle), "terminalOutcome": {"ok": False, "error": {"code": "policy_denied"}}},
+        ]
+        for handle in variants:
+            with self.subTest(handle_state=handle.get("state") if type(handle) is dict else None):
+                class AlteredClient:
+                    def call(inner, request):
+                        return self.client.call(request)
+
+                    def submit(inner, request, *, interrupt=None):
+                        return type(original)(original.ok, original.data, original.error, handle)
+
+                with self.assertRaises(batches.Failure) as caught:
+                    policy_trust(AlteredClient(), commit=commit, review="review:altered-handle")
+                self.assertEqual(caught.exception.status, "parked")
+                self.assertEqual(caught.exception.code, "operation_handle_invalid")
+
+    def test_policy_trust_requires_full_artifact_for_terminal_success(self):
+        commit = self.fixture.head("dev")
+        class ArtifactOmittingClient:
+            def call(inner, request):
+                return self.client.call(request)
+
+            def submit(inner, request, *, interrupt=None):
+                original = self.client.submit(request, interrupt=interrupt)
+                data = dict(original.data)
+                data.pop("resultArtifact", None)
+                return type(original)(True, data, original.error, original.operation_handle)
+
+        with self.assertRaises(batches.Failure) as caught:
+            policy_trust(ArtifactOmittingClient(), commit=commit, review="review:omitted-artifact")
+        self.assertEqual(caught.exception.status, "parked")
+        self.assertEqual(caught.exception.code, "owner_result_unavailable")
+
+    def test_owner_error_artifact_status_must_match_full_error_status(self):
+        commit = self.fixture.head("dev")
+        fence = self.client.call(Request("policy.trust.fence.get", {"commitId": commit}))
+        request = Request(
+            "policy.trust", {"commitId": commit, "reviewRef": "review:owner-error"},
+            {"expectedRef": fence.data["expectedRef"],
+             "expectedObjectId": fence.data["expectedObjectId"]},
+            "governance-owner-error-status",
+        )
+        owner_failure = batches.Failure("conflict", "owner-conflict", "original owner error", {"path": "fictional"})
+        with patch("starlings.verifier.trust", side_effect=owner_failure):
+            response = self.client.submit(request)
+        self.assertFalse(response.ok)
+        artifact_error = {
+            "status": "conflict", "code": "owner-conflict", "message": "original owner error",
+            "data": {"path": "fictional"},
+        }
+        mismatched_payload = {
+            "schema": "starlings.owner-result.v1", "method": "policy.trust",
+            "operationId": response.operation_handle["id"], "status": "blocked",
+            "data": None, "error": artifact_error,
+        }
+        with patch("starlings.cli_governance._read_owner_result", return_value=mismatched_payload):
+            with self.assertRaises(batches.Failure) as caught:
+                _finish(
+                    self.client, response, request, method="policy.trust",
+                    resource_id=fence.data["resourceId"],
+                )
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         ("parked", "owner_error_unavailable"))
+
+    def test_queued_stage_is_pending_with_safe_bound_handle(self):
+        batches.prepare(self.context, "queue-batch", ["lane-a"], str(self.fixture.authority))
+        batches.freeze(self.context, "queue-batch", "lane-a")
+        window_operation = "governance-active-window"
+        with audit.scope(
+            self.context.store, method="release.execute", operation_id=window_operation,
+            correlation_id="corr-" + window_operation, principal_id="release-owner",
+            mode="cooperative", generation="governance-tests",
+            configuration_digest="sha256:" + "a" * 64,
+        ) as audit_context:
+            release_windows.begin(
+                self.context.store, str(self.fixture.authority), "refs/heads/main",
+                operation_id=audit_context.operation_id,
+                correlation_id=audit_context.correlation_id,
+                request_digest="d" * 64,
+            )
+
+        status, data = stage(self.client, batch="queue-batch", lanes=["lane-a"])
+        self.assertEqual(status, "pending")
+        handle = data["operation_handle"]
+        self.assertEqual((handle["method"], handle["state"], handle["phase"]),
+                         ("candidate.stage", "accepted", "release-window-queued"))
+        self.assertIsNone(handle["terminalOutcome"])
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT COUNT(*) FROM candidates WHERE batch='queue-batch'",
+        ).fetchone()[0], 0)
+
+    def test_public_cli_queued_stage_exits_pending_and_returns_safe_handle(self):
+        fixture = Fixture(policy=policy_text())
+        self.addCleanup(fixture.close)
+        with fixture.context() as context:
+            batches.prepare(context, "queue-public", ["lane-a"], str(fixture.authority))
+            batches.freeze(context, "queue-public", "lane-a")
+            operation_id = "public-governance-window"
+            with audit.scope(
+                context.store, method="release.execute", operation_id=operation_id,
+                correlation_id="corr-" + operation_id, principal_id="release-owner",
+                mode="cooperative", generation="public-queue-tests",
+                configuration_digest="sha256:" + "b" * 64,
+            ) as audit_context:
+                release_windows.begin(
+                    context.store, str(fixture.authority), "refs/heads/main",
+                    operation_id=audit_context.operation_id,
+                    correlation_id=audit_context.correlation_id,
+                    request_digest="e" * 64,
+                )
+        config = fixture.state / "starlings-service.json"
+        config.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "public-queue-tests",
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        config.chmod(0o600)
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main([
+                "--json", "stage", "queue-public", "--lanes", "lane-a",
+                "--state-dir", str(fixture.state), "--directory", str(fixture.project),
+            ])
+        self.assertEqual(stderr.getvalue(), "")
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual((code, payload["schema"], payload["ok"], payload["status"]),
+                         (4, 1, False, "pending"))
+        handle = payload["data"]["operation_handle"]
+        self.assertEqual((handle["method"], handle["state"], handle["phase"]),
+                         ("candidate.stage", "accepted", "release-window-queued"))
+        self.assertIsNone(handle["terminalOutcome"])
+        self.assertNotIn("authority", handle)
 
     def test_policy_trust_preserves_typed_owner_error_and_conflict(self):
         commit = self.fixture.head("dev")
