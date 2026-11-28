@@ -11,7 +11,7 @@ from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
 from .store import LeaseHeld, LeaseLost
-from .verifier import assess, consumed_approvals, current_trust, dead_approvals, stored_approval_plan
+from .verifier import assess, consumed_approvals, current_trust, dead_approvals, stored_approval_plan, verify_weakening_intent_proof, weakening_intent_authorization
 
 OPEN = ("intent", "ambiguous")
 
@@ -244,6 +244,7 @@ def landed_problems(repository, target, new, tree, parents):
 
 def complete(ctx, tx, row, observed, resolution=None):
     landed_at = ctx.store.clock()
+    verify_weakening_intent_proof(tx, row)
     if row["proof_kind"] == "approval-authorization":
         record = ApprovalOnlyPromotion(
             row["plan_id"], row["proof_id"], tuple(json.loads(row["approvals"])), row["target"],
@@ -619,8 +620,23 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
                 raise Failure("blocked", "approval-required", f"the {gate} gate requires {required} live approval(s); {len(approvals)} remain; nothing was written", result)
             if tx.execute("SELECT 1 FROM promotions WHERE repository = ? AND target = ? AND state IN ('intent', 'ambiguous')", (repository, target)).fetchone():
                 raise Failure("blocked", "ambiguous-landing", f"{target} has an unresolved promotion; run starlings recover", result)
-            tx.execute("INSERT INTO promotions(id, batch, gate, plan_id, receipt_id, proof_kind, proof_id, candidate_id, approvals, authority, repository, target, old, new, tree, parents, sources, state, created) VALUES (?, ?, ?, ?, ?, 'ci-receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)", (promotion_id, b["name"], gate, plan_id, receipt_id, receipt_id, candidate["id"], json.dumps(approvals), b["authority"], repository, target, old, new, candidate["tree"], json.dumps(candidate["parents"]), json.dumps(found, sort_keys=True), ctx.store.clock()))
+            intent_at = ctx.store.clock()
+            weakening_authorization = weakening_intent_authorization(tx, plan_row, intent_at)
+            tx.execute("INSERT INTO promotions(id, batch, gate, plan_id, receipt_id, proof_kind, proof_id, candidate_id, approvals, authority, repository, target, old, new, tree, parents, sources, state, created) VALUES (?, ?, ?, ?, ?, 'ci-receipt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)", (promotion_id, b["name"], gate, plan_id, receipt_id, receipt_id, candidate["id"], json.dumps(approvals), b["authority"], repository, target, old, new, candidate["tree"], json.dumps(candidate["parents"]), json.dumps(found, sort_keys=True), intent_at))
+            if weakening_authorization is not None:
+                weakening_record = json.dumps(weakening_authorization.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+                tx.execute(
+                    "INSERT INTO test_weakening_authorizations(id,plan_id,comparison_id,candidate_id,policy_digest,intent_at,record,created) VALUES (?,?,?,?,?,?,?,?)",
+                    (weakening_authorization.id, plan_id, weakening_authorization.comparison_id,
+                     candidate["id"], plan_record["policy_digest"], intent_at, weakening_record, intent_at),
+                )
+                tx.execute(
+                    "INSERT INTO promotion_test_weakening_authorizations(promotion_id,authorization_id) VALUES (?,?)",
+                    (promotion_id, weakening_authorization.id),
+                )
         result["promotion_id"] = promotion_id
+        if weakening_authorization is not None:
+            result["test_weakening_authorization_id"] = weakening_authorization.id
         info["promotion"] = promotion_id
         ctx.hook("before-write", info)
         if gate != "task":

@@ -8,6 +8,7 @@ comparison that was reviewed.
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 from typing import ClassVar
 
 from .contracts import digest, nonempty, reference
@@ -177,7 +178,7 @@ class TestWeakeningApproval:
         nonempty(self.principal_id, "principal_id")
         if self.review is not None:
             nonempty(self.review, "review")
-        if type(self.granted_at) is not int or type(self.expires_at) is not int or self.expires_at <= self.granted_at:
+        if type(self.granted_at) not in (int, float) or type(self.expires_at) not in (int, float) or not math.isfinite(self.granted_at) or not math.isfinite(self.expires_at) or self.expires_at <= self.granted_at:
             raise ValueError("approval expiry must follow its grant time")
 
     @property
@@ -231,8 +232,8 @@ class TestWeakeningAuthorization:
         for review in self.reviews:
             if review is not None:
                 nonempty(review, "review")
-        if type(self.intent_at) is not int:
-            raise ValueError("intent time must be an integer")
+        if type(self.intent_at) not in (int, float) or not math.isfinite(self.intent_at):
+            raise ValueError("intent time must be finite numeric time")
 
     @property
     def id(self):
@@ -332,7 +333,7 @@ def approve_test_weakening(
             current_plan = tx.execute("SELECT record,candidate,target FROM plans WHERE id=?", (plan_row["id"],)).fetchone()
             if current_plan is None or (current_plan["record"], current_plan["candidate"], current_plan["target"]) != (plan_row["record"], plan_row["candidate"], plan_row["target"]):
                 raise Failure("stale", "candidate-changed", "the weakening plan or candidate changed before approval")
-            now = int(ctx.store.clock())
+            now = ctx.store.clock()
             existing = tx.execute(
                 "SELECT * FROM test_weakening_approvals WHERE comparison_id=? AND candidate_id=? AND principal_id=? "
                 "AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
@@ -373,7 +374,7 @@ def revoke_test_weakening(ctx, approval_id, owner=None, seconds=600, *, expected
     if row is None:
         raise invalid(f"unknown weakening approval {approval_id!r}")
     plan_link = connection.execute(
-        "SELECT p.* FROM plan_weakening_comparisons pc JOIN plans p ON p.candidate_id=? "
+        "SELECT p.* FROM plan_weakening_comparisons pc JOIN plans p ON p.id=pc.plan_id AND p.candidate_id=? "
         "WHERE pc.comparison_id=? ORDER BY p.created,p.id LIMIT 1",
         (row["candidate_id"], row["comparison_id"]),
     ).fetchone()

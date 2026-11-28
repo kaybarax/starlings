@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import subprocess
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from starlings import check_adapter, runner, verifier
+from starlings import check_adapter, promotion, runner, upstream, verifier
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 from test_verifier import VerifierCase, call, ok
@@ -204,6 +205,257 @@ class PortPlanIntegrationTests(VerifierCase):
             self.assertEqual(approval.data["authorityResult"], "authorized_cooperative")
         passed = self.run_plan(fixture, plan_result["plan_id"])
         self.assertEqual(passed["outcome"], "passed")
+        promoted = ok(self, call(fixture, promotion.promote, plan_result["plan_id"], passed["receipt_id"]))
+        self.assertIn("test_weakening_authorization_id", promoted)
+        with fixture.context() as ctx:
+            promotion_row = ctx.store.connection.execute("SELECT * FROM promotions WHERE id=?", (promoted["promotion_id"],)).fetchone()
+            proof = verifier.verify_weakening_intent_proof(ctx.store.connection, promotion_row)
+            self.assertEqual(proof.approval_ids, (approval.data["approval_id"],))
+            bound_plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (plan_result["plan_id"],)).fetchone()
+            ctx.store.connection.execute(
+                "INSERT INTO plans(id,batch,gate,candidate_id,candidate,record,policy,authority,target,changed,unmapped,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("plan:" + "0" * 64, bound_plan["batch"], "task", bound_plan["candidate_id"],
+                 bound_plan["candidate"], bound_plan["record"], bound_plan["policy"], bound_plan["authority"],
+                 "refs/heads/unrelated", bound_plan["changed"], bound_plan["unmapped"], bound_plan["created"] - 1),
+            )
+        with fixture.context() as ctx:
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "reviewer-independent", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            revoked = service.call(Request(
+                "test_weakening.revoke",
+                {"candidateId": plan_result["candidate"]["id"], "comparisonId": linked["comparison_id"], "resourceId": approval.data["approval_id"]},
+                {"expectedRef": plan_result["target"], "expectedHead": plan_result["candidate"]["commit"]},
+                "weakening-revoke-key-1",
+            ))
+            self.assertTrue(revoked.ok, revoked.error)
+        stale = self.check(fixture, passed["receipt_id"], expected="stale")
+        self.assertIn("test-weakening authorization is no longer eligible", stale["reasons"][-1])
+        historical = ok(self, call(fixture, promotion.promote, plan_result["plan_id"], passed["receipt_id"]))
+        self.assertTrue(historical["repeated"])
+
+    def test_expired_weakening_grant_blocks_passed_receipt_reuse(self):
+        from test_verifier import parse, render
+
+        now = [1700000000.0]
+        base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
+        policy = parse(self.port_policy())
+        policy["gates"]["staging"].update({"scope": "full", "checks": ["ledger"]})
+        fixture = self.make(render(policy), files={"checks/port.py": port_source(base_groups)})
+        fixture.clock = lambda: now[0]
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups)}, batch="b1")
+        plan_result = self.plan(fixture)
+        with fixture.context() as ctx:
+            comparison_id = ctx.store.connection.execute(
+                "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (plan_result["plan_id"],),
+            ).fetchone()["comparison_id"]
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "temporary-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            approved = service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": plan_result["candidate"]["id"], "comparisonId": comparison_id, "expiresIn": 60},
+                {"expectedRef": plan_result["target"], "expectedHead": plan_result["candidate"]["commit"]},
+                "weakening-expiring-key-1",
+            ))
+            self.assertTrue(approved.ok, approved.error)
+        passed = self.run_plan(fixture, plan_result["plan_id"])
+        self.assertEqual(passed["outcome"], "passed")
+        now[0] = 1700000059.0
+        reused = self.run_plan(fixture, plan_result["plan_id"])
+        self.assertTrue(reused["reused"])
+        now[0] = 1700000061.0
+        blocked = self.run_plan(fixture, plan_result["plan_id"], expected="blocked")
+        self.assertEqual(blocked.code, "test-weakening-approval")
+        stale = self.check(fixture, passed["receipt_id"], expected="stale")
+        self.assertTrue(any("test-weakening authorization" in reason for reason in stale["reasons"]))
+        promotion_status, promotion_result = call(fixture, promotion.promote, plan_result["plan_id"], passed["receipt_id"])
+        self.assertIn(promotion_status, ("blocked", "stale"))
+        with fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM promotions WHERE plan_id=?", (plan_result["plan_id"],)).fetchone()[0], 0)
+
+    def test_uid0_policy_raise_denies_unqualified_context_and_labels_cooperative_owner(self):
+        from test_verifier import parse, render
+
+        base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
+        policy = parse(self.port_policy())
+        policy["gates"]["staging"].update({"scope": "full", "checks": ["ledger"], "test_weakening_authority": "uid-0"})
+        fixture = self.make(render(policy), files={"checks/port.py": port_source(base_groups)})
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups)}, batch="b1")
+        planned = self.plan(fixture)
+        with fixture.context() as ctx:
+            comparison_id = ctx.store.connection.execute(
+                "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (planned["plan_id"],),
+            ).fetchone()["comparison_id"]
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            denied_service = AuthorityService(
+                ctx, AuthorityContext(mode, "reviewer-root-required", frozenset({"distinct_approver_role"}), local_state_owner=False),
+                fixture.authority,
+            )
+            denied = denied_service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": planned["candidate"]["id"], "comparisonId": comparison_id},
+                {"expectedRef": planned["target"], "expectedHead": planned["candidate"]["commit"]},
+                "weakening-uid0-denied-1",
+            ))
+            self.assertFalse(denied.ok)
+            self.assertEqual(denied.error.code, "policy_denied")
+            owner_service = AuthorityService(ctx, AuthorityContext(mode, "cooperative-owner"), fixture.authority)
+            allowed = owner_service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": planned["candidate"]["id"], "comparisonId": comparison_id},
+                {"expectedRef": planned["target"], "expectedHead": planned["candidate"]["commit"]},
+                "weakening-uid0-cooperative-1",
+            ))
+            self.assertTrue(allowed.ok, allowed.error)
+            self.assertEqual(allowed.data["authorityResult"], "not_enforced_cooperative")
+
+    def test_revoked_grant_keeps_landed_intent_proof_but_blocks_new_publication(self):
+        from test_verifier import parse, render
+
+        base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
+        policy = parse(self.port_policy())
+        policy["gates"]["staging"].update({"scope": "full", "checks": ["ledger"]})
+        policy["gates"]["release"].update({"scope": "full", "checks": ["ledger"]})
+        fixture = self.make(render(policy), files={"checks/port.py": port_source(base_groups)})
+        self.ready(fixture)
+        with fixture.context() as ctx:
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            baseline_service = AuthorityService(ctx, AuthorityContext(mode), fixture.authority)
+            baseline = baseline_service.call(Request(
+                "provenance.baseline.set",
+                {"targetRef": "refs/heads/dev", "reason": "approved initial anchor"},
+                {"resourceVersion": 0, "expectedRef": "refs/heads/dev", "expectedObjectId": fixture.head("dev"), "expectedBaselineRecordId": None},
+                "weakening-release-baseline-1",
+            ))
+            self.assertTrue(baseline.ok, baseline.error)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups)}, batch="b1")
+        staging = self.plan(fixture, gate="staging")
+        with fixture.context() as ctx:
+            staging_comparison = ctx.store.connection.execute(
+                "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (staging["plan_id"],),
+            ).fetchone()["comparison_id"]
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            staging_service = AuthorityService(
+                ctx, AuthorityContext(mode, "staging-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            staging_approved = staging_service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": staging["candidate"]["id"], "comparisonId": staging_comparison},
+                {"expectedRef": staging["target"], "expectedHead": staging["candidate"]["commit"]},
+                "weakening-staging-release-setup-1",
+            ))
+            self.assertTrue(staging_approved.ok, staging_approved.error)
+        staging_receipt = self.run_plan(fixture, staging["plan_id"])
+        ok(self, call(fixture, promotion.promote, staging["plan_id"], staging_receipt["receipt_id"]))
+        planned = self.plan(fixture, gate="release")
+        with fixture.context() as ctx:
+            comparison_id = ctx.store.connection.execute(
+                "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (planned["plan_id"],),
+            ).fetchone()["comparison_id"]
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "release-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            approved = service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": planned["candidate"]["id"], "comparisonId": comparison_id},
+                {"expectedRef": planned["target"], "expectedHead": planned["candidate"]["commit"]},
+                "weakening-release-approve-1",
+            ))
+            self.assertTrue(approved.ok, approved.error)
+        passed = self.run_plan(fixture, planned["plan_id"])
+        intent_reached, allow_write, promotion_outcome = threading.Event(), threading.Event(), {}
+        def pause_after_intent(point, info):
+            if point == "before-write":
+                intent_reached.set()
+                if not allow_write.wait(30):
+                    raise AssertionError("promotion write barrier was not released")
+        worker = threading.Thread(target=lambda: promotion_outcome.update(
+            value=call(fixture, promotion.promote, planned["plan_id"], passed["receipt_id"], hook=pause_after_intent),
+        ))
+        worker.start()
+        self.assertTrue(intent_reached.wait(30))
+        candidate = planned["candidate"]
+        with fixture.context() as ctx:
+            policy_record = json.loads(ctx.store.connection.execute("SELECT policy FROM plans WHERE id=?", (planned["plan_id"],)).fetchone()["policy"])
+            staging_head = candidate["parents"][1]
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "release-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            raced_revoke = service.call(Request(
+                "test_weakening.revoke",
+                {"candidateId": candidate["id"], "comparisonId": comparison_id, "resourceId": approved.data["approval_id"]},
+                {"expectedRef": planned["target"], "expectedHead": candidate["commit"]},
+                "weakening-release-race-revoke-1",
+            ))
+            self.assertFalse(raced_revoke.ok)
+            grant = ctx.store.connection.execute("SELECT revoked_at FROM test_weakening_approvals WHERE id=?", (approved.data["approval_id"],)).fetchone()
+            self.assertIsNone(grant["revoked_at"])
+        allow_write.set()
+        worker.join(30)
+        self.assertFalse(worker.is_alive())
+        promoted = ok(self, promotion_outcome["value"])
+        with fixture.context() as ctx:
+            policy_record = json.loads(ctx.store.connection.execute("SELECT policy FROM plans WHERE id=?", (planned["plan_id"],)).fetchone()["policy"])
+            candidate = planned["candidate"]
+            staging_head = candidate["parents"][1]
+            publishable = upstream.landed_release(ctx, fixture.authority, policy_record, candidate["commit"], candidate["base"], staging_head)
+            self.assertIsNotNone(publishable)
+            promotion_row = ctx.store.connection.execute("SELECT * FROM promotions WHERE id=?", (promoted["promotion_id"],)).fetchone()
+            self.assertIsNotNone(verifier.verify_weakening_intent_proof(ctx.store.connection, promotion_row))
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            service = AuthorityService(
+                ctx, AuthorityContext(mode, "release-reviewer", frozenset({"distinct_approver_role"})),
+                fixture.authority,
+            )
+            revoked = service.call(Request(
+                "test_weakening.revoke",
+                {"candidateId": candidate["id"], "comparisonId": comparison_id, "resourceId": approved.data["approval_id"]},
+                {"expectedRef": planned["target"], "expectedHead": candidate["commit"]},
+                "weakening-release-revoke-2",
+            ))
+            self.assertTrue(revoked.ok, revoked.error)
+            self.assertIsNone(upstream.landed_release(ctx, fixture.authority, policy_record, candidate["commit"], candidate["base"], staging_head))
+        repeated = ok(self, call(fixture, promotion.promote, planned["plan_id"], passed["receipt_id"]))
+        self.assertTrue(repeated["repeated"])
 
     def test_plan_compares_exposed_count_from_independent_checkouts(self):
         counts = [{"id": "test_cases", "meaning": "discovered test cases", "lower_is_weaker": True}]

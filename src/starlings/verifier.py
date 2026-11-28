@@ -11,7 +11,7 @@ from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import ApprovalPlan, LANE_REF, Candidate, Evidence, Plan, Receipt
-from .weakening import TestWeakeningApproval, TestWeakeningComparison
+from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
 from .policy import PolicyError, parse, validate_port_binding
 from .state import private_dir
@@ -739,7 +739,7 @@ def plan(ctx, batch, gate, candidate_id=None):
                 raise Failure("stale", "comparison-changed", "the deterministic comparison changed for an existing plan; plan was not rebound")
             tx.execute("INSERT OR IGNORE INTO plan_weakening_comparisons(plan_id,comparison_id) VALUES (?,?)", (record.id, weakening_record.id))
     weakening_detection = "unsupported" if policy.get("port") is None else port_comparison["status"]
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "weakening_comparison_id": weakening_record.id if weakening_record is not None else None, "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):
@@ -794,13 +794,88 @@ def live_weakening_approvals(connection, record, now):
             grant.id != row["id"] or canonical != row["record"]
             or grant.comparison_id != row["comparison_id"] or grant.candidate_id != row["candidate_id"]
             or grant.principal_id != row["principal_id"] or grant.review != row["review"]
-            or grant.granted_at != int(row["granted_at"]) or grant.expires_at != int(row["expires_at"])
+            or grant.granted_at != row["granted_at"] or grant.expires_at != row["expires_at"]
         ):
             raise Failure("invalid", "invalid", "stored weakening approval fields do not match its content ID")
         if grant.principal_id not in principals:
             eligible.append(row)
             principals.add(grant.principal_id)
     return eligible
+
+
+def weakening_intent_authorization(connection, plan_row, intent_at):
+    """Snapshot live grants at the protected promotion-intent boundary."""
+    record = stored_weakening_comparison(connection, plan_row["id"])
+    if record is None or not record.decreases:
+        return None
+    try:
+        record.require_approvable()
+    except ValueError as exc:
+        raise Failure("blocked", "test-weakening-approval", str(exc)) from exc
+    live = live_weakening_approvals(connection, record, int(intent_at))
+    if not live:
+        raise Failure("blocked", "test-weakening-approval", "the exact test decrease has no live independent approval at promotion intent")
+    selected = live[:1]
+    proof = TestWeakeningAuthorization(
+        record.id, record.candidate_id, record.policy_digest,
+        tuple(row["id"] for row in selected),
+        tuple(row["principal_id"] for row in selected),
+        tuple(row["review"] for row in selected), intent_at,
+    )
+    return proof
+
+
+def verify_weakening_intent_proof(connection, promotion_row):
+    """Validate immutable intent-time evidence without consulting current grant liveness."""
+    plan_row = connection.execute("SELECT * FROM plans WHERE id=?", (promotion_row["plan_id"],)).fetchone()
+    if plan_row is None:
+        raise Failure("invalid", "invalid-promotion-proof", "promotion plan for weakening proof is missing")
+    comparison = stored_weakening_comparison(connection, plan_row["id"])
+    link = connection.execute(
+        "SELECT authorization_id FROM promotion_test_weakening_authorizations WHERE promotion_id=?",
+        (promotion_row["id"],),
+    ).fetchone()
+    if comparison is None or not comparison.decreases:
+        if link is not None:
+            raise Failure("invalid", "invalid-promotion-proof", "promotion has a weakening proof without a detected decrease")
+        return None
+    if not comparison.complete or not comparison.authors or link is None:
+        raise Failure("invalid", "invalid-promotion-proof", "promotion is missing a complete immutable weakening intent proof")
+    row = connection.execute(
+        "SELECT * FROM test_weakening_authorizations WHERE id=?", (link["authorization_id"],),
+    ).fetchone()
+    if row is None:
+        raise Failure("invalid", "invalid-promotion-proof", "promotion weakening authorization record is missing")
+    try:
+        proof = TestWeakeningAuthorization.from_dict(json.loads(row["record"]))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise Failure("invalid", "invalid-promotion-proof", "promotion weakening authorization record is malformed") from exc
+    canonical = json.dumps(proof.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if (
+        proof.id != row["id"] or canonical != row["record"]
+        or proof.comparison_id != comparison.id or proof.candidate_id != comparison.candidate_id
+        or proof.policy_digest != comparison.policy_digest or proof.policy_digest != row["policy_digest"]
+        or proof.candidate_id != row["candidate_id"] or proof.intent_at != row["intent_at"]
+        or row["plan_id"] != plan_row["id"] or proof.intent_at > promotion_row["created"]
+    ):
+        raise Failure("invalid", "invalid-promotion-proof", "promotion weakening authorization is not bound to this intent")
+    for approval_id, principal, review in zip(proof.approval_ids, proof.principals, proof.reviews):
+        grant_row = connection.execute("SELECT * FROM test_weakening_approvals WHERE id=?", (approval_id,)).fetchone()
+        if grant_row is None:
+            raise Failure("invalid", "invalid-promotion-proof", "promotion weakening proof references a missing approval")
+        try:
+            grant = TestWeakeningApproval.from_dict(json.loads(grant_row["record"]))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise Failure("invalid", "invalid-promotion-proof", "promotion weakening approval record is malformed") from exc
+        if (
+            grant.id != approval_id or grant.comparison_id != comparison.id
+            or grant.candidate_id != comparison.candidate_id or grant.principal_id != principal
+            or grant.review != review or principal in comparison.authors
+            or grant.granted_at > proof.intent_at or grant.expires_at <= proof.intent_at
+            or (grant_row["revoked_at"] is not None and grant_row["revoked_at"] <= proof.intent_at)
+        ):
+            raise Failure("invalid", "invalid-promotion-proof", "promotion weakening approval was not eligible at intent time")
+    return proof
 
 
 def test_weakening_eligibility(ctx, plan_row, now=None):

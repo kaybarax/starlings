@@ -666,8 +666,16 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         for name, content in (("receipt.json", receipt.payload().decode("ascii") + "\n"), ("receipt.json.sig", signature)):
             with os.fdopen(create_private(directory / name), "w", encoding="ascii") as stream:
                 stream.write(content)
-        with ctx.store.transaction() as tx:
-            tx.execute("INSERT INTO receipts(id, run_id, plan_id, authority, outcome, record, signature, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (receipt.id, run_id, plan_id, plan_row["authority"], outcome, receipt.payload().decode("ascii"), signature, receipt.issued_at))
+        try:
+            with ctx.store.transaction() as tx:
+                weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row, ctx.store.clock())
+                if not weakening_ok:
+                    raise Failure("blocked", "test-weakening-approval", "the test-weakening approval expired or was revoked before receipt issue", {"plan_id": plan_id, "test_weakening": weakening})
+                tx.execute("INSERT INTO receipts(id, run_id, plan_id, authority, outcome, record, signature, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (receipt.id, run_id, plan_id, plan_row["authority"], outcome, receipt.payload().decode("ascii"), signature, receipt.issued_at))
+        except Failure:
+            shutil.rmtree(directory, ignore_errors=True)
+            finish(ctx, run_id, "failed", "test-weakening approval changed before receipt issue")
+            raise
         finish(ctx, run_id, "completed", None, receipt.id)
         result.update({"receipt_id": receipt.id, "outcome": outcome, "receipt": receipt.to_dict(), "receipt_path": str(directory / "receipt.json"), "signature_path": str(directory / "receipt.json.sig")})
         return ("ok" if outcome == "passed" else "failed"), result
