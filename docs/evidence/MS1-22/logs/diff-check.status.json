@@ -1,0 +1,10 @@
+{
+  "command": [
+    "git",
+    "diff",
+    "--cached",
+    "--check"
+  ],
+  "exit_code": 0,
+  "commit_tested": "27ca4abddc6777be3114288256896edf6f42ca86"
+}

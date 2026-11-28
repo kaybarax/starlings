@@ -1,52 +1,35 @@
-[
-  {
-    "name": "port-binding",
-    "command": [
-      "env",
-      "PYTHONPATH=src:tests",
-      "python3",
-      "-m",
-      "unittest",
-      "test_port_binding",
-      "-v"
-    ],
-    "exit": 0
-  },
-  {
-    "name": "policy-table",
-    "command": [
-      "env",
-      "PYTHONPATH=src:tests",
-      "python3",
-      "-m",
-      "unittest",
-      "test_verifier.PolicyTableTests",
-      "-v"
-    ],
-    "exit": 0
-  },
-  {
-    "name": "ruff",
-    "command": [
-      "ruff",
-      "check",
-      "src/starlings/policy.py",
-      "tests/test_port_binding.py"
-    ],
-    "exit": 0
-  },
-  {
-    "name": "operator-guard",
-    "command": [
-      "env",
-      "STARLINGS_DENYLIST=<external-operator-denylist>",
-      "PYTHONPATH=src:tests",
-      "python3",
-      "-m",
-      "unittest",
-      "test_no_private_terms",
-      "-v"
-    ],
-    "exit": 0
-  }
-]
+{
+  "source_review_commit": "0763634ebaf3c59f8d7595e5f080a647b9743f53",
+  "source_review_base": "b012c6e2249fb1697b371b037dd9c066444aec02",
+  "primary_commit_tested": "27ca4abddc6777be3114288256896edf6f42ca86",
+  "checks": [
+    {
+      "name": "focused",
+      "command": "PYTHONPATH=src:tests python3 -m unittest test_port_binding test_verifier.PolicyTableTests -v",
+      "exit_code": 0,
+      "tests": {
+        "test_port_binding": 7,
+        "PolicyTableTests": 1
+      },
+      "stderr": "focused.stderr"
+    },
+    {
+      "name": "ruff",
+      "command": "ruff check .",
+      "exit_code": 0,
+      "stderr": "ruff.stderr"
+    },
+    {
+      "name": "operator-guard",
+      "command": "STARLINGS_DENYLIST=<external-operator-denylist> PYTHONPATH=src:tests python3 -m unittest test_no_private_terms -v",
+      "exit_code": 0,
+      "stderr": "operator-guard.stderr"
+    },
+    {
+      "name": "diff-check",
+      "command": "git diff --cached --check",
+      "exit_code": 0,
+      "stderr": "diff-check.stderr"
+    }
+  ]
+}

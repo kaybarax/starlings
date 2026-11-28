@@ -1,0 +1,14 @@
+{
+  "command": [
+    "env",
+    "STARLINGS_DENYLIST=<external-operator-denylist>",
+    "PYTHONPATH=src:tests",
+    "python3",
+    "-m",
+    "unittest",
+    "test_no_private_terms",
+    "-v"
+  ],
+  "exit_code": 0,
+  "commit_tested": "27ca4abddc6777be3114288256896edf6f42ca86"
+}
