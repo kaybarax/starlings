@@ -366,12 +366,4 @@ def dispatch(service, request):
     except Exception:
         # Do not turn an uncertain publish into a replay or expose exception
         # text. Durable operation state and the owner's intent journal remain.
-        artifact, capture_error = _capture_owner(
-            service, request, status="failed", exc=RuntimeError("owner operation failed"),
-        )
-        details = {"ownerStatus": "failed", "ownerCode": "owner-error"}
-        if artifact is not None:
-            details["resultArtifact"] = artifact
-        if capture_error is not None:
-            details["resultCaptureError"] = capture_error
-        return _failure("parked_conflict", details=details)
+        return _failure("parked_conflict")

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
 from starlings import batches, gitops, promotion, verifier
+from starlings.audit import AuditFailure
 from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request,
@@ -254,6 +255,45 @@ class ServiceCompatResultTests(unittest.TestCase):
             "SELECT COUNT(*) FROM candidates WHERE batch=?", ("batch1",),
         ).fetchone()[0], 0)
 
+    def test_stage_unknown_and_audit_failures_park_without_fake_snapshot_or_replay(self):
+        batches.prepare(self.context, "batch1", ["ledger"], str(self.fixture.authority))
+        expected_ref = "refs/heads/dev"
+        expected_head = gitops.ref_value(self.fixture.authority, expected_ref)
+        cases = (
+            ("runtime", RuntimeError("owner outcome unknown")),
+            ("audit", AuditFailure("audit write outcome unknown")),
+        )
+        for label, failure in cases:
+            with self.subTest(label=label):
+                request = Request(
+                    "candidate.stage",
+                    {"batch": "batch1", "laneIds": ["ledger"], "allowUnprotected": True},
+                    {"resourceVersion": 0, "expectedRef": expected_ref, "expectedObjectId": expected_head},
+                    f"compat-stage-unknown-{label}-key-01",
+                )
+                owner_effects = []
+
+                def unknown_owner(*args, **kwargs):
+                    owner_effects.append("entered")
+                    raise failure
+
+                with patch("starlings.service.batches.stage", side_effect=unknown_owner) as owner:
+                    response = self.client.submit(request)
+                    self.assertFalse(response.ok)
+                    self.assertEqual(response.error.code, "parked_conflict")
+                    self.assertIsNone(response.error.details)
+                    handle = response.operation_handle
+                    self.assertEqual(handle["state"], "parked")
+                    self.assertIsNone(handle["terminalOutcome"])
+                    self.assertFalse(any(ref.get("type") == "artifact" for ref in handle["evidenceRefs"]))
+                    replay = self.client.submit(request)
+                    self.assertFalse(replay.ok)
+                    self.assertEqual(replay.error.code, "parked_conflict")
+                    self.assertEqual(replay.operation_handle["id"], handle["id"])
+                    self.assertIsNone(replay.operation_handle["terminalOutcome"])
+                    owner.assert_called_once()
+                self.assertEqual(owner_effects, ["entered"])
+
     def test_approval_ci_grant_uses_authenticated_principal_and_snapshots_create_revoke(self):
         policy = preset("each-lane-release")
         policy["project"] = "fixture-project"
@@ -437,3 +477,39 @@ class AuthorityCompatResultTests(MirrorCase):
         self.assertEqual(saved["error"]["code"], "publish-unconfirmed")
         self.assertEqual(saved["error"]["message"], "owner diagnostic")
         self.assertEqual(saved["error"]["data"]["publication_state"], "ambiguous")
+
+    def test_unknown_mirror_owner_outcomes_keep_legacy_parked_response_without_snapshot(self):
+        mirror = self.make()
+        _, client = self.open_port(mirror)
+        expected = self.fence(client)
+        cases = (
+            ("runtime", RuntimeError("mirror outcome unknown")),
+            ("audit", AuditFailure("audit outcome unknown")),
+        )
+        for label, failure in cases:
+            with self.subTest(label=label):
+                request = self.request(
+                    client, method="authority.sync", key=f"compat-sync-unknown-{label}-key-01",
+                    args={"owner": "mirror-owner", "leaseSeconds": 11}, expected=expected,
+                )
+                owner_effects = []
+
+                def unknown_owner(*args, **kwargs):
+                    owner_effects.append("entered")
+                    raise failure
+
+                with patch("starlings.service_authority.upstream.sync", side_effect=unknown_owner) as owner:
+                    first = client.submit(request)
+                    self.assertFalse(first.ok)
+                    self.assertEqual(first.error.code, "parked_conflict")
+                    self.assertIsNone(first.error.details)
+                    self.assertEqual(first.operation_handle["state"], "failed")
+                    self.assertIsNotNone(first.operation_handle["terminalOutcome"])
+                    self.assertEqual(first.operation_handle["terminalOutcome"]["error"]["code"], "parked_conflict")
+                    self.assertNotIn("resultArtifact", first.operation_handle["terminalOutcome"]["error"].get("details") or {})
+                    replay = client.submit(request)
+                    self.assertFalse(replay.ok)
+                    self.assertEqual(replay.error.code, "parked_conflict")
+                    self.assertEqual(replay.operation_handle["id"], first.operation_handle["id"])
+                    owner.assert_called_once()
+                self.assertEqual(owner_effects, ["entered"])

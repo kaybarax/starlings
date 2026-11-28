@@ -1296,6 +1296,7 @@ class AuthorityService:
         if lease is None:
             staging_queue.release_unstarted_admission(admission, store=self.context.store)
             return _failure("parked_conflict")
+        owner_entered = False
         try:
             drain_capability = current_release_drain()
             if drain_capability is not None:
@@ -1304,6 +1305,7 @@ class AuthorityService:
                 })
                 if not staging_queue.validate_drain_owner(self.context.store, str(self.authority), drain_capability):
                     return _failure("stale_candidate")
+            owner_entered = True
             status, result = batches.stage(
                 self.context, request.arguments["batch"], request.arguments["laneIds"],
                 owner=audit_context.operation_id,
@@ -1324,6 +1326,8 @@ class AuthorityService:
                     "ownerStatus": status, "resultCaptureError": capture_error,
                 })
         except batches.Failure as exc:
+            if not owner_entered:
+                raise
             code = "stale_candidate" if exc.status == "stale" else ("invalid_request" if exc.status == "invalid" else "parked_conflict")
             from .service_compat_results import owner_failure, try_capture_owner_result
             artifact, capture_error = try_capture_owner_result(
@@ -1336,18 +1340,6 @@ class AuthorityService:
             if capture_error is not None:
                 details["resultCaptureError"] = capture_error
             return _failure(code, details=details)
-        except Exception as exc:
-            from .service_compat_results import owner_failure, try_capture_owner_result
-            artifact, capture_error = try_capture_owner_result(
-                self, "candidate.stage", request.arguments["batch"], audit_context.operation_id,
-                status="failed", error=owner_failure(exc),
-            )
-            details = {"ownerStatus": "failed", "ownerCode": "owner-error"}
-            if artifact is not None:
-                details["resultArtifact"] = artifact
-            if capture_error is not None:
-                details["resultCaptureError"] = capture_error
-            return _failure("parked_conflict", details=details)
         finally:
             # The owner normally releases the lease in its own finally. This
             # exact-token cleanup also covers failures before its lease guard
