@@ -345,17 +345,18 @@ def set_active_baseline(
             selected = get_active_baseline(store, authority, target_ref)
             return {**selected, "changed": False}
         next_version = expected_version + 1
+        now = store.clock()
         changed = tx.execute(
             "UPDATE provenance_active_baselines SET record_id=?, version=?, updated=? "
             "WHERE authority=? AND target_ref=? AND version=? AND record_id=?",
-            (stored.id, next_version, store.clock(), authority, target_ref,
+            (stored.id, next_version, now, authority, target_ref,
              expected_version, expected_record_id),
         ).rowcount
         if changed != 1:
             raise ValueError("active baseline selection changed; refresh and retry")
         return {
             "record": stored.to_dict(), "version": next_version,
-            "updated": store.clock(), "changed": True,
+            "updated": now, "changed": True,
         }
 
 

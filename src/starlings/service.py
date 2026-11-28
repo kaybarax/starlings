@@ -526,6 +526,11 @@ class AuthorityService:
                     reason=reason,
                     outcome="selected" if selected["changed"] else "unchanged",
                 )
+                # Keep the same lease valid through the final state and audit
+                # writes; an expired fence rolls the entire transaction back.
+                self.context.store.check(connection, lease)
+        except LeaseLost:
+            return _failure("stale_candidate")
         except ValueError as exc:
             if any(marker in str(exc) for marker in ("changed", "refresh", "does not equal")):
                 return _failure("stale_candidate")

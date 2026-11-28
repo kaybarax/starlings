@@ -183,6 +183,36 @@ class ProvenanceBaselineServiceTests(unittest.TestCase):
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM provenance_baselines").fetchone()[0], 0)
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM provenance_active_baselines").fetchone()[0], 0)
 
+    def test_expired_target_lease_before_commit_rolls_back_selection_and_audit(self):
+        head = self.fixture.head("dev")
+        now = [1000.0]
+        self.context.store.clock = lambda: now[0]
+        check = self.context.store.check
+        checks = []
+
+        def expire_after_first_check(connection, lease):
+            checks.append(lease["token"])
+            check(connection, lease)
+            if len(checks) == 1:
+                now[0] = lease["expires"] + 0.001
+
+        with patch.object(self.context.store, "check", side_effect=expire_after_first_check):
+            result = self.client.call(self.request(head, key="baseline-lease-expiry-0001"))
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "stale_candidate")
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM provenance_baselines").fetchone()[0], 0)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM provenance_active_baselines").fetchone()[0], 0)
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT count(*) FROM audit_events WHERE event='provenance-baseline'"
+        ).fetchone()[0], 0)
+        lease_row = self.context.store.connection.execute(
+            "SELECT expires FROM leases WHERE resource=?",
+            (f"target:{self.fixture.authority}:refs/heads/dev",),
+        ).fetchone()
+        self.assertIsNone(lease_row)
+
     def test_invalid_ref_or_head_does_not_create_history_or_selection(self):
         head = self.fixture.head("dev")
         request = self.request(head, key="baseline-invalid-0001")
