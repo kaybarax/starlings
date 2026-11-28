@@ -123,6 +123,40 @@ class ServiceRecoveryFenceTests(unittest.TestCase):
         ))
         self.assertFalse(other_authority.ok)
 
+    def test_exact_window_fence_accepts_real_frozen_timestamp_and_rejects_malformed_markers(self):
+        target = "refs/heads/dev"
+        operation_id = "window-frozen-timestamp"
+        with audit.scope(self.context.store, method="release.execute", operation_id=operation_id,
+                         correlation_id="corr-window-frozen-timestamp"):
+            window = release_windows.begin(
+                self.context.store, str(self.fixture.authority), target,
+                operation_id=operation_id, correlation_id="corr-window-frozen-timestamp",
+                request_digest="a" * 64,
+                protected_targets=(f"target:{self.fixture.authority}:{target}",),
+            )
+            frozen = release_windows.freeze_inputs(self.context.store, window["id"], {
+                "authority": str(self.fixture.authority), "target": target,
+            })
+        self.assertIs(type(frozen["frozen"]), float)
+        self.context.store.connection.execute(
+            "UPDATE leases SET expires=0 WHERE resource=?", ("release-window:" + window["id"],),
+        )
+        request = Request("recovery.fence.get", {
+            "resourceType": "release-window", "windowId": window["id"],
+        })
+        accepted = self.service.call(request)
+        self.assertTrue(accepted.ok, accepted.error)
+        self.assertEqual(accepted.data["inputDigest"], frozen["digest"])
+
+        for marker in (True, False, float("nan"), float("inf"), 0, "now"):
+            with self.subTest(marker=marker):
+                malformed = {**frozen, "frozen": marker}
+                with patch("starlings.service_recovery_window_read.release_windows.frozen_inputs",
+                           return_value=malformed):
+                    response = self.service.call(request)
+                self.assertFalse(response.ok)
+                self.assertEqual(response.error.code, "parked_conflict")
+
     def test_rejects_booleans_as_lease_seconds_and_malformed_record_ids(self):
         invalid_seconds = self.request(seconds=True)
         fence = service_recovery.fence(self.service, self.request())
