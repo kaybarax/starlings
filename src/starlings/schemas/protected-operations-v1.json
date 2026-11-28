@@ -131,8 +131,8 @@
     {
       "method": "history.accept_out_of_band",
       "authority": "uid-0",
-      "rationale": "Tier A ST-D27 reserves unexplained external history acceptance for uid 0.",
-      "requestSchema": "admin"
+      "rationale": "Accepting an exact external history transition resolves a parked protected target and requires explicit reviewed recovery.",
+      "requestSchema": "history_accept_out_of_band"
     },
     {
       "method": "intake.garbage_collect",

@@ -173,7 +173,7 @@ class AuthorityService:
     def supported_methods(self):
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
-            "provenance.baseline.set",
+            "provenance.baseline.set", "history.accept_out_of_band",
         })
 
     def capabilities(self):
@@ -256,6 +256,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "provenance.baseline.set":
             return self.submit(request)
+        if isinstance(request, Request) and request.method == "history.accept_out_of_band":
+            return self.submit(request)
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
@@ -281,6 +283,8 @@ class AuthorityService:
             return self._trust(request, authority_result)
         if request.method == "provenance.baseline.set":
             return self._set_baseline(request, authority_result)
+        if request.method == "history.accept_out_of_band":
+            return self._accept_out_of_band(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def accept_operation(self, request: Request) -> Response:
@@ -292,7 +296,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method)
         if denial:
@@ -307,6 +311,8 @@ class AuthorityService:
             self._validate_baseline_request
             if request.method == "provenance.baseline.set"
             else self._validate_trust_request
+            if request.method == "policy.trust"
+            else self._validate_out_of_band_request
         )
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
@@ -475,6 +481,7 @@ class AuthorityService:
         if not check_head:
             return None
         try:
+            provenance.assert_unparked(self.context.store, str(self.authority), target_ref)
             active = provenance.get_active_baseline(
                 self.context.store, str(self.authority), target_ref,
             )
@@ -548,6 +555,195 @@ class AuthorityService:
         return Response(True, {
             "record": selected["record"], "version": selected["version"],
             "changed": selected["changed"], "authorityResult": authority_result,
+        })
+
+    def _validate_out_of_band_request(self, request, *, check_head=True, require_key=False):
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request", "history.accept_out_of_band requires an idempotency key")
+        if set(request.arguments) != {"parkId", "acceptedHead", "sourceDirection", "reviewReason", "evidenceRefs"}:
+            return _failure("invalid_request")
+        if set(request.expected) != {
+            "resourceVersion", "expectedRef", "expectedLocalObjectId", "expectedOtherObjectId",
+            "expectedBaselineRecordId", "expectedParkExpectedHead", "expectedParkObservedHead",
+        }:
+            return _failure("invalid_request")
+        if self.authority is None:
+            return _failure("unsupported")
+        target_ref = request.expected["expectedRef"]
+        args, expected = request.arguments, request.expected
+        try:
+            provenance._authority_ref(str(self.authority), target_ref)
+        except (TypeError, ValueError):
+            return _failure("invalid_request")
+        park_id = args["parkId"]
+        if type(park_id) is not str or not park_id.startswith("provenance-park:"):
+            return _failure("invalid_request")
+        try:
+            provenance.digest(park_id.split(":", 1)[1], "park id")
+        except ValueError:
+            return _failure("invalid_request")
+        for name in ("acceptedHead", "expectedLocalObjectId", "expectedOtherObjectId",
+                     "expectedParkExpectedHead", "expectedParkObservedHead"):
+            value = args[name] if name == "acceptedHead" else expected[name]
+            if type(value) is not str or not provenance._OID.fullmatch(value):
+                return _failure("invalid_request")
+        if (type(args["sourceDirection"]) is not str or args["sourceDirection"] not in ("upstream", "local")
+                or type(args["reviewReason"]) is not str or not args["reviewReason"].strip()
+                or len(args["reviewReason"]) > 1024
+                or any(ord(char) < 32 or ord(char) == 127 for char in args["reviewReason"])):
+            return _failure("invalid_request")
+        refs = args["evidenceRefs"]
+        if type(refs) is not list or len(refs) > 32:
+            return _failure("invalid_request")
+        try:
+            for item in refs:
+                provenance.reference(item, "evidence")
+                if len(item) > 512:
+                    raise ValueError("evidence reference exceeds size limit")
+        except (TypeError, ValueError):
+            return _failure("invalid_request")
+        version, baseline_id = expected["resourceVersion"], expected["expectedBaselineRecordId"]
+        if type(version) is not int or version <= 0 or type(baseline_id) is not str:
+            return _failure("invalid_request")
+        if not baseline_id.startswith("baseline-provenance:"):
+            return _failure("invalid_request")
+        try:
+            provenance.digest(baseline_id.split(":", 1)[1], "expected baseline record id")
+        except ValueError:
+            return _failure("invalid_request")
+        if not check_head:
+            if (args["acceptedHead"] != expected["expectedParkObservedHead"]
+                    or expected["expectedOtherObjectId"] != (
+                        expected["expectedParkObservedHead"] if args["sourceDirection"] == "upstream"
+                        else expected["expectedParkExpectedHead"]
+                    )
+                    or expected["expectedLocalObjectId"] != (
+                        expected["expectedParkExpectedHead"] if args["sourceDirection"] == "upstream"
+                        else expected["expectedParkObservedHead"]
+                    )):
+                return _failure("invalid_request")
+            return None
+        try:
+            park = provenance.active_park(self.context.store, str(self.authority), target_ref)
+            if park is None or park["park_id"] != park_id:
+                return _failure("stale_candidate")
+            if ((expected["expectedParkExpectedHead"], expected["expectedParkObservedHead"])
+                    != (park["expected_head"], park["observed_head"])):
+                return _failure("stale_candidate")
+            active = provenance.get_active_baseline(self.context.store, str(self.authority), target_ref)
+            if (active is None or (active["version"], active["record"]["id"])
+                    != (version, baseline_id)
+                    or (park["baseline_version"], park["baseline_record_id"])
+                    != (version, baseline_id)):
+                return _failure("stale_candidate")
+        except (ValueError, TypeError, KeyError):
+            return _failure("parked_conflict")
+        if (args["acceptedHead"] != park["observed_head"]
+                or expected["expectedOtherObjectId"] != (
+                    park["observed_head"] if args["sourceDirection"] == "upstream" else park["expected_head"]
+                )
+                or expected["expectedLocalObjectId"] != (
+                    park["expected_head"] if args["sourceDirection"] == "upstream" else park["observed_head"]
+                )):
+            return _failure("invalid_request")
+        try:
+            local = gitops.ref_value(self.authority, target_ref)
+            if local != expected["expectedLocalObjectId"]:
+                return _failure("stale_candidate")
+            if gitops.resolve(self.authority, args["acceptedHead"]) != args["acceptedHead"]:
+                return _failure("invalid_request")
+            if gitops.resolve(self.authority, expected["expectedOtherObjectId"]) != expected["expectedOtherObjectId"]:
+                return _failure("stale_candidate")
+            gitops.parents_of(self.authority, args["acceptedHead"])
+            gitops.parents_of(self.authority, expected["expectedOtherObjectId"])
+        except (ValueError, OSError, gitops.GitError):
+            return _failure("invalid_request")
+        return None
+
+    def _accept_out_of_band(self, request, authority_result):
+        validation = self._validate_out_of_band_request(request)
+        if validation is not None:
+            return validation
+        active_context = audit.current()
+        if (active_context is None or active_context[0] is not self.context.store
+                or active_context[1].method != request.method):
+            return _failure("parked_conflict")
+        audit_context = active_context[1]
+        target_ref = request.expected["expectedRef"]
+        args, expected = request.arguments, request.expected
+        lease = None
+        try:
+            lease = self.context.store.acquire(
+                f"target:{self.authority}:{target_ref}", audit_context.operation_id, 600,
+            )
+            with self.context.store.transaction() as connection:
+                self.context.store.check(connection, lease)
+                validation = self._validate_out_of_band_request(request)
+                if validation is not None:
+                    return validation
+                park = provenance.active_park(self.context.store, str(self.authority), target_ref)
+                is_release = connection.execute(
+                    "SELECT 1 FROM batches WHERE authority=? AND ('refs/heads/' || release)=? LIMIT 1",
+                    (str(self.authority), target_ref),
+                ).fetchone() is not None
+                if not is_release:
+                    try:
+                        trusted = verifier.current_trust(connection, str(self.authority))
+                        if trusted is not None:
+                            policy = verifier.trusted_policy(self.context, trusted["digest"])
+                        else:
+                            from . import upstream
+                            policy = upstream.local_policy(self.context)
+                        is_release = target_ref == f"refs/heads/{policy['release']}"
+                    except Exception:
+                        return _failure("parked_conflict")
+                try:
+                    provenance.validate_park_predecessor(
+                        self.context.store, self.authority, str(self.authority), park,
+                        release=is_release, ctx=self.context,
+                    )
+                except provenance.ProvenanceError as exc:
+                    return _failure("stale_candidate" if exc.code == "stale-candidate" else "parked_conflict")
+                record_id = provenance.resolution_record_id(
+                    authority=str(self.authority), target_ref=target_ref, park=park,
+                    source_direction=args["sourceDirection"], review_reason=args["reviewReason"],
+                    evidence_refs=args["evidenceRefs"],
+                )
+                audit.append(
+                    self.context.store, audit_context, "provenance-park-resolution",
+                    connection=connection, targetRef=target_ref, parkId=park["park_id"],
+                    resolutionRecordId=record_id, predecessorHead=park["expected_head"],
+                    acceptedHead=args["acceptedHead"], sourceDirection=args["sourceDirection"],
+                    reviewReason=args["reviewReason"], evidenceRefs=args["evidenceRefs"],
+                    outcome="accepted",
+                )
+                selected = provenance.create_park_resolution(
+                    self.context.store, authority=str(self.authority), target_ref=target_ref,
+                    park=park, source_direction=args["sourceDirection"],
+                    review_reason=args["reviewReason"], evidence_refs=args["evidenceRefs"],
+                    operation_id=audit_context.operation_id, connection=connection,
+                )
+                if selected["record_id"] != record_id:
+                    raise ValueError("resolution content ID changed during transaction")
+                self.context.store.check(connection, lease)
+        except LeaseLost:
+            return _failure("stale_candidate")
+        except audit.AuditFailure:
+            raise
+        except (ValueError, TypeError, KeyError, gitops.GitError):
+            return _failure("parked_conflict")
+        except Exception:
+            return _failure("parked_conflict")
+        finally:
+            if lease is not None:
+                try:
+                    self.context.store.release(lease)
+                except LeaseLost:
+                    pass
+        return Response(True, {
+            "record": provenance.resolution_record_document(selected),
+            "authorityResult": authority_result,
+            "remoteFreshness": "retained_park_snapshot_only",
         })
 
     def _trust(self, request, authority_result):

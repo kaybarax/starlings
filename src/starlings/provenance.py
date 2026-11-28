@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from contextlib import nullcontext
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import hashlib
 import re
@@ -22,6 +24,8 @@ from .contracts import Assembly, Candidate, Record, digest, nonempty, reference
 
 _BRANCH = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_MAX_HISTORY_STEPS = 10_000
+_park_validation = ContextVar("starlings_provenance_park_validation", default=None)
 
 
 class _FrozenDict(dict):
@@ -75,6 +79,46 @@ class BaselineProvenance(Record):
     def __post_init__(self):
         _authority_ref(self.authority, self.target_ref)
         digest(self.baseline_head, "baseline_head", (40, 64))
+
+
+@dataclass(frozen=True)
+class ReviewedExternalTransition(Record):
+    authority: str
+    target_ref: str
+    park_id: str
+    expected_head: str
+    observed_head: str
+    baseline_record_id: str
+    baseline_version: int
+    predecessor_head: str
+    accepted_head: str
+    source_direction: str
+    review_reason: str
+    evidence_refs: tuple[str, ...]
+    kind = "reviewed-external-transition"
+
+    def __post_init__(self):
+        _authority_ref(self.authority, self.target_ref)
+        if type(self.park_id) is not str or not self.park_id.startswith("provenance-park:"):
+            raise ValueError("park_id: expected an exact provenance park identifier")
+        for name in ("expected_head", "observed_head", "predecessor_head", "accepted_head"):
+            digest(getattr(self, name), name, (40, 64))
+        if self.predecessor_head != self.expected_head or self.accepted_head != self.observed_head:
+            raise ValueError("external transition must bind the exact parked pair")
+        if type(self.baseline_version) is not int or self.baseline_version <= 0:
+            raise ValueError("baseline_version: expected a selected baseline version")
+        if type(self.baseline_record_id) is not str or not self.baseline_record_id.startswith("baseline-provenance:"):
+            raise ValueError("baseline_record_id: expected a baseline provenance id")
+        digest(self.baseline_record_id.split(":", 1)[1], "baseline_record_id")
+        if self.source_direction not in ("upstream", "local"):
+            raise ValueError("source_direction: expected upstream or local")
+        nonempty(self.review_reason, "review_reason")
+        if len(self.review_reason) > 1024:
+            raise ValueError("review_reason: exceeds size limit")
+        if type(self.evidence_refs) is not tuple or len(self.evidence_refs) > 32:
+            raise ValueError("evidence_refs: expected a bounded tuple")
+        for item in self.evidence_refs:
+            reference(item, "evidence")
 
 
 @dataclass(frozen=True)
@@ -160,20 +204,122 @@ class ProvenanceError(ValueError):
 
 
 def active_park(store, authority, target_ref):
-    row = store.connection.execute(
-        "SELECT * FROM provenance_parks WHERE authority=? AND target_ref=? ORDER BY created, park_id LIMIT 1",
+    rows = store.connection.execute(
+        "SELECT * FROM provenance_parks WHERE authority=? AND target_ref=? ORDER BY created, park_id",
         (authority, target_ref),
-    ).fetchone()
-    if row is None:
+    ).fetchall()
+    for row in rows:
+        park = dict(row)
+        if (type(park["park_id"]) is not str or not park["park_id"].startswith("provenance-park:")
+                or (park["expected_head"] is not None and not _OID.fullmatch(park["expected_head"]))
+                or (park["observed_head"] is not None and not _OID.fullmatch(park["observed_head"]))
+                or type(park["baseline_version"]) is not int or park["baseline_version"] < 0
+                or type(park["reason"]) is not str or not park["reason"]):
+            raise ProvenanceError("provenance-corrupt", "stored provenance park is malformed")
+        resolution = store.connection.execute(
+            "SELECT * FROM provenance_park_resolutions WHERE park_id=?", (park["park_id"],)
+        ).fetchall()
+        if len(resolution) > 1:
+            raise ProvenanceError("provenance-corrupt", "stored park has multiple reviewed resolutions")
+        if resolution:
+            _validate_park_resolution(park, dict(resolution[0]))
+        else:
+            return park
+    return None
+
+
+def _resolution_model(record):
+    refs = json.loads(record["evidence_refs_json"])
+    if type(refs) is not list:
+        raise ValueError("evidence references are malformed")
+    return ReviewedExternalTransition(
+        record["authority"], record["target_ref"], record["park_id"],
+        record["expected_head"], record["observed_head"], record["baseline_record_id"],
+        record["baseline_version"], record["predecessor_head"], record["accepted_head"],
+        record["source_direction"], record["review_reason"], tuple(refs),
+    )
+
+
+def resolution_record_document(record):
+    """Return the canonical public content-ID model for a stored transition."""
+    return _resolution_model(record).to_dict()
+
+
+def resolution_record_id(*, authority, target_ref, park, source_direction, review_reason, evidence_refs):
+    return ReviewedExternalTransition(
+        authority, target_ref, park["park_id"], park["expected_head"], park["observed_head"],
+        park["baseline_record_id"], park["baseline_version"], park["expected_head"],
+        park["observed_head"], source_direction, review_reason, tuple(evidence_refs),
+    ).id
+
+
+def _validate_park_resolution(park, record):
+    try:
+        refs = json.loads(record["evidence_refs_json"])
+        model = _resolution_model(record)
+        if (record["record_id"] != model.id
+                or (record["authority"], record["target_ref"], record["park_id"])
+                != (park["authority"], park["target_ref"], park["park_id"])
+                or record["expected_head"] != park["expected_head"]
+                or record["observed_head"] != park["observed_head"]
+                or record["baseline_record_id"] != park["baseline_record_id"]
+                or record["baseline_version"] != park["baseline_version"]
+                or record["predecessor_head"] != park["expected_head"]
+                or record["accepted_head"] != park["observed_head"]
+                or record["source_direction"] not in ("upstream", "local")
+                or type(record["review_reason"]) is not str or not record["review_reason"]
+                or type(refs) is not list or any(type(item) is not str for item in refs)
+                or type(record["operation_id"]) is not str or not record["operation_id"]):
+            raise ValueError("reviewed park resolution binding is invalid")
+        for head in (record["predecessor_head"], record["accepted_head"]):
+            if type(head) is not str or not _OID.fullmatch(head):
+                raise ValueError("reviewed park transition contains an invalid object ID")
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ProvenanceError("provenance-corrupt", f"stored reviewed park resolution is malformed: {exc}") from exc
+    return record
+
+
+def external_transition_predecessor(store, authority, target_ref, commit):
+    """Return the exact reviewed predecessor for one accepted external endpoint."""
+    rows = store.connection.execute(
+        "SELECT * FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
+        (authority, target_ref, commit),
+    ).fetchall()
+    if len(rows) > 1:
+        raise ProvenanceError("provenance-corrupt", "external endpoint has multiple reviewed transitions")
+    if not rows:
         return None
-    park = dict(row)
-    if (type(park["park_id"]) is not str or not park["park_id"].startswith("provenance-park:")
-            or (park["expected_head"] is not None and not _OID.fullmatch(park["expected_head"]))
-            or (park["observed_head"] is not None and not _OID.fullmatch(park["observed_head"]))
-            or type(park["baseline_version"]) is not int or park["baseline_version"] < 0
-            or type(park["reason"]) is not str or not park["reason"]):
-        raise ProvenanceError("provenance-corrupt", "stored provenance park is malformed")
-    return park
+    record = dict(rows[0])
+    park_row = store.connection.execute("SELECT * FROM provenance_parks WHERE park_id=?", (record["park_id"],)).fetchone()
+    if park_row is None:
+        raise ProvenanceError("provenance-corrupt", "reviewed transition has no source park")
+    resolution = _validate_park_resolution(dict(park_row), record)
+    return resolution["predecessor_head"]
+
+
+@contextmanager
+def _park_predecessor_scope(store, park):
+    token = _park_validation.set((store, park["authority"], park["target_ref"], park["park_id"], park["expected_head"]))
+    try:
+        yield
+    finally:
+        _park_validation.reset(token)
+
+
+def validate_park_predecessor(store, repository, authority, park, *, release=False, ctx=None):
+    """Privately validate only the exact expected endpoint behind one active park."""
+    if (park.get("authority") != authority or park.get("expected_head") is None
+            or park.get("observed_head") is None):
+        raise ProvenanceError("provenance-unexplained", "park has no complete predecessor/accepted endpoint pair")
+    target_ref = park["target_ref"]
+    baseline = get_active_baseline(store, authority, target_ref)
+    if (baseline is None or (baseline["record"]["id"], baseline["version"])
+            != (park["baseline_record_id"], park["baseline_version"])):
+        raise ProvenanceError("stale-candidate", "park provenance baseline changed before reviewed acceptance")
+    with _park_predecessor_scope(store, park):
+        if release:
+            return verify_release_history(ctx, repository, authority, target_ref, park["expected_head"], required=True)
+        return verify_staged_history(store, repository, authority, target_ref, park["expected_head"], required=True)
 
 
 def assert_unparked(store, authority, target_ref):
@@ -210,12 +356,9 @@ def park(store, authority, target_ref, *, expected_head, observed_head, baseline
         (json.dumps(identity, sort_keys=True, separators=(",", ":")) + secrets.token_hex(16)).encode("utf-8")
     ).hexdigest()
     with store.transaction() as tx:
-        existing = tx.execute(
-            "SELECT * FROM provenance_parks WHERE authority=? AND target_ref=? ORDER BY created, park_id LIMIT 1",
-            (authority, target_ref),
-        ).fetchone()
+        existing = active_park(store, authority, target_ref)
         if existing is not None:
-            return dict(existing)
+            return existing
         tx.execute(
             "INSERT INTO provenance_parks(park_id, authority, target_ref, expected_head, observed_head, baseline_record_id, baseline_version, reason, created) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -223,6 +366,49 @@ def park(store, authority, target_ref, *, expected_head, observed_head, baseline
              baseline_version, reason, store.clock()),
         )
         return dict(tx.execute("SELECT * FROM provenance_parks WHERE park_id=?", (park_id,)).fetchone())
+
+
+def create_park_resolution(store, *, authority, target_ref, park, source_direction,
+                           review_reason, evidence_refs, operation_id, connection):
+    """Append the reviewed external transition and resolve exactly one park."""
+    if (type(source_direction) is not str or source_direction not in ("upstream", "local")
+            or type(review_reason) is not str or not review_reason.strip()
+            or len(review_reason) > 1024 or any(ord(char) < 32 for char in review_reason)
+            or type(evidence_refs) is not list or len(evidence_refs) > 32
+            or any(type(item) is not str or not item.strip() or len(item) > 512
+                   or any(ord(char) < 32 for char in item) for item in evidence_refs)
+            or type(operation_id) is not str or not operation_id):
+        raise ValueError("reviewed provenance resolution fields are malformed")
+    if (park.get("authority") != authority or park.get("target_ref") != target_ref
+            or park.get("expected_head") is None or park.get("observed_head") is None
+            or not _OID.fullmatch(park["expected_head"])
+            or not _OID.fullmatch(park["observed_head"])):
+        raise ValueError("reviewed provenance resolution does not identify a complete active park")
+    baseline = get_active_baseline(store, authority, target_ref)
+    if (baseline is None or (baseline["record"]["id"], baseline["version"])
+            != (park["baseline_record_id"], park["baseline_version"])):
+        raise ValueError("reviewed provenance resolution baseline is stale or unavailable")
+    value = {
+        "authority": authority, "target_ref": target_ref, "park_id": park["park_id"],
+        "expected_head": park["expected_head"], "observed_head": park["observed_head"],
+        "baseline_record_id": baseline["record"]["id"], "baseline_version": baseline["version"],
+        "predecessor_head": park["expected_head"], "accepted_head": park["observed_head"],
+        "source_direction": source_direction, "review_reason": review_reason,
+        "evidence_refs_json": json.dumps(evidence_refs, ensure_ascii=True, separators=(",", ":")),
+        "operation_id": operation_id, "created": store.clock(),
+    }
+    value["record_id"] = _resolution_model(value).id
+    _validate_park_resolution(park, value)
+    connection.execute(
+        "INSERT INTO provenance_park_resolutions(record_id, park_id, authority, target_ref, expected_head, observed_head, "
+        "baseline_record_id, baseline_version, predecessor_head, accepted_head, source_direction, review_reason, "
+        "evidence_refs_json, operation_id, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (value["record_id"], value["park_id"], value["authority"], value["target_ref"], value["expected_head"],
+         value["observed_head"], value["baseline_record_id"], value["baseline_version"], value["predecessor_head"],
+         value["accepted_head"], value["source_direction"], value["review_reason"], value["evidence_refs_json"],
+         value["operation_id"], value["created"]),
+    )
+    return value
 
 
 class _HistoryProof:
@@ -236,9 +422,16 @@ class _HistoryProof:
         self.publications = None
         self.releases = {}
         self.staged_depths = {}
+        self.external_transitions = set()
 
     def baseline(self, target_ref, head, required):
-        assert_unparked(self.store, self.authority, target_ref)
+        permit = _park_validation.get()
+        if permit is None or permit[:3] != (self.store, self.authority, target_ref) or permit[4] != head:
+            assert_unparked(self.store, self.authority, target_ref)
+        else:
+            park = active_park(self.store, self.authority, target_ref)
+            if park is None or park["park_id"] != permit[3] or park["expected_head"] != head:
+                raise ProvenanceError("provenance-parked", "reviewed predecessor scope no longer matches the active park")
         baseline = get_active_baseline(self.store, self.authority, target_ref)
         if baseline is None:
             if required:
@@ -327,7 +520,15 @@ class _HistoryProof:
             (self.authority, target_ref, commit),
         ).fetchall()
         if not rows:
-            return self.publication_predecessor(target_ref, commit)
+            predecessor = external_transition_predecessor(self.store, self.authority, target_ref, commit)
+            if predecessor is not None:
+                record = self.store.connection.execute(
+                    "SELECT record_id FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
+                    (self.authority, target_ref, commit),
+                ).fetchone()
+                if record is not None:
+                    self.external_transitions.add(record["record_id"])
+            return predecessor if predecessor is not None else self.publication_predecessor(target_ref, commit)
         if len(rows) != 1:
             raise ValueError("staging commit has multiple staged-candidate records")
         try:
@@ -355,6 +556,8 @@ class _HistoryProof:
             while commit not in depths:
                 if commit in visited:
                     raise ValueError("staging provenance contains a cycle")
+                if len(visited) >= _MAX_HISTORY_STEPS:
+                    raise ValueError("staging provenance exceeds the per-verification history bound")
                 visited.add(commit)
                 pending.append(commit)
                 commit = self.stage_predecessor(target_ref, commit)
@@ -383,7 +586,11 @@ def verify_staged_history(store, repository, authority, target_ref, head, *, req
     if baseline is None:
         return {"status": "unsupported", "reason": "baseline-not-configured", "baseline": None}
     transitions = proof.staged_depth(target_ref, head, baseline)
-    return {"status": "verified", "baseline": baseline, "head": head, "transitions": transitions}
+    return {
+        "status": "verified", "baseline": baseline, "head": head,
+        "transitions": transitions,
+        "reviewedExternalTransitions": sorted(proof.external_transitions),
+    }
 
 
 def verify_release_history(ctx, repository, authority, target_ref, head, *, required=False):
@@ -395,8 +602,27 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
     base = baseline["record"]["baseline_head"]
     current = head
     transitions = 0
+    visited = set()
     try:
         while current != base:
+            if current in visited:
+                raise ValueError("release provenance contains a cycle")
+            if len(visited) >= _MAX_HISTORY_STEPS:
+                raise ValueError("release provenance exceeds the per-verification history bound")
+            visited.add(current)
+            external_predecessor = external_transition_predecessor(
+                ctx.store, authority, target_ref, current,
+            )
+            if external_predecessor is not None:
+                row = ctx.store.connection.execute(
+                    "SELECT record_id FROM provenance_park_resolutions WHERE authority=? AND target_ref=? AND accepted_head=?",
+                    (authority, target_ref, current),
+                ).fetchone()
+                if row is not None:
+                    proof.external_transitions.add(row["record_id"])
+                current = external_predecessor
+                transitions += 1
+                continue
             parents = gitops.parents_of(repository, current)
             if len(parents) != 2:
                 raise ValueError("release transition has no exact release and staging parents")
@@ -413,7 +639,11 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
             "provenance-unexplained", f"release promotion evidence is incomplete or inconsistent: {exc}",
             expected_head=base, observed_head=head, baseline=baseline,
         ) from exc
-    return {"status": "verified", "baseline": baseline, "head": head, "transitions": transitions}
+    return {
+        "status": "verified", "baseline": baseline, "head": head,
+        "transitions": transitions,
+        "reviewedExternalTransitions": sorted(proof.external_transitions),
+    }
 
 
 def verify_landed_release_edge(ctx, repository, authority, target_ref, previous, commit):

@@ -53,7 +53,14 @@ class AuthorityContractTests(unittest.TestCase):
             }:
                 expected = params["properties"]["expected"]
                 required = set(expected["required"])
-                self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
+                if row["method"] == "history.accept_out_of_band":
+                    self.assertTrue({
+                        "resourceVersion", "expectedRef", "expectedLocalObjectId",
+                        "expectedOtherObjectId", "expectedBaselineRecordId",
+                        "expectedParkExpectedHead", "expectedParkObservedHead",
+                    }.issubset(required))
+                else:
+                    self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
                 if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
                     self.assertIn("candidateId", required)
 

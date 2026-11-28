@@ -1884,14 +1884,18 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/admin"
+              "$ref": "#/$defs/history_accept_out_of_band"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedParkResolutionFence",
               "required": [
                 "resourceVersion",
                 "expectedRef",
-                "expectedObjectId"
+                "expectedLocalObjectId",
+                "expectedOtherObjectId",
+                "expectedBaselineRecordId",
+                "expectedParkExpectedHead",
+                "expectedParkObservedHead"
               ]
             },
             "delegationToken": {
@@ -4571,6 +4575,40 @@
           "minLength": 1,
           "maxLength": 1024
         }
+      }
+    },
+    "history_accept_out_of_band": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parkId",
+        "acceptedHead",
+        "sourceDirection",
+        "reviewReason",
+        "evidenceRefs"
+      ],
+      "properties": {
+        "parkId": {"type": "string", "pattern": "^provenance-park:[0-9a-f]{64}$"},
+        "acceptedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "sourceDirection": {"enum": ["upstream", "local"]},
+        "reviewReason": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "evidenceRefs": {
+          "type": "array", "maxItems": 32,
+          "items": {"type": "string", "pattern": "^evidence:[0-9a-f]{64}$", "maxLength": 512}
+        }
+      }
+    },
+    "ExpectedParkResolutionFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resourceVersion": {"type": "integer", "minimum": 1},
+        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expectedLocalObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "expectedOtherObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "expectedBaselineRecordId": {"type": "string", "pattern": "^baseline-provenance:[0-9a-f]{64}$"},
+        "expectedParkExpectedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "expectedParkObservedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
       }
     },
     "PolicyQuery": {

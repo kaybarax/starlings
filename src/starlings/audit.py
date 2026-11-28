@@ -58,6 +58,10 @@ def append(store, context, event, *, connection=None, **fields):
             "targetRef", "baselineRecordId", "previousBaselineRecordId",
             "version", "changed", "reason", "outcome",
         },
+        "provenance-park-resolution": {
+            "targetRef", "parkId", "resolutionRecordId", "predecessorHead",
+            "acceptedHead", "sourceDirection", "reviewReason", "evidenceRefs", "outcome",
+        },
         "git": {"operation", "refs", "digest", "status"},
         "check-evidence": {"resourceRefs", "evidenceId", "outcome"},
     }
