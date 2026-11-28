@@ -348,6 +348,118 @@ class ServiceRecoveryOwnerTests(PromotionCase):
         ).fetchone()
         self.assertEqual((state["state"], state["receipt_id"]), ("running", None))
 
+    def test_typed_owner_error_artifact_preserves_original_error_and_partial_result(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        tv.ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, coordinator_context(), fixture.authority)
+        client = InProcessClient(service)
+        request_args = {
+            "resourceType": "promotion-batch", "batch": "b1",
+            "owner": "error-parity-owner", "leaseSeconds": 60,
+        }
+        partial = {
+            "batch": "b1",
+            "actions": [{"kind": "run", "run_id": "run-partial", "state": "running",
+                         "removed_jobs": ["worker-fixture"]}],
+            "skipped": [], "parked": [],
+        }
+        owner_data = {"target": "refs/heads/main", "nested": {"expected": "before", "observed": "after"}}
+        original_failure = batches.Failure(
+            "stale", "recovery-fence", "owner rejected /private/recovery/state after cleanup", owner_data,
+        )
+        second_failure = batches.Failure(
+            "blocked", "lease-held", "a second owner rejection /private/lease/token", owner_data,
+        )
+        no_data_failure = batches.Failure("failed", "owner-failed", "failure without optional data")
+        owner_failures = iter((original_failure, second_failure, no_data_failure))
+
+        def fail_at_owner_boundary(*_args, **kwargs):
+            kwargs["_progress_sink"]("pending", partial)
+            raise next(owner_failures)
+
+        def accepted_for(key):
+            fence = client.call(Request("recovery.fence.get", {
+                "resourceType": "promotion-batch", "batch": "b1",
+            }))
+            self.assertTrue(fence.ok, fence.error)
+            request = Request("recovery.reconcile", request_args, fence.data, key)
+            accepted = client.accept_operation(request)
+            self.assertTrue(accepted.ok, accepted.error)
+            return request, accepted.data["operation"]["id"]
+
+        with patch("starlings.service_recovery.promotion.recover", side_effect=fail_at_owner_boundary):
+            request, operation_id = accepted_for("recovery-error-parity-key-01")
+            first = client.execute_operation(operation_id)
+            self.assertFalse(first.ok)
+            self.assertEqual(first.error.code, "stale_candidate")
+            self.assertNotIn(original_failure.message, str(first.error.to_dict()))
+            self.assertNotIn("/private/recovery/state", str(first.error.to_dict()))
+            reference = first.error.details["resultArtifact"]
+            replay = client.accept_operation(request)
+            self.assertTrue(replay.ok, replay.error)
+            self.assertEqual(replay.data["operation"]["id"], operation_id)
+            self.assertEqual(client.execute_operation(operation_id).error.details["resultArtifact"], reference)
+
+            _, second_id = accepted_for("recovery-error-parity-key-02")
+            second = client.execute_operation(second_id)
+            self.assertFalse(second.ok)
+            second_reference = second.error.details["resultArtifact"]
+            self.assertNotEqual(reference, second_reference)
+            _, third_id = accepted_for("recovery-error-parity-key-03")
+            third = client.execute_operation(third_id)
+            self.assertFalse(third.ok)
+            third_reference = third.error.details["resultArtifact"]
+            self.assertNotEqual(second_reference, third_reference)
+
+        for artifact_ref, expected_failure in zip((reference, second_reference, third_reference),
+                                                   (original_failure, second_failure, no_data_failure)):
+            page = client.call(Request("artifact.read", {"reference": artifact_ref}))
+            self.assertTrue(page.ok, page.error)
+            artifact = json.loads(base64.b64decode(page.data["contentBase64"]))
+            self.assertEqual(artifact["payload"]["status"], expected_failure.status)
+            self.assertEqual(artifact["payload"]["data"], partial)
+            expected_error = {
+                "status": expected_failure.status, "code": expected_failure.code,
+                "message": expected_failure.message,
+            }
+            if expected_failure.data is not None:
+                expected_error["data"] = expected_failure.data
+            self.assertEqual(artifact["payload"]["error"], expected_error)
+
+    def test_unknown_owner_exception_stays_generic_and_non_authorizing(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        tv.ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        context = fixture.context()
+        self.addCleanup(context.close)
+        client = InProcessClient(AuthorityService(context, coordinator_context(), fixture.authority))
+        args = {"resourceType": "promotion-batch", "batch": "b1",
+                "owner": "unknown-error-owner", "leaseSeconds": 60}
+        fence = client.call(Request("recovery.fence.get", {
+            "resourceType": "promotion-batch", "batch": "b1",
+        }))
+        self.assertTrue(fence.ok, fence.error)
+        request = Request("recovery.reconcile", args, fence.data, "recovery-unknown-error-key-01")
+        accepted = client.accept_operation(request)
+        self.assertTrue(accepted.ok, accepted.error)
+        secret_text = "unexpected /private/operator/runtime traceback"
+        with patch("starlings.service_recovery.promotion.recover", side_effect=RuntimeError(secret_text)):
+            result = client.execute_operation(accepted.data["operation"]["id"])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "parked_conflict")
+        self.assertNotIn(secret_text, str(result.error.to_dict()))
+        page = client.call(Request("artifact.read", {"reference": result.error.details["resultArtifact"]}))
+        self.assertTrue(page.ok, page.error)
+        payload = json.loads(base64.b64decode(page.data["contentBase64"]))["payload"]
+        self.assertEqual(payload["status"], "interrupted")
+        self.assertEqual(payload["error"], {
+            "code": "owner_recovery_interrupted", "message": "owner_recovery_did_not_complete",
+        })
+        self.assertNotIn(secret_text, json.dumps(payload))
+
 
     def test_real_journal_recovery_runs_under_service_guard(self):
         fixture = self.make(gated_policy())
