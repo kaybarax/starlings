@@ -43,6 +43,23 @@ class EndToEndTests(unittest.TestCase):
     def test_release_publish_from_a_policy_and_one_check(self):
         m = Mirror()
         self.addCleanup(m.close)
+        m.state.mkdir(mode=0o700)
+        m.state.chmod(0o700)
+        with m.context():
+            pass
+        service_config = {
+            "schema": 2,
+            "authority": str(m.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "release-e2e-fixture-v1",
+            "cooperativeRoles": ["coordinator", "staging"],
+        }
+        service_record = m.state / "starlings-service.json"
+        service_record.write_text(
+            json.dumps(service_config, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        service_record.chmod(0o600)
         feature = m.commit({"feature.txt": "one\n"})
         self.assertEqual(sorted(path.name for path in m.project.iterdir()), ["starlings.toml"])
         code, out, err = self.cli(m, "--json", "release", "--publish")
