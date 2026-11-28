@@ -637,11 +637,15 @@ def _capture(service, batch, status, result, *, error=None):
     return capture_service_result(service, kind="recovery.result", resource_id=batch, payload=payload)
 
 
-def _owner_failure(service, batch, exc):
-    data = exc.data if type(exc.data) is dict else {}
+def _owner_failure(service, batch, exc, partial=None):
+    owner_result = getattr(exc, "recovery_partial_result", None)
+    data = (owner_result if type(owner_result) is dict else
+            partial if type(partial) is dict and (partial.get("actions") or partial.get("skipped") or partial.get("parked")) else
+            exc.data if type(exc.data) is dict else {})
     try:
         artifact = _capture(service, batch, exc.status, data,
-                            error={"code": exc.code, "message": "owner_rejected_request"})
+                            error={"code": exc.code, "message": "owner_rejected_request",
+                                   "ownerData": exc.data if type(exc.data) is dict else None})
     except ArtifactError as artifact_error:
         reason = artifact_error.code[:64]
         return Response(False, error=ApiError.create(
@@ -653,6 +657,27 @@ def _owner_failure(service, batch, exc):
                "resultArtifact": artifact.to_dict(), "result": bounded_result(exc.status, data)}
     return Response(False, error=ApiError.create(
         code, resource_ref=_owner_reference(service, data) or batch, details=details,
+    ))
+
+
+def _unexpected_owner_failure(service, batch, exc, partial):
+    data = getattr(exc, "recovery_partial_result", None)
+    if type(data) is not dict:
+        data = partial if type(partial) is dict else {"batch": batch, "actions": [], "skipped": [], "parked": []}
+    try:
+        artifact = _capture(
+            service, batch, "interrupted", data,
+            error={"code": "owner_recovery_interrupted", "message": "owner_recovery_did_not_complete"},
+        )
+    except ArtifactError as artifact_error:
+        return Response(False, error=ApiError.create(
+            "parked_conflict", resource_ref=_owner_reference(service, data) or batch,
+            details={"reason": artifact_error.code[:64], "result": bounded_result("interrupted", data)},
+        ))
+    return Response(False, error=ApiError.create(
+        "parked_conflict", resource_ref=_owner_reference(service, data) or batch,
+        details={"reason": "owner_recovery_interrupted", "resultArtifact": artifact.to_dict(),
+                 "result": bounded_result("interrupted", data)},
     ))
 
 
@@ -670,22 +695,40 @@ def dispatch(service, request, authority_result):
         return _failure("parked_conflict", resource_ref=request.arguments["batch"])
     args = request.arguments
     owner = args.get("owner") or current[1].operation_id
+    owner_progress = {"status": "pending", "data": {
+        "batch": args["batch"], "actions": [], "skipped": [], "parked": [],
+    }}
+
+    def remember_progress(status, result):
+        owner_progress["status"] = status
+        owner_progress["data"] = result
+
     try:
         if request.method == "recovery.resolve":
             status, result = promotion.recover(
                 service.context, args["batch"], resolve=args["promotionId"],
                 outcome=args["outcome"], owner=owner, seconds=args.get("leaseSeconds", 600),
-                _service_fence=guard,
+                _service_fence=guard, _progress_sink=remember_progress,
             )
         else:
             status, result = promotion.recover(
                 service.context, args["batch"], owner=owner, seconds=args.get("leaseSeconds", 600),
-                _service_fence=guard,
+                _service_fence=guard, _progress_sink=remember_progress,
             )
     except batches.Failure as exc:
-        return _owner_failure(service, args["batch"], exc)
-    except audit.AuditFailure:
+        return _owner_failure(service, args["batch"], exc, owner_progress["data"])
+    except audit.AuditFailure as exc:
+        try:
+            exc.recovery_partial_result = owner_progress["data"]
+            exc.recovery_partial_artifact = _capture(
+                service, args["batch"], owner_progress["status"], owner_progress["data"],
+                error={"code": "audit_failure", "message": "owner_audit_failed"},
+            ).to_dict()
+        except Exception:
+            pass
         raise
+    except Exception as exc:
+        return _unexpected_owner_failure(service, args["batch"], exc, owner_progress["data"])
     try:
         artifact = _capture(service, args["batch"], status, result)
     except ArtifactError as exc:
@@ -725,10 +768,19 @@ def bounded_result(status, value):
                                    ("promotion_id", "promotionId"), ("lane", "lane"),
                                    ("target", "target"), ("old", "oldObjectId"),
                                    ("new", "newObjectId"), ("observed", "observedObjectId"),
-                                   ("recovered", "recovered"), ("groups_reaped", "groupsReaped")):
+                                   ("recovered", "recovered"), ("groups_reaped", "groupsReaped"),
+                                   ("run_worktree_root_removed", "runWorktreeRootRemoved"),
+                                   ("mirror_pruned", "mirrorPruned")):
                 candidate = item.get(source)
                 if type(candidate) in (str, bool) and len(candidate) <= 512 if type(candidate) is str else type(candidate) is bool:
                     safe[target] = candidate
+            if type(item.get("removed_jobs")) is list:
+                safe["removedJobs"] = [value[:128] for value in item["removed_jobs"][:64]
+                                       if type(value) is str and len(value) <= 128]
+            if type(item.get("removed_worktrees")) is list:
+                safe["removedWorktrees"] = [value.replace("\\", "/").rsplit("/", 1)[-1][:128]
+                                             for value in item["removed_worktrees"][:64]
+                                             if type(value) is str and len(value) <= 1024]
             if safe:
                 safe_items.append(safe)
         result[kind] = safe_items
