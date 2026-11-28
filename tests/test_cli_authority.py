@@ -139,6 +139,30 @@ class CliAuthorityTests(unittest.TestCase):
             ).fetchone()[0])
         self.assertEqual(request["arguments"], {"leaseSeconds": 120, "owner": "publish-lease"})
 
+    def test_public_discard_forwards_force_and_restores_its_full_owner_result(self):
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        promoted = self.land_mirror_release(mirror)
+        _service_config(mirror.state, mirror.authority)
+
+        code, output = self.cli(
+            mirror, "authority", "discard", "--force", "--owner", "discard-lease",
+            "--lease-seconds", "75",
+        )
+
+        self.assertEqual(code, 0, output)
+        self.assertEqual([item["commit"] for item in output["data"]["discarded"]], [promoted])
+        self.assertEqual(mirror.head("main", mirror.authority), mirror.head("main"))
+        self.assertEqual(mirror.head("dev", mirror.authority), mirror.head("dev"))
+        self.assertEqual(git(mirror.authority, "rev-parse", f"refs/discarded/{promoted}"), promoted)
+        with mirror.context() as context:
+            request = json.loads(context.store.connection.execute(
+                "SELECT request_json FROM operations WHERE method='authority.discard' ORDER BY created DESC LIMIT 1",
+            ).fetchone()[0])
+        self.assertEqual(request["arguments"], {
+            "force": True, "leaseSeconds": 75, "owner": "discard-lease",
+        })
+
     def test_public_publish_keeps_ambiguous_readback_parked_without_replaying(self):
         mirror = Mirror()
         self.addCleanup(mirror.close)
