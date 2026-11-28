@@ -146,12 +146,164 @@ class Candidate(Record):
             raise ValueError("target: expected a valid fully qualified branch ref or refs/starlings/<batch>/lanes/<lane>")
         for name in ("base", "tree", "commit"):
             digest(getattr(self, name), name, (40, 64))
-        if type(self.parents) is not tuple or not self.parents:
-            raise ValueError("parents: expected a nonempty ordered tuple of Git object IDs")
+        if type(self.parents) is not tuple or (not self.parents and self.commit != self.base):
+            raise ValueError("parents: expected ordered Git object IDs; an existing-head no-op may have no parents")
         for parent in self.parents:
             digest(parent, "parent", (len(self.commit),))
         if len({len(self.base), len(self.tree), len(self.commit)}) != 1:
             raise ValueError("Git object ID lengths must agree")
+
+
+def _canonical_json(value, name):
+    if type(value) is not str:
+        raise ValueError(f"{name}: expected canonical JSON text")
+    try:
+        parsed = json.loads(value)
+        encoded = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{name}: expected canonical JSON text") from exc
+    if encoded != value:
+        raise ValueError(f"{name}: JSON is not in canonical form")
+    return parsed
+
+
+@dataclass(frozen=True)
+class TrunkCandidateInputs(Record):
+    """Content-addressed inputs frozen before any candidate Git construction."""
+
+    authority: str
+    batch: str
+    repository: str
+    topology: str
+    target: str
+    window_id: str
+    window_opened: float
+    base: str
+    policy_digest: str
+    author_name: str
+    author_email: str
+    lane_tips: tuple[tuple[str, str], ...]
+    closure_json: str
+    git_version: str
+    merge_algorithm: str
+    object_format: str
+    kind: ClassVar[str] = "trunk-candidate-inputs"
+
+    def __post_init__(self):
+        for name in ("authority", "batch", "repository", "topology", "window_id", "git_version"):
+            nonempty(getattr(self, name), name)
+        if self.topology != "trunk-only":
+            raise ValueError("topology: expected trunk-only")
+        if not self.target.startswith("refs/heads/"):
+            raise ValueError("target: expected a fully qualified trunk branch ref")
+        if type(self.window_opened) not in (int, float) or self.window_opened < 0:
+            raise ValueError("window_opened: expected a nonnegative persisted timestamp")
+        digest(self.base, "base", (40, 64))
+        digest(self.policy_digest, "policy_digest")
+        nonempty(self.author_name, "author_name")
+        nonempty(self.author_email, "author_email")
+        if type(self.lane_tips) is not tuple or any(type(item) is not tuple or len(item) != 2 for item in self.lane_tips):
+            raise ValueError("lane_tips: expected an ordered tuple of (lane identity, object ID) pairs")
+        names = []
+        for lane, tip in self.lane_tips:
+            nonempty(lane, "lane identity")
+            digest(tip, "lane tip", (len(self.base),))
+            names.append(lane)
+        if len(names) != len(set(names)):
+            raise ValueError("lane_tips: duplicate lane identities are not allowed")
+        _canonical_json(self.closure_json, "closure_json")
+        if self.object_format not in ("sha1", "sha256"):
+            raise ValueError("object_format: expected sha1 or sha256")
+        if self.merge_algorithm != "ort":
+            raise ValueError("merge_algorithm: expected the supported ort strategy")
+        expected = 40 if self.object_format == "sha1" else 64
+        if len(self.base) != expected:
+            raise ValueError("base object ID does not match object_format")
+
+
+@dataclass(frozen=True)
+class TrunkCandidate(Record):
+    """Immutable output envelope; a no-op has no synthetic Candidate object."""
+
+    inputs_id: str
+    inputs_digest: str
+    authority: str
+    repository: str
+    target: str
+    base: str
+    no_op: bool
+    candidate_json: str | None
+    candidate_ref: str | None
+    tree: str
+    kind: ClassVar[str] = "trunk-candidate"
+
+    def __post_init__(self):
+        reference(self.inputs_id, "trunk-candidate-inputs")
+        digest(self.inputs_digest, "inputs_digest")
+        for name in ("authority", "repository"):
+            nonempty(getattr(self, name), name)
+        if not self.target.startswith("refs/heads/"):
+            raise ValueError("target: expected a fully qualified trunk branch ref")
+        digest(self.base, "base", (40, 64))
+        digest(self.tree, "tree", (len(self.base),))
+        if type(self.no_op) is not bool:
+            raise ValueError("no_op: expected a boolean")
+        candidate_value = _canonical_json(self.candidate_json, "candidate_json")
+        candidate = Candidate(
+            candidate_value["repository"], candidate_value["authority"], candidate_value["target"],
+            candidate_value["base"], tuple(candidate_value["parents"]), candidate_value["tree"],
+            candidate_value["commit"],
+        )
+        if candidate.id != candidate_value.get("id"):
+            raise ValueError("candidate_json: content ID does not match its canonical Candidate")
+        if (candidate.repository, candidate.authority, candidate.target, candidate.base) != (
+            self.repository, self.authority, self.target, self.base
+        ) or candidate.tree != self.tree:
+            raise ValueError("candidate_json: fields do not match the trunk output envelope")
+        if self.no_op:
+            if self.candidate_ref is not None or candidate.commit != self.base:
+                raise ValueError("no-op outputs must reference the existing trunk object and cannot invent a ref")
+        elif self.candidate_ref is None or not self.candidate_ref.startswith("refs/starlings/"):
+            raise ValueError("candidate_ref: expected an internal authority-held ref")
+
+
+@dataclass(frozen=True)
+class TrunkCandidateFailure(Record):
+    """Durable blocked result for one immutable input after an actual merge conflict."""
+
+    inputs_id: str
+    inputs_digest: str
+    window_id: str
+    authority: str
+    target: str
+    base: str
+    code: str
+    conflict_paths: tuple[str, ...]
+    conflict_count: int
+    conflict_digest: str
+    kind: ClassVar[str] = "trunk-candidate-failure"
+
+    def __post_init__(self):
+        reference(self.inputs_id, "trunk-candidate-inputs")
+        digest(self.inputs_digest, "inputs_digest")
+        for name in ("window_id", "authority"):
+            nonempty(getattr(self, name), name)
+        if not self.target.startswith("refs/heads/"):
+            raise ValueError("target: expected a fully qualified trunk branch ref")
+        digest(self.base, "base", (40, 64))
+        if self.code != "merge-conflict":
+            raise ValueError("code: only the bounded merge-conflict outcome is supported")
+        if type(self.conflict_paths) is not tuple or not self.conflict_paths or len(self.conflict_paths) > 64:
+            raise ValueError("conflict_paths: expected 1 through 64 bounded conflicted paths")
+        if type(self.conflict_count) is not int or self.conflict_count < len(self.conflict_paths):
+            raise ValueError("conflict_count: expected a count covering the recorded paths")
+        digest(self.conflict_digest, "conflict_digest")
+        if len(set(self.conflict_paths)) != len(self.conflict_paths):
+            raise ValueError("conflict_paths: duplicates are not allowed")
+        for path in self.conflict_paths:
+            nonempty(path, "conflict path")
+            if len(path.encode("utf-8")) > 4096:
+                raise ValueError("conflict path: exceeds the bounded 4096-byte limit")
 
 
 @dataclass(frozen=True)
@@ -344,7 +496,7 @@ class ApprovalPlan(Record):
     authors: tuple[str, ...]
     kind: ClassVar[str] = "approval-plan"
 
-    def __post_init__(self):
+    def _validate_approval_fields(self, *, authors_required):
         reference(self.candidate_id, "candidate")
         digest(self.policy_digest, "policy_digest")
         if self.gate not in ("task", "staging", "release"):
@@ -355,10 +507,31 @@ class ApprovalPlan(Record):
             digest(getattr(self, field), field, (40, 64))
         if type(self.required_approvals) is not int or not 1 <= self.required_approvals <= 16:
             raise ValueError("required_approvals: expected an integer from 1 to 16")
-        if type(self.authors) is not tuple or not self.authors or len(set(self.authors)) != len(self.authors):
+        if type(self.authors) is not tuple or (authors_required and not self.authors) or len(set(self.authors)) != len(self.authors):
             raise ValueError("authors: expected distinct canonical author principals")
         for author in self.authors:
             nonempty(author, "author")
+
+    def __post_init__(self):
+        self._validate_approval_fields(authors_required=True)
+
+
+@dataclass(frozen=True)
+class BoundApprovalPlan(ApprovalPlan):
+    """Approval-only plan with explicit immutable trunk input/output bindings."""
+
+    inputs_id: str
+    inputs_digest: str
+    trunk_candidate_id: str
+    trunk_candidate_digest: str
+    schema: ClassVar[int] = 2
+
+    def __post_init__(self):
+        self._validate_approval_fields(authors_required=False)
+        reference(self.inputs_id, "trunk-candidate-inputs")
+        digest(self.inputs_digest, "inputs_digest")
+        reference(self.trunk_candidate_id, "trunk-candidate")
+        digest(self.trunk_candidate_digest, "trunk_candidate_digest")
 
 
 @dataclass(frozen=True)

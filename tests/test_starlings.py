@@ -9,12 +9,65 @@ import unittest
 from unittest.mock import patch
 
 from starlings.cli import main
-from starlings.policy import PRESETS, PolicyError, parse, preset, render
+from starlings.policy import PRESETS, PolicyError, effective_targets, managed_topology, parse, preset, render, validate
+from starlings import topology, upstream
 from starlings.contracts import Adapter, Candidate, Evidence, Plan
 from starlings.state import layout
 
 
 class PolicyTests(unittest.TestCase):
+    def trunk_policy(self, authority=None):
+        data = preset("release-only")
+        data.pop("staging")
+        data.pop("release")
+        data["schema"] = 2
+        data["managed"] = {"schema": 1, "topology": "trunk-only", "target": "main"}
+        data["authority"] = authority or {"mode": "local-bare"}
+        return data
+
+    def test_managed_trunk_selector_is_explicit_and_roundtrips(self):
+        for authority in ({"mode": "local-bare"}, {"mode": "mirror", "upstream": "file:///tmp/upstream.git"}):
+            with self.subTest(authority=authority):
+                data = self.trunk_policy(authority)
+                parsed = parse(render(data))
+                self.assertEqual(parsed, data)
+                self.assertEqual(managed_topology(parsed).target, "main")
+                self.assertEqual(effective_targets(parsed), ("main",))
+
+    def test_managed_trunk_selector_rejects_malformed_and_aliased_targets(self):
+        cases = [
+            ("managed", {"schema": 1, "topology": "trunk-only", "target": "main", "extra": True}),
+            ("managed", {"schema": True, "topology": "trunk-only", "target": "main"}),
+            ("managed", {"schema": 2, "topology": "trunk-only", "target": "main"}),
+            ("managed", {"schema": 1, "topology": "other", "target": "main"}),
+            ("managed", {"schema": 1, "topology": "trunk-only", "target": "bad..name"}),
+            ("managed", {"schema": 1, "topology": "trunk-only", "target": ""}),
+            ("staging", "main"),
+            ("release", "main"),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                data = self.trunk_policy()
+                data[key] = value
+                with self.assertRaises(PolicyError):
+                    validate(data)
+        data = self.trunk_policy()
+        data["schema"] = 1
+        with self.assertRaises(PolicyError):
+            validate(data)
+
+    def test_legacy_target_resolution_preserves_two_distinct_targets(self):
+        data = preset("release-only")
+        self.assertIsNone(managed_topology(data))
+        self.assertEqual(effective_targets(data), ("main", "dev"))
+        self.assertIs(topology.ManagedTopology, type(topology.managed_topology(self.trunk_policy())))
+        self.assertEqual(upstream.target_branches(data), ("main", "dev"))
+        self.assertEqual(upstream.target_branches(self.trunk_policy()), ("main",))
+
+        schema_two = dict(data, schema=2, port={"schema": 1, "argv": ["python3", "-m", "checks"]}, retry={"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]})
+        self.assertIsNone(managed_topology(parse(render(schema_two))))
+        self.assertEqual(effective_targets(parse(render(schema_two))), ("main", "dev"))
+
     def test_presets(self):
         expected = [("none", "none", "each-lane"), ("none", "full", "combined-ready"), ("none", "full", "each-lane"), ("full", "full", "each-lane")]
         for name, (task, staging, mode) in zip(PRESETS, expected):
