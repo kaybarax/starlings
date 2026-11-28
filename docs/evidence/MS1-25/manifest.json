@@ -1,0 +1,102 @@
+{
+  "integrationBase": "6519d4f9b46f2a2609acd216bf3e3c71309ec72d",
+  "results": [
+    {
+      "command": "python3 -m unittest test_port_plans test_weakening test_operations test_staging_queue test_service test_authority_contract test_store_migrations test_promotion test_release test_upstream test_provenance test_verifier -v",
+      "exitCode": 0,
+      "name": "affected-slice",
+      "raw": {
+        "stderr": {
+          "bytes": 43196,
+          "file": "affected-slice.stderr.txt",
+          "sha256": "f30e2c1cc794470840d79267a807d6372f7293c159d6c52e80df99dec13ed09f"
+        },
+        "stdout": {
+          "bytes": 0,
+          "file": "affected-slice.stdout.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "skipped": 1,
+      "testsRun": 258
+    },
+    {
+      "command": "python3 -m unittest test_port_binding test_starlings.PolicyTests -v",
+      "exitCode": 0,
+      "name": "policy-port-compat",
+      "raw": {
+        "stderr": {
+          "bytes": 2151,
+          "file": "policy-port-compat.stderr.txt",
+          "sha256": "b31e456de4a9c2d8e6b9c7d17bcd76c6e6a9ca9021b83724e36cef3d1db9ffa6"
+        },
+        "stdout": {
+          "bytes": 0,
+          "file": "policy-port-compat.stdout.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "skipped": 0,
+      "testsRun": 14
+    },
+    {
+      "command": "python3 -m unittest test_no_private_terms -v (operator denylist configured outside checkout)",
+      "exitCode": 0,
+      "name": "operator-privacy-guard",
+      "raw": {
+        "stderr": {
+          "bytes": 2189,
+          "file": "operator-privacy-guard.stderr.txt",
+          "sha256": "82751b5ee75986e90de2d9572d7264fda27c9b08eea1c844631c87c7e96b4681"
+        },
+        "stdout": {
+          "bytes": 0,
+          "file": "operator-privacy-guard.stdout.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "skipped": 0,
+      "testsRun": 14
+    },
+    {
+      "command": "ruff check .",
+      "exitCode": 0,
+      "name": "ruff",
+      "raw": {
+        "stderr": {
+          "bytes": 0,
+          "file": "ruff.stderr.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "stdout": {
+          "bytes": 19,
+          "file": "ruff.stdout.txt",
+          "sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+        }
+      },
+      "skipped": 0,
+      "testsRun": null
+    },
+    {
+      "command": "git diff 6519d4f9b46f2a2609acd216bf3e3c71309ec72d 4d306269f810b58e77631428c4d35cdfebffd36a --check (through starlings.gitops)",
+      "exitCode": 0,
+      "name": "committed-diff-check",
+      "raw": {
+        "stderr": {
+          "bytes": 0,
+          "file": "committed-diff-check.stderr.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "stdout": {
+          "bytes": 0,
+          "file": "committed-diff-check.stdout.txt",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "skipped": 0,
+      "testsRun": null
+    }
+  ],
+  "schema": 1,
+  "sourcePin": "4d306269f810b58e77631428c4d35cdfebffd36a"
+}

@@ -15,7 +15,7 @@ from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier
+from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
 from .errors import ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -181,7 +181,8 @@ class AuthorityService:
             "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
             "release.advance",
             "recovery.reconcile",
-            "approval.create", "approval.revoke", "candidate.stage", "release.enqueue",
+            "approval.create", "approval.revoke",
+            "test_weakening.approve", "test_weakening.revoke",
         })
 
     def capabilities(self):
@@ -196,27 +197,53 @@ class AuthorityService:
             "deferredFeatures": ["socket_transport", "mcp_adapter"],
         }
 
-    def _authorize(self, method):
+    def _required_authority(self, method, request=None):
+        entry = _AUTHORITY_MATRIX.get(method)
+        if entry is None:
+            return None
+        if method in {"test_weakening.approve", "test_weakening.revoke"} and isinstance(request, Request):
+            comparison_id = request.arguments.get("comparisonId")
+            candidate_id = request.arguments.get("candidateId")
+            if type(comparison_id) is str and type(candidate_id) is str:
+                row = self.context.store.connection.execute(
+                    "SELECT p.policy,p.gate FROM plan_weakening_comparisons pc JOIN plans p ON p.id=pc.plan_id "
+                    "WHERE pc.comparison_id=? AND p.candidate_id=? ORDER BY p.created,p.id LIMIT 1",
+                    (comparison_id, candidate_id),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        configured = json.loads(row["policy"])["gates"][row["gate"]].get("test_weakening_authority")
+                    except (KeyError, TypeError, json.JSONDecodeError):
+                        configured = None
+                    if configured == "uid-0":
+                        return "uid-0"
+        return entry["authority"]
+
+    def _authorize(self, method, request=None):
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None, ServiceError.create("unsupported")
-        authority = entry["authority"]
+        authority = self._required_authority(method, request)
         mode = self.authority_context.mode.deployment_mode
         if authority == "uid-0":
             if mode == "cooperative" and self.authority_context.local_state_owner:
                 return "not_enforced_cooperative", None
             return None, ServiceError.create("policy_denied")
+        if authority == "distinct_approver_role":
+            if authority not in self.authority_context.roles:
+                return None, ServiceError.create("policy_denied")
+            return "authorized_cooperative", None
         if authority not in self.authority_context.roles:
             return None, ServiceError.create("policy_denied")
         return "authorized_cooperative", None
 
-    def _audit_evaluation(self, method):
+    def _audit_evaluation(self, method, request=None):
         """Use the service's same matrix and authority decision for audit data."""
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None
-        decision, denial = self._authorize(method)
-        authority = entry["authority"]
+        decision, denial = self._authorize(method, request)
+        authority = self._required_authority(method, request)
         if decision == "not_enforced_cooperative":
             result = decision
         elif denial is not None:
@@ -263,7 +290,7 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance"}:
             return self.submit(request)
-        if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke"}:
+        if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke"}:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "recovery.reconcile":
             return self._reconcile_abandoned_window(request)
@@ -285,7 +312,7 @@ class AuthorityService:
 
     def _dispatch(self, request: Request) -> Response:
         """Validated owner dispatch used only after the operation record exists."""
-        authority_result, denial = self._authorize(request.method)
+        authority_result, denial = self._authorize(request.method, request)
         if denial:
             return Response(False, error=denial)
         if request.method == "policy.trust":
@@ -306,6 +333,8 @@ class AuthorityService:
             return _failure("unsupported")
         if request.method in {"approval.create", "approval.revoke"}:
             return self._approval(request, authority_result)
+        if request.method in {"test_weakening.approve", "test_weakening.revoke"}:
+            return self._test_weakening(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
 
     def _reconcile_abandoned_window(self, request):
@@ -534,12 +563,12 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "candidate.stage", "release.enqueue", "release.advance"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
-        authority_result, denial = self._authorize(request.method)
+        authority_result, denial = self._authorize(request.method, request)
         if denial:
             try:
-                operation_id = self._record_denied(request.method)
+                operation_id = self._record_denied(request.method, request)
             except audit.AuditFailure as exc:
                 return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
             return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
@@ -551,6 +580,8 @@ class AuthorityService:
             "history.accept_out_of_band": self._validate_out_of_band_request,
             "approval.create": self._validate_approval_request,
             "approval.revoke": self._validate_approval_request,
+            "test_weakening.approve": self._validate_weakening_request,
+            "test_weakening.revoke": self._validate_weakening_request,
             "candidate.stage": self._validate_candidate_stage_request,
             "release.enqueue": self._validate_release_enqueue_request,
             "release.advance": self._validate_release_advance_request,
@@ -559,7 +590,7 @@ class AuthorityService:
         if shape_error is not None:
             return shape_error
         try:
-            evaluation = self._audit_evaluation(request.method)
+            evaluation = self._audit_evaluation(request.method, request)
             operation_id, validation_error = self.operations.accept(
                 request,
                 validate_new=lambda: validator(request, require_key=True),
@@ -586,9 +617,9 @@ class AuthorityService:
             return _failure("parked_conflict", resource_ref=operation_id)
         return Response(True, {"operation": handle})
 
-    def _record_denied(self, method):
+    def _record_denied(self, method, request=None):
         context = self.authority_context
-        evaluation = self._audit_evaluation(method)
+        evaluation = self._audit_evaluation(method, request)
         if evaluation is None:
             raise audit.AuditFailure("denied operation has no protected-operation evaluation")
         operation_id = "denied_" + secrets.token_hex(16)
@@ -1184,10 +1215,99 @@ class AuthorityService:
 
     def _preflight_mutation(self, request):
         # Identity/mode protection remains centralized in the original guard.
-        _, denial = self._authorize(request.method)
+        _, denial = self._authorize(request.method, request)
         if denial:
             return Response(False, error=denial)
         return self._validate_trust_request(request)
+
+    def _validate_weakening_request(self, request, *, check_head=True, require_key=False):
+        if request.method not in {"test_weakening.approve", "test_weakening.revoke"}:
+            return _failure("invalid_request")
+        if require_key and request.idempotency_key is None:
+            return _failure("invalid_request", f"{request.method} requires an idempotency key")
+        if request.method == "test_weakening.approve":
+            allowed = {"candidateId", "comparisonId", "reviewRef", "expiresIn"}
+            required = {"candidateId", "comparisonId"}
+        else:
+            allowed = {"candidateId", "comparisonId", "resourceId"}
+            required = {"candidateId", "comparisonId", "resourceId"}
+        if set(request.arguments) - allowed or not required.issubset(request.arguments):
+            return _failure("invalid_request")
+        args, expected = request.arguments, request.expected
+        if any(type(args[key]) is not str or not args[key].strip() for key in required):
+            return _failure("invalid_request")
+        if set(expected) != {"expectedRef", "expectedHead"}:
+            return _failure("invalid_request")
+        if type(expected["expectedRef"]) is not str or not expected["expectedRef"].startswith(("refs/heads/", "refs/starlings/")):
+            return _failure("invalid_request")
+        if type(expected["expectedHead"]) is not str or len(expected["expectedHead"]) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in expected["expectedHead"]):
+            return _failure("invalid_request")
+        if "reviewRef" in args and (type(args["reviewRef"]) is not str or not args["reviewRef"].strip()):
+            return _failure("invalid_request")
+        if "expiresIn" in args and (type(args["expiresIn"]) is not int or not 60 <= args["expiresIn"] <= 2592000):
+            return _failure("invalid_request")
+        if self.authority is None:
+            return _failure("unsupported")
+        link = self.context.store.connection.execute(
+            "SELECT p.* FROM plan_weakening_comparisons pc JOIN plans p ON p.id=pc.plan_id "
+            "WHERE pc.comparison_id=? AND p.candidate_id=? ORDER BY p.created,p.id LIMIT 1",
+            (args["comparisonId"], args["candidateId"]),
+        ).fetchone()
+        if link is None or link["target"] != expected["expectedRef"]:
+            return _failure("stale_candidate")
+        try:
+            comparison = verifier.stored_weakening_comparison(self.context.store.connection, link["id"])
+            if comparison is None or comparison.id != args["comparisonId"]:
+                return _failure("stale_candidate")
+            candidate = json.loads(link["candidate"])
+            if request.method == "test_weakening.approve":
+                if candidate["commit"] != expected["expectedHead"]:
+                    return _failure("stale_candidate")
+            else:
+                if not args["resourceId"]:
+                    return _failure("invalid_request")
+                grant = self.context.store.connection.execute(
+                    "SELECT comparison_id,candidate_id FROM test_weakening_approvals WHERE id=?", (args["resourceId"],),
+                ).fetchone()
+                if grant is None or (grant["comparison_id"], grant["candidate_id"]) != (args["comparisonId"], args["candidateId"]):
+                    return _failure("stale_candidate")
+                batch = batches.load_batch(self.context.store.connection, link["batch"])
+                repository = promotion.repository_for(batch, link["gate"])
+                if gitops.resolve(Path(repository), expected["expectedRef"]) != expected["expectedHead"]:
+                    return _failure("stale_candidate")
+        except Exception:
+            return _failure("parked_conflict")
+        return None
+
+    def _test_weakening(self, request, authority_result):
+        validation = self._validate_weakening_request(request)
+        if validation is not None:
+            return validation
+        audit_context = audit.current()
+        if audit_context is None or audit_context[0] is not self.context.store or audit_context[1].method != request.method:
+            return _failure("parked_conflict")
+        args, expected = request.arguments, request.expected
+        operation = audit_context[1]
+        try:
+            if request.method == "test_weakening.approve":
+                status, result = weakening.approve_test_weakening(
+                    self.context, args["comparisonId"], args["candidateId"],
+                    self.authority_context.principal_id, args.get("expiresIn", 86400),
+                    args.get("reviewRef"), owner=operation.operation_id,
+                    expected_ref=expected["expectedRef"], expected_head=expected["expectedHead"],
+                )
+            else:
+                status, result = weakening.revoke_test_weakening(
+                    self.context, args["resourceId"], owner=operation.operation_id,
+                    expected_ref=expected["expectedRef"], expected_head=expected["expectedHead"],
+                )
+        except batches.Failure as exc:
+            return _failure("stale_candidate" if exc.status == "stale" else "policy_denied" if exc.status == "blocked" else "invalid_request")
+        except audit.AuditFailure:
+            raise
+        except Exception:
+            return _failure("parked_conflict")
+        return Response(True, {**result, "authorityResult": authority_result})
 
     def _validate_approval_request(self, request, *, check_head=True, require_key=False):
         if request.method not in {"approval.create", "approval.revoke"}:

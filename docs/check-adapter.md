@@ -206,6 +206,39 @@ unknown data and makes the comparison `incomplete`; Starlings never converts
 missing counts to zero or lets the head port redefine baseline meaning. These
 observations do not themselves create an approval or a passing quality result.
 
+## Detected decreases and independent approval
+
+For a configured schema-2 port, planning stores the deterministic comparison
+as an immutable content-addressed record bound to the exact candidate, base,
+head, trusted policy digest, protected binding fingerprint, and base/head plan
+fingerprints. A complete comparison with a detected decrease requires one
+independent trusted service approval for that exact candidate and comparison
+before a fresh run can start, reuse a cached receipt, promote, or publish. The
+approver is resolved from trusted service context; request fields cannot name
+an approver or supply candidate authors. A known canonical author cannot
+approve their own candidate's decrease. Incomplete comparisons and decreases
+without complete author attribution remain blocked. Opaque schema-1 and
+schema-2-without-port projects keep ordinary legacy checks usable while
+weakening detection remains `unsupported`; an approval cannot turn unsupported
+or incomplete inventory into a pass.
+
+Approvals can be time-limited or revoked. Fresh run admission, receipt reuse,
+promotion, and new publication each require current eligibility. At the
+promotion intent boundary, Starlings records an immutable proof of the live
+approval and its trusted principal. That proof preserves the validity of an
+already-authorized landing if the approval expires or is revoked later; it does
+not authorize a new publication. The optional gate policy setting
+`test_weakening_authority = "uid-0"` raises the required authority to UID 0
+without waiving approver independence or author exclusion.
+
+This gate covers decreases detected by the deterministic inventory returned by
+the configured project port. The port runs from the base and head checkouts,
+so its reports are project-declared inventory; the gate does not prove that
+tests actually ran, that the inventory lists every test, or that malicious
+candidate code cannot misreport it. Review changes to the check port as part
+of candidate review. This limitation does not change the treatment of a
+reported, complete decrease.
+
 The `plan_fingerprint` is SHA-256 of the UTF-8 canonical JSON encoding of the
 whole plan object with the `plan_fingerprint` member omitted: recursively
 sorted object keys, compact separators, `ensure_ascii=false`, no NaN or
@@ -231,8 +264,8 @@ Passed evidence includes one result for every selected group. A failed run may
 contain only the groups that actually ran before the failure; an adapter must
 not fabricate results for groups that did not execute. Run and plan must carry
 identical candidate ID and fingerprint, binding fingerprint, base, head, and
-plan fingerprint. These shape/linkage checks define the protocol; current
-runtime enforcement is assigned to later milestones.
+plan fingerprint. Runtime validates this linkage and applies the
+detected-decrease approval gate before fresh execution and receipt reuse.
 
 The process exit status is fixed:
 
@@ -260,12 +293,10 @@ mapping is separate from Starlings CLI statuses in `batches.EXIT`.
 
 The contract defines bytes and deterministic comparison behavior, not a
 security boundary. In cooperative mode the caller and adapter may share an OS
-identity. Later milestone work is responsible for comparing trusted base/head
-plans and binding accepted execution evidence to the exact candidate, binding
-and plan. Until that runtime comparison exists, Starlings must state weakening
-detection is unsupported; opaque checks are never treated as a passed
-inventory. A matching fingerprint or adapter echo does not prove the port's
-behavior or authenticity.
+identity. Runtime compares trusted base/head plans and binds the result to the
+exact candidate, binding and plan. A matching fingerprint or adapter echo does
+not prove the port's behavior or authenticity; the port may misreport the
+inventory, as described above.
 
 The version 1 JSON Schema is packaged as `starlings/schemas/check-adapter-v1.json`.
 The Python conformance validators additionally enforce finite JSON, duplicate

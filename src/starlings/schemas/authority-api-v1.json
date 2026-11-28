@@ -2954,16 +2954,25 @@
               "maxLength": 128
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "type": "object",
+              "additionalProperties": false,
               "required": [
-                "resourceVersion",
                 "expectedRef",
-                "expectedObjectId",
-                "candidateId"
-              ]
+                "expectedHead"
+              ],
+              "properties": {
+                "expectedRef": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "expectedHead": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                }
+              }
             },
             "arguments": {
-              "$ref": "#/$defs/independentApproval"
+              "$ref": "#/$defs/testWeakeningApproval"
             },
             "delegationToken": {
               "type": "string",
@@ -3157,6 +3166,79 @@
             },
             "arguments": {
               "$ref": "#/$defs/modeConfiguration"
+            },
+            "delegationToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "schemaId",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        },
+        "method": {
+          "const": "test_weakening.revoke"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "idempotencyKey",
+            "expected",
+            "arguments"
+          ],
+          "properties": {
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128
+            },
+            "expected": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "expectedRef",
+                "expectedHead"
+              ],
+              "properties": {
+                "expectedRef": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "expectedHead": {
+                  "type": "string",
+                  "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+                }
+              }
+            },
+            "arguments": {
+              "$ref": "#/$defs/testWeakeningRevocation"
             },
             "delegationToken": {
               "type": "string",
@@ -4334,11 +4416,24 @@
     "release_enqueue": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["batch", "laneId", "assignmentId"],
+      "required": [
+        "batch",
+        "laneId",
+        "assignmentId"
+      ],
       "properties": {
-        "batch": {"type": "string", "minLength": 1},
-        "laneId": {"type": "string", "minLength": 1},
-        "assignmentId": {"type": "string", "minLength": 1}
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "laneId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assignmentId": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "release": {
@@ -4598,13 +4693,33 @@
         "evidenceRefs"
       ],
       "properties": {
-        "parkId": {"type": "string", "pattern": "^provenance-park:[0-9a-f]{64}$"},
-        "acceptedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "sourceDirection": {"enum": ["upstream", "local"]},
-        "reviewReason": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "parkId": {
+          "type": "string",
+          "pattern": "^provenance-park:[0-9a-f]{64}$"
+        },
+        "acceptedHead": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "sourceDirection": {
+          "enum": [
+            "upstream",
+            "local"
+          ]
+        },
+        "reviewReason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
         "evidenceRefs": {
-          "type": "array", "maxItems": 32,
-          "items": {"type": "string", "pattern": "^evidence:[0-9a-f]{64}$", "maxLength": 512}
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^evidence:[0-9a-f]{64}$",
+            "maxLength": 512
+          }
         }
       }
     },
@@ -4612,13 +4727,34 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "resourceVersion": {"type": "integer", "minimum": 1},
-        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
-        "expectedLocalObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "expectedOtherObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "expectedBaselineRecordId": {"type": "string", "pattern": "^baseline-provenance:[0-9a-f]{64}$"},
-        "expectedParkExpectedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
-        "expectedParkObservedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedLocalObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedOtherObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedBaselineRecordId": {
+          "type": "string",
+          "pattern": "^baseline-provenance:[0-9a-f]{64}$"
+        },
+        "expectedParkExpectedHead": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedParkObservedHead": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
       }
     },
     "PolicyQuery": {
@@ -4870,9 +5006,15 @@
     "candidate_stage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["batch", "laneIds"],
+      "required": [
+        "batch",
+        "laneIds"
+      ],
       "properties": {
-        "batch": {"type": "string", "minLength": 1},
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
         "laneIds": {
           "type": "array",
           "items": {
@@ -5715,6 +5857,56 @@
           }
         }
       ]
+    },
+    "testWeakeningApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidateId",
+        "comparisonId"
+      ],
+      "properties": {
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "comparisonId": {
+          "type": "string",
+          "pattern": "^test-weakening-comparison:[0-9a-f]{64}$"
+        },
+        "reviewRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresIn": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000
+        }
+      }
+    },
+    "testWeakeningRevocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidateId",
+        "comparisonId",
+        "resourceId"
+      ],
+      "properties": {
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "comparisonId": {
+          "type": "string",
+          "pattern": "^test-weakening-comparison:[0-9a-f]{64}$"
+        },
+        "resourceId": {
+          "type": "string",
+          "pattern": "^test-weakening-approval:[0-9a-f]{64}$"
+        }
+      }
     }
   },
   "readOnlyMethods": [

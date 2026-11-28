@@ -18,7 +18,7 @@ from .batches import Failure, default_owner, invalid
 from .contracts import Evidence, Receipt
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
-from .verifier import assess, current_trust, file_digest
+from .verifier import assess, current_trust, file_digest, test_weakening_eligibility
 
 GRACE = 2.0
 POLL = 0.05
@@ -574,6 +574,15 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     trusted = current_trust(c, plan_row["authority"])
     if trusted is None or trusted["digest"] != record["policy_digest"]:
         raise Failure("stale", "stale-plan", f"plan {plan_id} was made under policy {record['policy_digest']}, which is no longer the trusted policy; plan again")
+    weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row)
+    if not weakening_ok:
+        if weakening["status"] == "incomplete":
+            message = "the configured check-port comparison is incomplete; visible decreases cannot authorize a passing run"
+        elif weakening["status"] == "unattributed":
+            message = "canonical author attribution is unavailable for the detected test decrease; no weakening approval can authorize it"
+        else:
+            message = "the exact detected test decrease needs one live independent test-weakening approval before checks can run"
+        raise Failure("blocked", "test-weakening-approval", message, {"plan_id": plan_id, "test_weakening": weakening})
     if not signer.present(ctx.root):
         raise Failure("blocked", "no-signer", "no verifier signer in the state directory; run starlings signer init before running")
     try:
@@ -657,8 +666,16 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
         for name, content in (("receipt.json", receipt.payload().decode("ascii") + "\n"), ("receipt.json.sig", signature)):
             with os.fdopen(create_private(directory / name), "w", encoding="ascii") as stream:
                 stream.write(content)
-        with ctx.store.transaction() as tx:
-            tx.execute("INSERT INTO receipts(id, run_id, plan_id, authority, outcome, record, signature, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (receipt.id, run_id, plan_id, plan_row["authority"], outcome, receipt.payload().decode("ascii"), signature, receipt.issued_at))
+        try:
+            with ctx.store.transaction() as tx:
+                weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row, ctx.store.clock())
+                if not weakening_ok:
+                    raise Failure("blocked", "test-weakening-approval", "the test-weakening approval expired or was revoked before receipt issue", {"plan_id": plan_id, "test_weakening": weakening})
+                tx.execute("INSERT INTO receipts(id, run_id, plan_id, authority, outcome, record, signature, issued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (receipt.id, run_id, plan_id, plan_row["authority"], outcome, receipt.payload().decode("ascii"), signature, receipt.issued_at))
+        except Failure:
+            shutil.rmtree(directory, ignore_errors=True)
+            finish(ctx, run_id, "failed", "test-weakening approval changed before receipt issue")
+            raise
         finish(ctx, run_id, "completed", None, receipt.id)
         result.update({"receipt_id": receipt.id, "outcome": outcome, "receipt": receipt.to_dict(), "receipt_path": str(directory / "receipt.json"), "signature_path": str(directory / "receipt.json.sig")})
         return ("ok" if outcome == "passed" else "failed"), result

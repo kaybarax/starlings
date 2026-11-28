@@ -186,6 +186,11 @@ def landed_release(ctx, authority, policy, commit, release_head, staging_head):
             continue
         if row["proof_kind"] != "ci-receipt" or row["receipt_id"] is None or row["proof_id"] != row["receipt_id"]:
             continue
+        from .verifier import verify_weakening_intent_proof
+        try:
+            verify_weakening_intent_proof(ctx.store.connection, row)
+        except Failure:
+            continue
         status, checked = assess(ctx, row["receipt_id"])
         if checked.get("outcome") != "passed":
             continue
