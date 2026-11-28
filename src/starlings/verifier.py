@@ -851,12 +851,19 @@ def verify_weakening_intent_proof(connection, promotion_row):
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         raise Failure("invalid", "invalid-promotion-proof", "promotion weakening authorization record is malformed") from exc
     canonical = json.dumps(proof.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    plan_record = json.loads(plan_row["record"])
     if (
         proof.id != row["id"] or canonical != row["record"]
         or proof.comparison_id != comparison.id or proof.candidate_id != comparison.candidate_id
         or proof.policy_digest != comparison.policy_digest or proof.policy_digest != row["policy_digest"]
         or proof.candidate_id != row["candidate_id"] or proof.intent_at != row["intent_at"]
-        or row["plan_id"] != plan_row["id"] or proof.intent_at > promotion_row["created"]
+        or row["created"] != proof.intent_at or row["plan_id"] != plan_row["id"]
+        or plan_row["candidate_id"] != comparison.candidate_id
+        or plan_record.get("policy_digest") != comparison.policy_digest
+        or promotion_row["candidate_id"] != comparison.candidate_id
+        or promotion_row["proof_kind"] != "ci-receipt"
+        or promotion_row["receipt_id"] != promotion_row["proof_id"]
+        or proof.intent_at != promotion_row["created"]
     ):
         raise Failure("invalid", "invalid-promotion-proof", "promotion weakening authorization is not bound to this intent")
     for approval_id, principal, review in zip(proof.approval_ids, proof.principals, proof.reviews):
@@ -871,6 +878,12 @@ def verify_weakening_intent_proof(connection, promotion_row):
             grant.id != approval_id or grant.comparison_id != comparison.id
             or grant.candidate_id != comparison.candidate_id or grant.principal_id != principal
             or grant.review != review or principal in comparison.authors
+            or grant_row["identity_kind"] != "trusted-principal"
+            or grant_row["comparison_id"] != comparison.id
+            or grant_row["candidate_id"] != comparison.candidate_id
+            or grant_row["principal_id"] != principal or grant_row["review"] != review
+            or grant_row["granted_at"] != grant.granted_at
+            or grant_row["expires_at"] != grant.expires_at
             or grant.granted_at > proof.intent_at or grant.expires_at <= proof.intent_at
             or (grant_row["revoked_at"] is not None and grant_row["revoked_at"] <= proof.intent_at)
         ):

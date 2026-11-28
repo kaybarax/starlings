@@ -933,6 +933,13 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref, historical=True)
     if receipt_status != "evidence-valid" or receipt_check.get("outcome") != "passed":
         raise ValueError("release receipt evidence cannot be validated")
+    from .batches import Failure
+    from .verifier import verify_weakening_intent_proof
+
+    try:
+        verify_weakening_intent_proof(store.connection, row)
+    except Failure as exc:
+        raise ValueError("release test-weakening authorization proof cannot be validated") from exc
     if not signer.verify_historical(
         ctx.root, receipt.payload(), receipt_row["signature"],
         receipt.verifier["fingerprint"],

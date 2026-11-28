@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from starlings import check_adapter, promotion, runner, upstream, verifier
+from starlings import check_adapter, promotion, provenance, runner, upstream, verifier
+from starlings.batches import Failure
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 from test_verifier import VerifierCase, call, ok
@@ -456,6 +457,42 @@ class PortPlanIntegrationTests(VerifierCase):
             self.assertIsNone(upstream.landed_release(ctx, fixture.authority, policy_record, candidate["commit"], candidate["base"], staging_head))
         repeated = ok(self, call(fixture, promotion.promote, planned["plan_id"], passed["receipt_id"]))
         self.assertTrue(repeated["repeated"])
+        with fixture.context() as ctx:
+            promotion_row = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE id=?", (promoted["promotion_id"],),
+            ).fetchone()
+            created = promotion_row["created"]
+            grant = ctx.store.connection.execute(
+                "SELECT revoked_at FROM test_weakening_approvals WHERE id=?", (approved.data["approval_id"],),
+            ).fetchone()
+            self.assertGreater(grant["revoked_at"], 0)
+            later_intent = max(created, grant["revoked_at"]) + 1
+            ctx.store.connection.execute(
+                "UPDATE promotions SET created=? WHERE id=?", (later_intent, promoted["promotion_id"]),
+            )
+            tampered_intent = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE id=?", (promoted["promotion_id"],),
+            ).fetchone()
+            with self.assertRaisesRegex(Failure, "not bound to this intent"):
+                verifier.verify_weakening_intent_proof(ctx.store.connection, tampered_intent)
+            with self.assertRaisesRegex(ValueError, "test-weakening authorization proof"):
+                provenance.verify_landed_release_edge(
+                    ctx, fixture.authority, str(fixture.authority), planned["target"],
+                    planned["candidate"]["base"], planned["candidate"]["commit"],
+                )
+            ctx.store.connection.execute(
+                "UPDATE promotions SET created=? WHERE id=?", (created, promoted["promotion_id"]),
+            )
+            ctx.store.connection.execute("DROP TRIGGER promotion_test_weakening_authorizations_no_delete")
+            ctx.store.connection.execute(
+                "DELETE FROM promotion_test_weakening_authorizations WHERE promotion_id=?",
+                (promoted["promotion_id"],),
+            )
+            with self.assertRaisesRegex(ValueError, "test-weakening authorization proof"):
+                provenance.verify_landed_release_edge(
+                    ctx, fixture.authority, str(fixture.authority), planned["target"],
+                    planned["candidate"]["base"], planned["candidate"]["commit"],
+                )
 
     def test_plan_compares_exposed_count_from_independent_checkouts(self):
         counts = [{"id": "test_cases", "meaning": "discovered test cases", "lower_is_weaker": True}]
