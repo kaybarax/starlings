@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fixtures import Mirror, git
 import test_verifier as tv
 from test_upstream import MirrorCase
-from starlings import batches, promotion, provenance, release, upstream, verifier
+from starlings import batches, promotion, provenance, release, release_windows, upstream, verifier
 from starlings.policy import parse, render
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
@@ -437,6 +437,95 @@ class ReleaseFlowTests(ReleaseCase):
                 again = self.release(m, "publish")
                 self.assertEqual((again["state"], again["reused"]), ("published", False))
                 self.assertEqual(m.head("main"), again["commit"])
+
+    def test_unrelated_upstream_branch_and_tag_movement_does_not_rerun_release(self):
+        m = self.make()
+        m.commit({"feature.txt": "one\n"})
+        self.ready(m)
+        upstream_heads = {branch: m.head(branch) for branch in ("main", "dev")}
+        frozen_at_hook = {}
+
+        def move_unrelated_refs(point, info):
+            if point != "release-before-promote":
+                return
+            self.assertNotIn("plan_id", frozen_at_hook)
+            self.assertEqual({branch: m.head(branch) for branch in ("main", "dev")}, upstream_heads)
+            git(m.seed, "push", "--quiet", str(m.upstream), "refs/heads/main:refs/heads/ms1-13-unrelated")
+            git(m.seed, "tag", "ms1-13-unrelated-tag", upstream_heads["main"])
+            git(m.seed, "push", "--quiet", str(m.upstream), "refs/tags/ms1-13-unrelated-tag:refs/tags/ms1-13-unrelated-tag")
+
+            with m.context() as ctx:
+                plan = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (info["plan"],)).fetchone()
+                window = ctx.store.connection.execute(
+                    "SELECT * FROM release_windows WHERE authority=? AND state='open'",
+                    (str(m.authority),),
+                ).fetchone()
+                approvals = ctx.store.connection.execute(
+                    "SELECT * FROM approvals WHERE plan_id=? ORDER BY id", (info["plan"],),
+                ).fetchall()
+                frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+                frozen_at_hook.update({
+                    "plan_id": info["plan"],
+                    "candidate": json.loads(plan["candidate"]),
+                    "plan_record": json.loads(plan["record"]),
+                    "plan_policy": json.loads(plan["policy"]),
+                    "frozen": frozen,
+                    "approval_rows": [dict(row) for row in approvals],
+                    "window_id": window["id"],
+                    "window_target": window["target"],
+                })
+
+            inputs = frozen_at_hook["frozen"]["inputs"]
+            self.assertEqual(inputs["refs"]["upstream"], upstream_heads)
+            self.assertEqual(inputs["candidate"], frozen_at_hook["candidate"])
+            self.assertEqual(inputs["plan"], {
+                "id": frozen_at_hook["plan_id"],
+                "record": frozen_at_hook["plan_record"],
+                "policy": frozen_at_hook["plan_policy"],
+            })
+            self.assertEqual(inputs["approvals"], [])
+            self.assertEqual(upstream.heads(m.authority, parse(m.policy)), (upstream_heads["main"], upstream_heads["dev"]))
+            self.assertEqual({branch: m.head(branch) for branch in ("main", "dev")}, upstream_heads)
+
+        published = self.release(m, "publish", hook=move_unrelated_refs)
+        self.assertEqual(published["state"], "published")
+        self.assertEqual(published["release_inputs"]["digest"], frozen_at_hook["frozen"]["digest"])
+        self.assertEqual(published["commit"], frozen_at_hook["candidate"]["commit"])
+        self.assertEqual(m.head("main"), published["commit"])
+        self.assertEqual(m.head("dev"), published["commit"])
+        self.assertEqual(m.head("ms1-13-unrelated"), upstream_heads["main"])
+        self.assertEqual(git(m.upstream, "rev-parse", "refs/tags/ms1-13-unrelated-tag"), upstream_heads["main"])
+
+        with m.context() as ctx:
+            c = ctx.store.connection
+            windows = c.execute("SELECT * FROM release_windows ORDER BY opened").fetchall()
+            runs = c.execute("SELECT * FROM runs ORDER BY started").fetchall()
+            receipts = c.execute("SELECT * FROM receipts ORDER BY issued_at").fetchall()
+            promotions = c.execute("SELECT * FROM promotions WHERE state='landed' ORDER BY created").fetchall()
+            plan = c.execute("SELECT * FROM plans WHERE id=?", (frozen_at_hook["plan_id"],)).fetchone()
+            current_approvals = c.execute(
+                "SELECT * FROM approvals WHERE plan_id=? ORDER BY id", (frozen_at_hook["plan_id"],),
+            ).fetchall()
+            trust = verifier.current_trust(c, str(m.authority))
+            trusted_source = (ctx.root / "policy" / f"{trust['digest']}.toml").read_text()
+            trusted_canonical = verifier.trusted_policy(ctx, trust["digest"])
+            persisted = release_windows.frozen_inputs(ctx.store, frozen_at_hook["window_id"])
+        self.assertEqual((len(windows), windows[0]["state"], windows[0]["outcome"]), (1, "closed", "success"))
+        self.assertEqual((windows[0]["id"], windows[0]["target"]), (frozen_at_hook["window_id"], "refs/heads/main"))
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((runs[0]["plan_id"], runs[0]["state"]), (frozen_at_hook["plan_id"], "completed"))
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual((receipts[0]["plan_id"], receipts[0]["outcome"]), (frozen_at_hook["plan_id"], "passed"))
+        self.assertEqual(len(promotions), 1)
+        self.assertEqual((promotions[0]["plan_id"], promotions[0]["receipt_id"]), (frozen_at_hook["plan_id"], receipts[0]["id"]))
+        self.assertEqual(json.loads(plan["candidate"]), frozen_at_hook["candidate"])
+        self.assertEqual(json.loads(plan["record"]), frozen_at_hook["plan_record"])
+        self.assertEqual(json.loads(plan["policy"]), frozen_at_hook["plan_policy"])
+        self.assertEqual(trust["digest"], frozen_at_hook["frozen"]["inputs"]["policy"]["digest"])
+        self.assertEqual(trusted_source, frozen_at_hook["frozen"]["inputs"]["policy"]["source"])
+        self.assertEqual(trusted_canonical, frozen_at_hook["frozen"]["inputs"]["policy"]["canonical"])
+        self.assertEqual(persisted, frozen_at_hook["frozen"])
+        self.assertEqual((frozen_at_hook["approval_rows"], current_approvals), ([], []))
 
     def test_failed_and_signal_killed_checks_never_promote(self):
         for argv, ended in ((FAIL, "exit 3"), (KILLED, "killed by signal 9")):
