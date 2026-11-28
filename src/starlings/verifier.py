@@ -12,7 +12,7 @@ from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import LANE_REF, Candidate, Evidence, Plan, Receipt
 from . import check_adapter
-from .policy import PolicyError, parse, port_binding_status, validate_port_binding
+from .policy import PolicyError, parse, validate_port_binding
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
 
@@ -549,6 +549,19 @@ def plan(ctx, batch, gate, candidate_id=None):
     protect_candidate_binding(mirror, candidate, policy)
     protected_binding_fingerprint = check_adapter.binding_fingerprint(policy.get("port"))
     port_comparison = compare_candidate_port(mirror, candidate.to_dict(), policy, protected_binding_fingerprint)
+    if policy.get("port") is not None and port_comparison.get("status") not in ("compared", "incomplete"):
+        raise Failure(
+            "blocked",
+            "check-port-comparison",
+            "the trusted project check port could not produce a valid deterministic base/head comparison; no plan was recorded",
+            {
+                "candidate_id": candidate.id,
+                "base": candidate.base,
+                "head": candidate.commit,
+                "protected_binding_fingerprint": protected_binding_fingerprint,
+                "port_comparison": port_comparison,
+            },
+        )
     changed = gitops.changed_paths(mirror, candidate.base, candidate.commit)
     selection, checks, unmapped, unmapped_checks = select(policy, gate, changed)
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
@@ -557,7 +570,8 @@ def plan(ctx, batch, gate, candidate_id=None):
         repeated = tx.execute("SELECT 1 FROM plans WHERE id = ?", (record.id,)).fetchone() is not None
         if not repeated:
             tx.execute("INSERT INTO plans(id, batch, gate, candidate_id, candidate, record, policy, authority, target, changed, unmapped, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (record.id, batch, gate, candidate.id, json.dumps(candidate.to_dict(), sort_keys=True), json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True), b["authority"], candidate.target, json.dumps(changed), json.dumps({"paths": unmapped, "checks": unmapped_checks}), ctx.store.clock()))
-    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": port_binding_status(policy)["weakening_detection"], "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
+    weakening_detection = "unsupported" if policy.get("port") is None else port_comparison["status"]
+    return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
 
 def normalize_target(value):

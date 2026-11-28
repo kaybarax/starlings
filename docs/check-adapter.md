@@ -168,8 +168,9 @@ object database, removes that clone's origin, and never uses a protected
 authority worktree as an execution directory. Both versions receive identical
 caller-computed candidate context and the same base/head pair. Each child gets
 an isolated temporary `HOME`, no stdin, a trusted timeout, bounded stdout and
-stderr capture, and its own process group; the process group is reaped on exit
-or timeout. This is cooperative caller execution, not an OS security boundary.
+stderr capture, and its own process group. Starlings attempts bounded group
+cleanup and requires both reaping and stream EOF before accepting a comparison.
+This is cooperative caller execution, not an OS security boundary.
 MS3 moves port execution to the check user.
 
 Each checkout's `describe` and `plan` responses are repeated in the same
@@ -181,6 +182,15 @@ response metadata; Plan v2 storage, static check selection, `run`, and receipt
 semantics are unchanged. Invocation summaries retain the numeric exit status,
 bounded stdout/stderr byte counts and digests, truncation flags, duration, and
 reaping result without presenting child diagnostics as trusted evidence.
+
+If a configured port is unsupported, malformed, unavailable, timed out,
+nondeterministic, or cannot be fully reaped, planning returns a structured
+`check-port-comparison` failure and does not record a new Plan. Opaque bindings
+keep legacy plan behavior with `weakening_detection: "unsupported"` and do not
+execute a port. A valid but incomplete metric comparison may be recorded as
+`weakening_detection: "incomplete"`; a complete comparison is reported as
+`"compared"`. Neither value is a quality pass, and detected decreases do not
+create or satisfy the later MS1-25 approval.
 
 The comparison reports disappeared groups or steps, both directions of
 selection changes, and count decreases only when a value is exposed on both

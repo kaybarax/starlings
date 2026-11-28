@@ -268,18 +268,19 @@ class ProtectedBindingTests(VerifierCase):
                     count = ctx.store.connection.execute("SELECT count(*) FROM plans").fetchone()[0]
                 self.assertEqual(count, 0)
 
-    def test_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id(self):
+    def test_blocked_plan_reports_trusted_binding_fingerprint_separate_from_candidate_id(self):
         identity = []
         fingerprints = []
         for path, content in (("tests/journey_check.py", "print('one')\n"), ("checks/port", "print('two')\n")):
             fixture = self.make(self.port_policy())
             self.ready(fixture)
             candidate_id = self.stage(fixture, {path: content})
-            planned = self.plan(fixture)
-            self.assertEqual(planned["candidate"]["id"], candidate_id)
-            self.assertEqual(len(planned["protected_binding_fingerprint"]), 64)
-            identity.append(planned["candidate"]["id"])
-            fingerprints.append(planned["protected_binding_fingerprint"])
+            failure = self.plan(fixture, expected="blocked")
+            self.assertEqual(failure.code, "check-port-comparison")
+            self.assertEqual(failure.data["candidate_id"], candidate_id)
+            self.assertEqual(len(failure.data["protected_binding_fingerprint"]), 64)
+            identity.append(failure.data["candidate_id"])
+            fingerprints.append(failure.data["protected_binding_fingerprint"])
 
         self.assertNotEqual(identity[0], identity[1])
         self.assertEqual(fingerprints[0], fingerprints[1])

@@ -136,6 +136,11 @@ class PortPlanIntegrationTests(VerifierCase):
         policy_data["limits"]["timeout_seconds"] = timeout
         return render(policy_data)
 
+    def assert_no_plan_record(self, fixture):
+        with fixture.context() as ctx:
+            count = ctx.store.connection.execute("SELECT count(*) FROM plans").fetchone()[0]
+        self.assertEqual(count, 0)
+
     def test_plan_runs_base_and_head_ports_with_identical_context_and_reports_diff(self):
         base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
         head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
@@ -145,9 +150,12 @@ class PortPlanIntegrationTests(VerifierCase):
         result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
         comparison = result["port_comparison"]
         self.assertEqual(comparison["status"], "compared")
+        self.assertEqual(result["weakening_detection"], "compared")
         self.assertEqual(comparison["base"], result["candidate"]["base"])
         self.assertEqual(comparison["head"], result["candidate"]["commit"])
         self.assertIn("step_selection_changed", {change["kind"] for change in comparison["changes"]})
+        self.assertEqual(len(result["protected_binding_fingerprint"]), 64)
+        self.assertNotEqual(result["protected_binding_fingerprint"], result["candidate"]["id"].removeprefix("candidate:"))
         # Port analysis is additive and does not alter the existing Plan v2 ID.
         self.assertEqual(result["plan_id"], result["plan"]["id"])
 
@@ -161,8 +169,22 @@ class PortPlanIntegrationTests(VerifierCase):
         result = self.plan(fixture)
         comparison = result["port_comparison"]
         self.assertEqual(comparison["status"], "compared")
+        self.assertEqual(result["weakening_detection"], "compared")
         decrease, = [change for change in comparison["changes"] if change["kind"] == "count_decreased"]
         self.assertEqual((decrease["from"], decrease["to"], decrease["meaning"]), (12, 8, "discovered test cases"))
+
+    def test_incomplete_count_semantics_are_recorded_without_quality_pass(self):
+        base_counts = [{"id": "tests", "meaning": "discovered test cases", "lower_is_weaker": True}]
+        head_counts = [{"id": "tests", "meaning": "assertion statements", "lower_is_weaker": True}]
+        base_groups = [{"id": "unit", "status": "selected", "steps": [], "counts": {"tests": 12}}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [], "counts": {"tests": 8}}]
+        fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(base_groups, base_counts)})
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups, head_counts)})
+        result = self.plan(fixture)
+        self.assertEqual(result["port_comparison"]["status"], "incomplete")
+        self.assertEqual(result["weakening_detection"], "incomplete")
+        self.assertIn("count_metric_meaning_changed", {change["kind"] for change in result["port_comparison"]["changes"]})
 
     def test_port_processes_have_no_remote_to_protected_mirror(self):
         groups = [{"id": "unit", "status": "selected", "steps": []}]
@@ -180,6 +202,7 @@ class PortPlanIntegrationTests(VerifierCase):
         self.stage(fixture, {"checks/port.py": "raise RuntimeError('must not run')\n"})
         result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
         self.assertEqual(result["port_comparison"]["status"], "unsupported")
+        self.assertEqual(result["weakening_detection"], "unsupported")
 
     def test_nondeterministic_plan_blocks_comparison_and_cleans_clone(self):
         groups = [{"id": "unit", "status": "selected", "steps": []}]
@@ -197,8 +220,10 @@ class PortPlanIntegrationTests(VerifierCase):
             return path
 
         with patch("starlings.verifier.tempfile.mkdtemp", side_effect=record_tmp):
-            result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        self.assertEqual(result["port_comparison"]["status"], "nondeterministic")
+            failure = self.plan(fixture, expected="blocked")
+        self.assertEqual(failure.code, "check-port-comparison")
+        self.assertEqual(failure.data["port_comparison"]["status"], "nondeterministic")
+        self.assert_no_plan_record(fixture)
         self.assertTrue(created)
         self.assertTrue(all(not Path(path).exists() for path in created))
 
@@ -206,36 +231,44 @@ class PortPlanIntegrationTests(VerifierCase):
         fixture = self.make(self.port_policy(), files={"checks/port.py": "raise SystemExit(3)\n"})
         self.ready(fixture)
         self.stage(fixture, {"ledger.txt": "total = 1\n"})
-        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        self.assertEqual(result["port_comparison"]["status"], "protocol_error")
+        failure = self.plan(fixture, expected="blocked")
+        self.assertEqual(failure.code, "check-port-comparison")
+        self.assertEqual(failure.data["port_comparison"]["status"], "protocol_error")
+        self.assert_no_plan_record(fixture)
 
     def test_configured_unsupported_port_is_not_a_pass(self):
         groups = [{"id": "unit", "status": "selected", "steps": []}]
         fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(groups, behavior="unsupported")})
         self.ready(fixture)
         self.stage(fixture, {"ledger.txt": "total = 1\n"})
-        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        self.assertEqual(result["port_comparison"]["status"], "unsupported")
-        self.assertIn("inventory unavailable", result["port_comparison"]["reason"])
+        failure = self.plan(fixture, expected="blocked")
+        self.assertEqual(failure.code, "check-port-comparison")
+        self.assertEqual(failure.data["port_comparison"]["status"], "unsupported")
+        self.assertIn("inventory unavailable", failure.data["port_comparison"]["reason"])
+        self.assert_no_plan_record(fixture)
 
     def test_missing_base_adapter_does_not_fall_back_to_head(self):
         fixture = self.make(self.port_policy())
         self.ready(fixture)
         self.stage(fixture, {"checks/port.py": port_source([{ "id": "unit", "status": "selected", "steps": []}])})
-        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        comparison = result["port_comparison"]
+        failure = self.plan(fixture, expected="blocked")
+        comparison = failure.data["port_comparison"]
+        self.assertEqual(failure.code, "check-port-comparison")
         self.assertEqual(comparison["status"], "protocol_error")
         self.assertIn("base project check-port describe failed", comparison["reason"])
         self.assertNotIn("head_plan_fingerprint", comparison)
+        self.assert_no_plan_record(fixture)
 
     def test_adapter_exit_four_is_infrastructure_failure(self):
         fixture = self.make(self.port_policy(), files={"checks/port.py": "raise SystemExit(4)\n"})
         self.ready(fixture)
         self.stage(fixture, {"ledger.txt": "total = 1\n"})
-        result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        comparison = result["port_comparison"]
+        failure = self.plan(fixture, expected="blocked")
+        comparison = failure.data["port_comparison"]
+        self.assertEqual(failure.code, "check-port-comparison")
         self.assertEqual(comparison["status"], "infrastructure_failure")
         self.assertEqual(comparison["invocation"]["exit_code"], 4)
+        self.assert_no_plan_record(fixture)
 
     def test_selector_failure_retains_disposable_checkout_and_home(self):
         fixture = self.make(self.port_policy(), files={"checks/port.py": "pass\n"})
@@ -245,14 +278,16 @@ class PortPlanIntegrationTests(VerifierCase):
             patch.object(runner.selectors, "DefaultSelector", side_effect=OSError("selector failed")),
             patch.object(tempfile, "tempdir", str(fixture.root)),
         ):
-            result = self.plan(fixture)
-        comparison = result["port_comparison"]
+            failure = self.plan(fixture, expected="blocked")
+        comparison = failure.data["port_comparison"]
         self.assertEqual(comparison["status"], "infrastructure_failure")
+        self.assertEqual(failure.code, "check-port-comparison")
         self.assertTrue(comparison["cleanup_incomplete"])
         self.assertFalse(comparison["invocation"]["process_group_reaped"])
         root, = fixture.root.glob("starlings-port-plans-*")
         self.assertTrue((root / "base" / "checks" / "port.py").is_file())
         self.assertTrue(any(path.is_dir() for path in root.glob("port-home-*")))
+        self.assert_no_plan_record(fixture)
 
     def test_timeout_reaps_port_process_group_and_cleans_clone(self):
         groups = [{"id": "unit", "status": "selected", "steps": []}]
@@ -269,12 +304,14 @@ class PortPlanIntegrationTests(VerifierCase):
             return path
 
         with patch("starlings.verifier.tempfile.mkdtemp", side_effect=record_tmp):
-            result = ok(self, call(fixture, verifier.plan, "b1", "staging"))
-        comparison = result["port_comparison"]
+            failure = self.plan(fixture, expected="blocked")
+        comparison = failure.data["port_comparison"]
         self.assertEqual(comparison["status"], "infrastructure_failure")
+        self.assertEqual(failure.code, "check-port-comparison")
         self.assertTrue(comparison["invocation"]["timed_out"])
         self.assertTrue(comparison["invocation"]["process_group_reaped"])
         self.assertTrue(all(not Path(path).exists() for path in created))
+        self.assert_no_plan_record(fixture)
 
 
 class PortSupervisorTests(unittest.TestCase):
