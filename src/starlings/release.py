@@ -166,18 +166,33 @@ def validate_frozen_release_inputs(ctx, window_id, phase, authority):
             raise Failure("stale", "release-inputs-changed", "the staging ref changed after release inputs were frozen")
 
 
-def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None, owner=None, seconds=600, allow_unprotected=False, interrupt=None):
+def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None, owner=None, seconds=600, allow_unprotected=False, interrupt=None, *, _service_fence=None, _service_approval=None):
+    if _service_approval is not None:
+        from . import service_release
+        active = audit.current()
+        if (not isinstance(_service_approval, service_release._ReleaseApprovalGrant)
+                or _service_fence is None or _service_approval.fence is not _service_fence
+                or active is None or active[0] is not ctx.store
+                or active[1].method != "release.execute"):
+            raise audit.AuditFailure("service approval requires a private release-bound principal grant")
+    if _service_fence is not None:
+        from . import service_authority
+        active = audit.current()
+        if (not isinstance(_service_fence, service_authority._ServiceDispatchFence)
+                or active is None or active[0] is not ctx.store
+                or active[1].method != "release.execute"):
+            raise audit.AuditFailure("service release fence requires the bound release.execute context")
     if mode not in (None, "dry-run", "publish"):
         raise batches.invalid("release: expected --dry-run, --publish or neither")
     if audit.current() is not None:
-        return _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt)
+        return _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, _service_fence, _service_approval)
     expected = {
         "authorityDigest": hashlib.sha256(str(authority).encode("utf-8")).hexdigest() if authority is not None else None,
         "mode": mode or "promote",
     }
     with audit.scope(ctx.store, method="release.execute", expected=expected) as context:
         try:
-            response = _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt)
+            response = _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, _service_fence, _service_approval)
         except BaseException:
             window = ctx.store.connection.execute(
                 "SELECT state FROM release_windows WHERE operation_id = ?", (context.operation_id,)
@@ -188,7 +203,7 @@ def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None,
         return response
 
 
-def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt):
+def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, service_fence=None, service_approval=None):
     result = {"mode": mode or "promote", "steps": [], "timings": {}, "summary": []}
     state = {"step": "start"}
 
@@ -208,7 +223,7 @@ def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, al
         result["summary"].append(line)
 
     try:
-        return run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say)
+        return run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say, service_fence, service_approval)
     except Failure as exc:
         code = EXIT[exc.status]
         if exc.code == "interrupted":
@@ -222,19 +237,28 @@ def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, al
         raise Failure("failed", "git", f"release stopped at {state['step']} [git]: {upstream.redact(str(exc))}\n{MEANING[7]}", data) from exc
 
 
-def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say):
+def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, result, state, step, say, service_fence=None, service_approval=None):
     # Resolve the trusted integration target without refreshing it. The durable
     # window must exist before sync can update authority refs.
     authority = upstream.location(ctx, authority, create=True)
     policy = upstream.governing(ctx, authority, result=result)
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     release_branch, staging_branch = upstream.branches(policy)
     active_audit = audit.current()
     if active_audit is None or active_audit[0] is not ctx.store:
         raise audit.AuditFailure("release window requires the current store audit context")
     _, audit_context = active_audit
     target = f"refs/heads/{release_branch}"
+    digest_input = {"authority": str(authority), "target": target, "mode": mode or "promote", "seconds": seconds}
+    if service_fence is not None:
+        digest_input["serviceFenceDigest"] = hashlib.sha256(json.dumps(
+            service_fence.expected, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("ascii")).hexdigest()
+        if type(getattr(service_fence, "request_digest", None)) is str:
+            digest_input["serviceRequestDigest"] = service_fence.request_digest
     request_digest = hashlib.sha256(json.dumps(
-        {"authority": str(authority), "target": target, "mode": mode or "promote", "seconds": seconds},
+        digest_input,
         sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     try:
@@ -264,13 +288,14 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
     with release_windows.heartbeat(ctx.store, permit):
         try:
             _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds,
-                             _release_permit=permit)
+                             _release_permit=permit, _service_fence=service_fence)
             release_branch, staging_branch = synced["release"], synced["staging"]
             release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
             result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
             outcome = _run_synced_release(
                 ctx, authority, mode, approve, by, timeout, owner, seconds,
                 allow_unprotected, interrupt, result, step, say, synced, permit,
+                policy, service_fence, service_approval,
             )
         except BaseException as exc:
             current = release_windows.get(ctx.store, window["id"])
@@ -306,9 +331,15 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
 
 
 def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, seconds,
-                        allow_unprotected, interrupt, result, step, say, synced, permit):
+                        allow_unprotected, interrupt, result, step, say, synced, permit,
+                        policy=None, service_fence=None, service_approval=None):
     release_branch, staging_branch = synced["release"], synced["staging"]
     release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
+    if service_fence is not None:
+        upstream._service_fence_check(
+            service_fence, authority, policy or upstream.governing(ctx, authority),
+            (release_head, staging_head),
+        )
     if synced.get("note"):
         say("note: " + synced["note"])
     say(f"upstream {release_branch} {release_head}")
@@ -320,7 +351,7 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": result["plan_id"]}
         proof_label = (f"receipt {synced['unpublished']['receipt_id']}" if synced["unpublished"].get("receipt_id") else f"approval authorization {synced['unpublished'].get('proof_id')}")
         say(f"unpublished promotion {promoted} ({proof_label}) is already verified against these heads")
-        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
+        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit, service_fence)
     if gitops.is_ancestor(authority, staging_head, release_head):
         result["state"] = "nothing-to-release"
         say(f"Nothing to release: {release_branch} already contains {staging_branch}.")
@@ -330,6 +361,8 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         raise Failure("blocked", "not-mirror", f'starlings.toml at {staging_branch} head {staging_head} does not use [authority] mode = "mirror"; starlings release needs an upstream')
     batch = batch_name(release_head, staging_head)
     result["batch"] = batch
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     step("prepare", batches.prepare, ctx, batch, ["release"], str(authority), source)
     try:
         _, plan = step("plan", verifier.plan, ctx, batch, "release")
@@ -342,6 +375,8 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
     if list(plan["candidate"]["parents"]) != [release_head, staging_head]:
         raise Failure("stale", "stale", f"the planned candidate does not merge the upstream {staging_branch} head into the upstream {release_branch} head; nothing was written. Start again.")
     result.update({"plan_id": plan["plan_id"], "commit": candidate, "checks": plan["checks"]})
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     say(f"batch {batch}")
     say(f"plan {plan['plan_id']}")
     say(f"candidate {candidate}")
@@ -349,6 +384,9 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         result.update({"proof_kind": "approval-authorization", "quality_checks": "not-executed", "required_approvals": plan["required_approvals"], "authors": plan["authors"]})
         if approve is not None:
             raise Failure("blocked", "trusted-approval-required", "scope-none approvals must be created through the authority approval service; release --by labels are not identity proof")
+        if service_approval is not None:
+            approval = service_approval(ctx, plan, permit, owner, seconds)
+            result["approval"] = {"approval_id": approval["approval_id"], "by": approval["by"], "review": approval["review"]}
         frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, plan["plan_id"])
         result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": plan["plan_id"]}
         validate_frozen_release_inputs(ctx, result["release_window"]["id"], "promote", authority)
@@ -369,22 +407,30 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
             if upstream.has_enrolled_provenance(ctx, authority):
                 step("verify-upstream-movement", upstream.verify_release_window_movement, ctx, authority, owner, seconds, _release_permit=permit)
             raise Failure("stale", "upstream-moved", f"the upstream {release_branch} or {staging_branch} moved while the approval-only release was prepared. Nothing was promoted or published.")
-        _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], None, owner, seconds, allow_unprotected, _release_permit=permit)
+        guard = _release_promotion_guard(ctx, authority, plan["plan_id"], None, policy, service_fence)
+        _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], None, owner, seconds, allow_unprotected, _release_permit=permit, _service_fence=guard)
         promoted = gitops.resolve(authority, f"refs/heads/{release_branch}")
         if promoted != candidate:
             raise Failure("stale", "stale", f"authority {release_branch} is {promoted}, not the approval-authorized candidate {candidate}")
         result["promotion_id"] = landed.get("promotion_id")
         result["approval_authorization_id"] = landed.get("approval_authorization_id")
+        if service_fence is not None and promoted == candidate and landed.get("state") == "landed":
+            service_fence.local_write_succeeded(release_branch, release_head, candidate)
         say(f"promoted approval-only candidate: authority {release_branch} is {promoted}")
-        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
+        return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit, service_fence)
     if approve is not None:
         identity = by or (policy.get("identity") or {}).get("name") or getpass.getuser()
         _, approval = step("approve", promotion.approve, ctx, plan["plan_id"], identity, 86400, approve)
         result["approval"] = {"approval_id": approval["approval_id"], "by": identity, "review": approve}
         say(f"approved for this plan by {identity}: {approve}")
+    if service_approval is not None and not plan.get("approval_only"):
+        approval = service_approval(ctx, plan, permit, owner, seconds)
+        result["approval"] = {"approval_id": approval["approval_id"], "by": approval["by"], "review": approval["review"]}
     frozen = freeze_release_inputs(ctx, result["release_window"], authority, mode, synced, plan["plan_id"])
     result["release_inputs"] = {"digest": frozen["digest"], "candidate_id": frozen["inputs"]["candidate"]["id"], "plan_id": plan["plan_id"]}
     validate_frozen_release_inputs(ctx, result["release_window"]["id"], "run", authority)
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     status, run = step("run", runner.run, ctx, plan["plan_id"], False, timeout, owner, interrupt)
     result.update({"run_id": run.get("run_id") or (run.get("check") or {}).get("run_id"), "receipt_id": run.get("receipt_id"), "outcome": run.get("outcome"), "reused": run.get("reused", False), "logs": run.get("logs")})
     if run.get("reused"):
@@ -397,6 +443,8 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         failed = [item["check"] for item in run.get("checks", []) if item["status"] != "passed"]
         raise Failure("failed", "checks-failed", f"checks failed: {', '.join(failed) or 'unknown'}; receipt {run.get('receipt_id')} records the failure and can never promote. Logs: {run.get('logs')}\n" + "\n".join(check_lines(run)), {"receipt_id": run.get("receipt_id"), "checks": run.get("checks")})
     say(f"receipt {run['receipt_id']} ({run['outcome']})")
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     status, checked = step("check", verifier.check, ctx, run["receipt_id"])
     if status != "ok":
         raise Failure(status, f"receipt-{checked['status']}", f"receipt {run['receipt_id']} is {checked['status']}: " + "; ".join(checked["reasons"]) + "; nothing was promoted", checked)
@@ -407,6 +455,8 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
         return "ok", result
     ctx.hook("release-before-promote", {"batch": batch, "plan": plan["plan_id"], "receipt": run["receipt_id"]})
     validate_frozen_release_inputs(ctx, result["release_window"]["id"], "promote", authority)
+    if service_fence is not None:
+        upstream._service_fence_check(service_fence, authority, policy)
     reread = step("reread", upstream.heads, authority, policy)
     if reread != (release_head, staging_head):
         if upstream.has_enrolled_provenance(ctx, authority):
@@ -416,19 +466,57 @@ def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, secon
             )
         raise Failure("stale", "upstream-moved", f"the upstream {release_branch} or {staging_branch} moved during the checks. Nothing was promoted or published. Run the release again for the new heads.")
     target = f"refs/heads/{release_branch}"
-    _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit)
+    guard = _release_promotion_guard(ctx, authority, plan["plan_id"], run["receipt_id"], policy, service_fence)
+    _, landed = step("promote", promotion.promote, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit, _service_fence=guard)
     if landed.get("repeated") and gitops.resolve(authority, target) == release_head:
-        step("restore", promotion.restore, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit)
+        restore_guard = _release_promotion_guard(ctx, authority, plan["plan_id"], run["receipt_id"], policy, service_fence)
+        step("restore", promotion.restore, ctx, plan["plan_id"], run["receipt_id"], owner, seconds, allow_unprotected, _release_permit=permit, _service_fence=restore_guard)
         say("restored the recorded landing of this verified candidate, which had been set aside")
     promoted = gitops.resolve(authority, target)
     if promoted != candidate:
         raise Failure("stale", "stale", f"authority {release_branch} is {promoted}, not the verified candidate {candidate}. Nothing was published.")
     result["promotion_id"] = landed.get("promotion_id")
+    if service_fence is not None and promoted == candidate and landed.get("state") == "landed":
+        service_fence.local_write_succeeded(release_branch, release_head, candidate)
     say(f"promoted: authority {release_branch} is {promoted}")
-    return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit)
+    return finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit, service_fence)
 
 
-def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit):
+def _release_promotion_guard(ctx, authority, plan_id, receipt_id, policy, service_fence):
+    if service_fence is None:
+        return None
+
+    from . import service_promotion
+    service = service_fence.service
+    if service is None:
+        # The current Context is deliberately not decorated with service state;
+        # the accepted release callback still checks all authority values below.
+        def guard(_ctx, plan_row, candidate, target):
+            if (plan_row["authority"] != str(authority) or plan_row["gate"] != "release"
+                    or target != service_fence.expected["releaseRef"]
+                    or candidate.get("target") != service_fence.expected["releaseRef"]):
+                raise Failure("stale", "service-fence", "the accepted release target changed")
+            upstream._service_fence_check(service_fence, authority, policy)
+        return guard
+    plan_fence = service_promotion.current_fence(service, plan_id, receipt_id)
+    if not plan_fence.ok:
+        raise Failure("stale", "service-fence", "the planned release is not current")
+    owner_expected = {key: plan_fence.data[key] for key in (
+        "resourceVersion", "expectedRef", "expectedObjectId", "policyDigest", "candidateId",
+    )}
+    guard = service_promotion._owner_fence_guard(service, owner_expected, plan_id, receipt_id)
+
+    def composed(_ctx, plan_row, candidate, target):
+        guard(_ctx, plan_row, candidate, target)
+        if (plan_row["authority"] != str(authority) or plan_row["gate"] != "release"
+                or target != service_fence.expected["releaseRef"]
+                or candidate.get("target") != service_fence.expected["releaseRef"]):
+            raise Failure("stale", "service-fence", "the accepted release target changed")
+        upstream._service_fence_check(service_fence, authority, policy)
+    return composed
+
+
+def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, permit, service_fence=None):
     if mode != "publish":
         result["state"] = "unpublished" if mode == "dry-run" or "promote" not in result["steps"] else "promoted"
         say(f"Not published: authority {result['release']} {promoted} waits for starlings release --publish.")
@@ -436,7 +524,7 @@ def finish(ctx, authority, mode, owner, seconds, result, step, say, promoted, pe
     if result.get("release_window"):
         validate_frozen_release_inputs(ctx, result["release_window"]["id"], "publish", authority)
     _, published = step("publish", upstream.publish, ctx, authority, owner, seconds,
-                        _release_permit=permit)
+                        _release_permit=permit, _service_fence=service_fence)
     result.update({"state": "published", "published": published["refspecs"] if published.get("published") else [], "upstream_heads": published["upstream_heads"]})
     say(f"published: upstream {' and '.join(sorted(name for name, sha in published['upstream_heads'].items() if sha == promoted))} at {promoted}")
     return "ok", result

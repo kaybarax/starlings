@@ -3381,21 +3381,19 @@
               "$ref": "#/$defs/ExpectedFence",
               "required": [
                 "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
+                "policyDigest",
+                "policySource",
+                "releaseRef",
+                "expectedLocalReleaseObjectId",
+                "stagingRef",
+                "expectedLocalStagingObjectId",
+                "expectedUpstreamReleaseObjectId",
+                "expectedUpstreamStagingObjectId",
+                "provenanceDigest"
               ]
             },
             "arguments": {
               "$ref": "#/$defs/release_execute"
-            },
-            "allowUnprotected": {
-              "type": "boolean",
-              "default": false,
-              "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
-            },
-            "delegationToken": {
-              "type": "string",
-              "minLength": 1
             }
           }
         }
@@ -6378,36 +6376,36 @@
     "release_execute": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "targetRef",
-        "expectedHead",
-        "expectedVersion",
-        "laneIds"
-      ],
+      "required": [],
       "properties": {
-        "targetRef": {
-          "type": "string",
-          "minLength": 1
+        "releaseMode": {
+          "enum": [
+            "dry-run",
+            "promote",
+            "publish"
+          ],
+          "default": "promote"
         },
-        "expectedHead": {
-          "type": "string",
-          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
-        },
-        "expectedVersion": {
+        "timeoutSeconds": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "maximum": 86400
         },
-        "laneIds": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 600
         },
-        "publish": {
+        "approvalReview": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "allowUnprotected": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."
         }
       }
     },

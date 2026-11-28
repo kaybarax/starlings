@@ -202,7 +202,7 @@ class AuthorityService:
         return frozenset({
             "capabilities.get", "resource.list", "policy.trust",
             "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
-            "release.advance",
+            "release.advance", "release.execute",
             "recovery.fence.get", "recovery.reconcile", "recovery.resolve",
             "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
@@ -247,7 +247,7 @@ class AuthorityService:
                         configured = None
                     if configured == "uid-0":
                         return "uid-0"
-        if (method == "promotion.promote" and isinstance(request, Request)
+        if (method in {"promotion.promote", "release.execute"} and isinstance(request, Request)
                 and request.arguments.get("allowUnprotected") is True):
             return "uid-0"
         return entry["authority"]
@@ -321,7 +321,7 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method == "provenance.baseline.set":
             return self.submit(request)
-        if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance"}:
+        if isinstance(request, Request) and request.method in {"history.accept_out_of_band", "candidate.stage", "release.enqueue", "release.advance", "release.execute"}:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"plan.create", "run.start", "run.cancel"}:
             return self.submit(request)
@@ -409,6 +409,9 @@ class AuthorityService:
         if request.method == "promotion.promote":
             from . import service_promotion
             return service_promotion.dispatch(self, request, authority_result)
+        if request.method == "release.execute":
+            from . import service_release
+            return service_release.dispatch(self, request, authority_result)
         if request.method in {"recovery.reconcile", "recovery.resolve"}:
             from . import service_recovery
             return service_recovery.dispatch(self, request, authority_result)
@@ -663,7 +666,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "promotion.promote", "recovery.reconcile", "recovery.resolve", "plan.create", "run.start", "run.cancel", "authority.sync", "authority.publish", "authority.discard"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "release.execute", "promotion.promote", "recovery.reconcile", "recovery.resolve", "plan.create", "run.start", "run.cancel", "authority.sync", "authority.publish", "authority.discard"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method, request)
         if denial:
@@ -685,6 +688,7 @@ class AuthorityService:
             "candidate.stage": self._validate_candidate_stage_request,
             "release.enqueue": self._validate_release_enqueue_request,
             "release.advance": self._validate_release_advance_request,
+            "release.execute": lambda value, **kwargs: self._validate_release_execute_request(value, **kwargs),
             "plan.create": lambda value, **kwargs: self._validate_quality_request("plan.create", value, **kwargs),
             "run.start": lambda value, **kwargs: self._validate_quality_request("run.start", value, **kwargs),
             "run.cancel": lambda value, **kwargs: self._validate_quality_request("run.cancel", value, **kwargs),
@@ -864,6 +868,10 @@ class AuthorityService:
         except (OSError, ValueError, TypeError):
             return _failure("stale_candidate")
         return None
+
+    def _validate_release_execute_request(self, request, *, check_head=True, require_key=False):
+        from . import service_release
+        return service_release.validate(self, request, check_fence=check_head, require_key=require_key)
 
     def _advance_release(self, request):
         """Select and drain exactly the server's first-ready queued request."""
@@ -1499,8 +1507,6 @@ class AuthorityService:
                 repository = promotion.repository_for(batch, plan["gate"])
                 if gitops.resolve(Path(repository), expected["expectedRef"]) != head:
                     return _failure("stale_candidate")
-            if request.method == "approval.create" and json.loads(plan["record"]).get("kind") != "approval-plan":
-                return _failure("policy_denied")
         return None
 
     def _approval(self, request, authority_result):

@@ -6,7 +6,7 @@ import shutil
 import signal
 import time
 
-from . import enforcement, gitops, provenance, release_windows
+from . import audit, enforcement, gitops, provenance, release_windows
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
@@ -101,8 +101,16 @@ def approve(ctx, plan_id, by, expires_in, review=None):
         return "ok", {**approval_view(row, now, False), "required": required_approvals(plan_row)}
 
 
-def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner=None, seconds=600):
-    """Record a grant whose principal is derived by the trusted service context."""
+def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner=None, seconds=600,
+                     *, _release_permit=None, _service_fence=None):
+    """Record an authenticated approval grant.
+
+    Approval-only plans retain their author-independence rule. Service callers
+    may grant a configured CI gate after the public boundary has authenticated
+    the principal and recorded an approval.create authority evaluation. A
+    release permit additionally controls admission while a release window is
+    active; it is not itself identity proof.
+    """
     check_text(principal_id, "authenticated principal")
     if review is not None:
         check_text(review, "review")
@@ -110,10 +118,28 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
         raise invalid("expires-in: expected an integer from 60 to 2592000 seconds")
     plan_row = load_plan(ctx.store.connection, plan_id)
     plan_record = json.loads(plan_row["record"])
-    if plan_record.get("kind") != "approval-plan":
-        raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
     b = load_batch(ctx.store.connection, plan_row["batch"])
-    lease = acquire(ctx, target_resource(plan_row["gate"], b, plan_row["target"]), owner or ("approval:" + secrets.token_hex(12)), seconds)
+    approval_only = plan_record.get("kind") == "approval-plan"
+    active = audit.current()
+    trusted_approval = (
+        active is not None and active[0] is ctx.store
+        and active[1].principal_id == principal_id
+        and any(item.get("rule") == "approval.create" and item.get("result") in {
+            "authorized_role", "authorized_policy", "not_enforced_cooperative",
+        } for item in active[1].authority_evaluations)
+    )
+    composed_release = (
+        _release_permit is not None and plan_row["gate"] == "release"
+        and active is not None and active[1].method == "release.execute"
+    )
+    if not approval_only and not (composed_release or trusted_approval):
+        raise Failure("blocked", "approval-only-required", "trusted-principal grants require an authenticated approval.create authority evaluation")
+    lease = acquire(
+        ctx, target_resource(plan_row["gate"], b, plan_row["target"]),
+        owner or ("approval:" + secrets.token_hex(12)), seconds,
+        write_authority=b["authority"] if _release_permit is not None else None,
+        release_permit=_release_permit,
+    )
     result = {}
     try:
         with ctx.store.transaction() as c:
@@ -124,11 +150,21 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
             ):
                 raise Failure("stale", "candidate-changed", "the approval plan or candidate changed before the grant was recorded")
             plan_record = json.loads(current_plan["record"])
-            if plan_record.get("kind") != "approval-plan":
-                raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
-            if principal_id in plan_record.get("authors", []):
+            current_composed_release = (
+                _release_permit is not None and current_plan["gate"] == "release"
+                and active is not None and active[1].method == "release.execute"
+            )
+            if not approval_only and not (current_composed_release or trusted_approval):
+                raise Failure("blocked", "approval-only-required", "trusted-principal grants require an authenticated approval.create authority evaluation")
+            if approval_only and principal_id in plan_record.get("authors", []):
                 raise Failure("blocked", "self-approval", "a candidate author cannot create an eligible approval for this approval-only plan")
+            _check_service_fence(
+                ctx, _service_fence, current_plan,
+                json.loads(current_plan["candidate"]), current_plan["target"],
+                lease=lease, result=result,
+            )
             now = ctx.store.clock()
+            required = plan_record["required_approvals"] if approval_only else required_approvals(current_plan)
             existing = c.execute(
                 "SELECT * FROM approvals WHERE plan_id=? AND by_identity=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
                 (plan_id, principal_id, now),
@@ -136,7 +172,7 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
             if existing is not None:
                 if existing["review"] != review:
                     raise Failure("conflict", "approval-exists", "this principal already holds a live approval with a different review reference")
-                result.update({**approval_view(existing, now, True), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+                result.update({**approval_view(existing, now, True), "required": required, "identity_kind": "trusted-principal"})
             else:
                 record = Approval(plan_id, current_plan["candidate_id"], principal_id, review, now, now + expires_in)
                 c.execute(
@@ -146,7 +182,7 @@ def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner
                 row = c.execute("SELECT * FROM approvals WHERE id=?", (record.id,)).fetchone()
                 if row["identity_kind"] != "trusted-principal":
                     raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
-                result.update({**approval_view(row, now, False), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+                result.update({**approval_view(row, now, False), "required": required, "identity_kind": "trusted-principal"})
             ctx.store.check(c, lease)
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", str(exc)) from exc
@@ -795,7 +831,7 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
 
 
 def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected=False,
-            *, _release_permit=None):
+            *, _release_permit=None, _service_fence=None):
     """Put a landed release back on a release ref that `authority discard` set aside.
 
     Only for a promotion already journalled as landed whose commit is kept at
@@ -847,6 +883,11 @@ def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
             raise Failure("stale", "stale-source", "; ".join(reasons) + "; nothing was written", result)
         with ctx.store.transaction() as tx:
             ctx.store.check(tx, lease)
+        # A composed service release may bind this restore to its original
+        # accepted candidate and authority fence. Keep this check under the
+        # same target lease and immediately before the ref transaction.
+        _check_service_fence(ctx, _service_fence, plan_row, candidate, target, lease=lease,
+                             result=result)
         applied, detail = gitops.ref_transaction(Path(repository), verify, [(target, new, old)], f"starlings: restore {plan_id} {receipt_id}", hooks=hooks)
         if not applied:
             raise Failure("stale", "stale", f"the ref transaction was refused ({detail or 'verify failed'}); nothing was written", result)
