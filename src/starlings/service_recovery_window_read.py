@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 
 from . import gitops, release_windows
@@ -78,8 +79,11 @@ def fence(service, request):
             return _failure("parked_conflict")
 
     frozen = release_windows.frozen_inputs(service.context.store, window_id)
-    if frozen is not None and frozen.get("frozen") is not True:
-        return _failure("parked_conflict")
+    if frozen is not None:
+        frozen_at = frozen.get("frozen")
+        if (type(frozen_at) not in (int, float) or not math.isfinite(frozen_at)
+                or frozen_at <= 0):
+            return _failure("parked_conflict")
     input_digest = None if frozen is None else frozen.get("digest")
     if frozen is not None:
         try:

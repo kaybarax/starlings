@@ -8,6 +8,7 @@ handles and client idempotency are managed here; domain effects stay in owners.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import base64
 import contextvars
 from importlib.resources import files
 import json
@@ -717,8 +718,14 @@ class AuthorityService:
             base = candidate.get("base")
             commit = candidate.get("commit")
             authority_refs = inputs.get("refs", {}).get("authority")
-            if (authority_refs != {target: base} or local_head != commit
-                    or gitops.ref_value(self.authority, target) != commit
+            if authority_refs != {target: base}:
+                return None
+            if output.no_op:
+                return self._classify_trunk_noop_window(
+                    window, inputs, plan_row, model, candidate, trunk_inputs, output,
+                    policy, promotions, local_head, input_digest, evidence_ref,
+                )
+            if (local_head != commit or gitops.ref_value(self.authority, target) != commit
                     or len(promotions) != 1):
                 return None
             landed = promotions[0]
@@ -825,6 +832,134 @@ class AuthorityService:
                 "inputDigest": input_digest, "evidenceRef": evidence_ref,
                 **({"providerJournalId": journal["id"], "upstreamHead": commit}
                    if policy["authority"]["mode"] == "mirror" else {}),
+            }
+        except Exception:
+            return None
+
+    def _classify_trunk_noop_window(self, window, inputs, plan_row, model, candidate,
+                                    trunk_inputs, output, policy, promotions, local_head,
+                                    input_digest, evidence_ref):
+        """Require the exact completed release artifact and its configured gate proof."""
+        try:
+            from . import service_artifacts
+            if (promotions or not output.no_op or candidate.get("commit") != candidate.get("base")
+                    or local_head != candidate.get("base")
+                    or gitops.ref_value(self.authority, window["target"]) != candidate.get("base")):
+                return None
+            branch = window["target"].removeprefix("refs/heads/")
+            if policy["authority"]["mode"] == "mirror":
+                if (inputs.get("mode") != "publish"
+                        or inputs.get("refs", {}).get("upstream") != {branch: candidate.get("base")}
+                        or upstream.heads(self.context.root, policy) != {branch: candidate.get("base")}):
+                    return None
+            elif policy["authority"]["mode"] == "local-bare":
+                if (inputs.get("mode") != "promote"
+                        or inputs.get("refs", {}).get("upstream") != {}):
+                    return None
+            else:
+                return None
+
+            # The durable service operation is the correlation edge from its
+            # frozen window to the complete owner result and gate evidence.
+            operation = self.context.store.connection.execute(
+                "SELECT method,request_json,state,terminal_json FROM operations WHERE id=?",
+                (window["operation_id"],),
+            ).fetchone()
+            if (operation is None or operation["method"] != "release.execute"
+                    or operation["state"] != "succeeded" or not operation["terminal_json"]):
+                return None
+            request = json.loads(operation["request_json"])
+            request_args = request.get("arguments")
+            terminal = json.loads(operation["terminal_json"])
+            data = terminal.get("data") if type(terminal) is dict else None
+            artifact_ref = data.get("resultArtifact") if type(data) is dict else None
+            if (terminal.get("ok") is not True or type(request_args) is not dict
+                    or request_args.get("trunkBatch") != plan_row["batch"]
+                    or request_args.get("releaseMode", "promote") != inputs.get("mode")
+                    or type(artifact_ref) is not dict or data.get("state") != "no-op"
+                    or data.get("batch") != plan_row["batch"]
+                    or data.get("planId") != plan_row["id"]
+                    or data.get("releaseWindowId") != window["id"]
+                    or data.get("inputDigest") != input_digest):
+                return None
+            cursor = None
+            content = bytearray()
+            while True:
+                page = service_artifacts.read_service_result_page(
+                    self, artifact_ref, resource_id=window["operation_id"],
+                    kind="release.result", cursor=cursor,
+                )
+                if page.offset != len(content):
+                    return None
+                content.extend(base64.b64decode(page.content_base64, validate=True))
+                cursor = page.next_cursor
+                if cursor is None:
+                    break
+            reference = page.reference
+            if (len(content) != reference.byte_length
+                    or hashlib.sha256(content).hexdigest() != reference.digest):
+                return None
+            envelope = json.loads(content)
+            payload = envelope.get("payload") if type(envelope) is dict else None
+            result = payload.get("result") if type(payload) is dict else None
+            release_inputs = result.get("release_inputs") if type(result) is dict else None
+            if (type(payload) is not dict or payload.get("schema") != "starlings.release-result.v1"
+                    or payload.get("operationId") != window["operation_id"]
+                    or payload.get("method") != "release.execute" or payload.get("status") != "ok"
+                    or payload.get("error") is not None or payload.get("ownerError") is not None
+                    or type(result) is not dict or result.get("state") != "no-op"
+                    or result.get("no_op") is not True or result.get("written") is not False
+                    or result.get("promotion") is not None
+                    or result.get("batch") != plan_row["batch"]
+                    or result.get("plan_id") != plan_row["id"]
+                    or result.get("commit") != candidate.get("base")
+                    or type(release_inputs) is not dict
+                    or release_inputs.get("digest") != input_digest
+                    or release_inputs.get("candidate_id") != output.id
+                    or release_inputs.get("plan_id") != plan_row["id"]
+                    or result.get("release_window", {}).get("id") != window["id"]):
+                return None
+
+            gate = None
+            receipt_id = result.get("receipt_id")
+            if type(receipt_id) is str and receipt_id:
+                status, checked = promotion.assess(self.context, receipt_id, target=window["target"])
+                if (status != "valid" or checked.get("plan_id") != plan_row["id"]
+                        or checked.get("candidate_id") != candidate.get("id")
+                        or checked.get("target") != window["target"]
+                        or checked.get("base") != candidate.get("base")
+                        or checked.get("policy_digest") != inputs["policy"]["digest"]
+                        or checked.get("outcome") != "passed"):
+                    return None
+                gate = {"kind": "ci-receipt", "receiptId": receipt_id}
+            else:
+                # Approval-only no-ops reconcile only when a canonical
+                # authorization record already binds this precise frozen
+                # candidate and selected live approvals. Merely having live
+                # approval rows is not an operation-correlated authorization.
+                auth_rows = self.context.store.connection.execute(
+                    "SELECT * FROM approval_authorizations WHERE plan_id=? AND candidate_id=? "
+                    "AND target=? AND base=? AND commit_sha=? AND policy_digest=? ORDER BY created",
+                    (plan_row["id"], candidate["id"], window["target"], candidate["base"],
+                     candidate["commit"], inputs["policy"]["digest"]),
+                ).fetchall()
+                if len(auth_rows) != 1:
+                    return None
+                auth = auth_rows[0]
+                from .contracts import ApprovalAuthorization
+                stored_auth = json.loads(auth["record"])
+                typed_auth = ApprovalAuthorization.from_dict(stored_auth)
+                if (stored_auth != typed_auth.to_dict()
+                        or auth["id"] != typed_auth.id
+                        or json.loads(auth["approvals"]) != [item[0] for item in typed_auth.approvals]
+                        or result.get("approvals", {}).get("eligible") != [item[0] for item in typed_auth.approvals]):
+                    return None
+                gate = {"kind": "approval-authorization", "authorizationId": auth["id"]}
+            return {
+                "resolution": "landed", "basis": "same-operation-trunk-noop-and-gate-proof",
+                "target": window["target"], "observed": candidate["base"], "noOp": True,
+                "trunkCandidateId": output.id, "inputDigest": input_digest,
+                "evidenceRef": evidence_ref, "gateProof": gate,
             }
         except Exception:
             return None
