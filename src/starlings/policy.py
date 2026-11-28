@@ -110,8 +110,10 @@ def validate(data):
     table(data["gates"], "gates", ("task", "staging", "release"))
     for name, gate in data["gates"].items():
         path = f"gates.{name}"
-        table(gate, path, ("scope",), ("executor", "environment", "checks", "approvals", "mode") if name == "staging" else ("executor", "environment", "checks", "approvals"))
+        table(gate, path, ("scope",), ("executor", "environment", "checks", "approvals", "mode", "test_weakening_authority") if name == "staging" else ("executor", "environment", "checks", "approvals", "test_weakening_authority"))
         choice(gate["scope"], path + ".scope", ("none", "affected", "full"))
+        if "test_weakening_authority" in gate:
+            choice(gate["test_weakening_authority"], path + ".test_weakening_authority", ("approver-role", "uid-0"))
         if "approvals" in gate:
             require(type(gate["approvals"]) is int and 0 <= gate["approvals"] <= 16, path + ".approvals", "expected an integer between 0 and 16, not a boolean")
         if name == "staging":

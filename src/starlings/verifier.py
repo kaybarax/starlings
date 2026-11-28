@@ -11,6 +11,7 @@ from . import gitops, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
 from .contracts import ApprovalPlan, LANE_REF, Candidate, Evidence, Plan, Receipt
+from .weakening import TestWeakeningApproval, TestWeakeningComparison
 from . import check_adapter, provenance
 from .policy import PolicyError, parse, validate_port_binding
 from .state import private_dir
@@ -705,12 +706,38 @@ def plan(ctx, batch, gate, candidate_id=None):
                 "port_comparison": port_comparison,
             },
         )
+    weakening_record = None
+    if policy.get("port") is not None and port_comparison.get("status") in ("compared", "incomplete"):
+        authors = ()
+        visible_decrease = port_comparison.get("status") == "compared" and any(
+            item.get("direction") == "decrease" for item in port_comparison.get("changes", [])
+        )
+        if visible_decrease:
+            authors = approval_authors(ctx, b, gate, candidate, frozen)
+        weakening_record = TestWeakeningComparison.from_port(
+            candidate.to_dict(), trusted["digest"], protected_binding_fingerprint,
+            port_comparison, authors,
+        )
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
     record = Plan(candidate.id, trusted["digest"], gate, tuple(checks), executor, config["environment"], selection, request_digest(inputs))
     with ctx.store.transaction() as tx:
         repeated = tx.execute("SELECT 1 FROM plans WHERE id = ?", (record.id,)).fetchone() is not None
         if not repeated:
             tx.execute("INSERT INTO plans(id, batch, gate, candidate_id, candidate, record, policy, authority, target, changed, unmapped, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (record.id, batch, gate, candidate.id, json.dumps(candidate.to_dict(), sort_keys=True), json.dumps(record.to_dict(), sort_keys=True), json.dumps(policy, sort_keys=True), b["authority"], candidate.target, json.dumps(changed), json.dumps({"paths": unmapped, "checks": unmapped_checks}), ctx.store.clock()))
+        if weakening_record is not None:
+            comparison_json = json.dumps(weakening_record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+            existing = tx.execute("SELECT record FROM test_weakening_comparisons WHERE id=?", (weakening_record.id,)).fetchone()
+            if existing is not None and existing["record"] != comparison_json:
+                raise Failure("invalid", "invalid", "stored weakening comparison content does not match its content ID")
+            tx.execute(
+                "INSERT OR IGNORE INTO test_weakening_comparisons(id,candidate_id,policy_digest,binding_fingerprint,status,record,created) VALUES (?,?,?,?,?,?,?)",
+                (weakening_record.id, weakening_record.candidate_id, weakening_record.policy_digest,
+                 weakening_record.binding_fingerprint, weakening_record.comparison["status"], comparison_json, ctx.store.clock()),
+            )
+            bound = tx.execute("SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (record.id,)).fetchone()
+            if bound is not None and bound["comparison_id"] != weakening_record.id:
+                raise Failure("stale", "comparison-changed", "the deterministic comparison changed for an existing plan; plan was not rebound")
+            tx.execute("INSERT OR IGNORE INTO plan_weakening_comparisons(plan_id,comparison_id) VALUES (?,?)", (record.id, weakening_record.id))
     weakening_detection = "unsupported" if policy.get("port") is None else port_comparison["status"]
     return "ok", {"plan_id": record.id, "plan": record.to_dict(), "batch": batch, "gate": gate, "candidate": candidate.to_dict(), "candidate_ref": ref, "target": candidate.target, "selection": selection, "checks": checks, "changed": changed, "unmapped_paths": unmapped, "unmapped_checks": unmapped_checks, "policy_digest": trusted["digest"], "protected_binding_fingerprint": protected_binding_fingerprint, "weakening_detection": weakening_detection, "port_comparison": port_comparison, "repeated": repeated, **frozen, **({"note": f"release candidate retained at {ref} in the coordinator mirror only; {candidate.target} in the authority was not written"} if gate == "release" else {})}
 
@@ -720,6 +747,98 @@ def normalize_target(value):
         return None
     check_text(value, "--target")
     return value if value.startswith("refs/") else "refs/heads/" + value
+
+
+def stored_weakening_comparison(connection, plan_id):
+    link = connection.execute(
+        "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (plan_id,),
+    ).fetchone()
+    if link is None:
+        return None
+    row = connection.execute(
+        "SELECT * FROM test_weakening_comparisons WHERE id=?", (link["comparison_id"],),
+    ).fetchone()
+    if row is None:
+        raise Failure("invalid", "invalid", "plan references a missing weakening comparison")
+    try:
+        value = json.loads(row["record"])
+        record = TestWeakeningComparison.from_dict(value)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise Failure("invalid", "invalid", "stored weakening comparison record is malformed") from exc
+    canonical = json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if (
+        record.id != row["id"] or canonical != row["record"]
+        or record.candidate_id != row["candidate_id"]
+        or record.policy_digest != row["policy_digest"]
+        or record.binding_fingerprint != row["binding_fingerprint"]
+        or record.comparison["status"] != row["status"]
+    ):
+        raise Failure("invalid", "invalid", "stored weakening comparison fields do not match its content ID")
+    return record
+
+
+def live_weakening_approvals(connection, record, now):
+    rows = connection.execute(
+        "SELECT * FROM test_weakening_approvals WHERE comparison_id=? AND candidate_id=? "
+        "AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+        (record.id, record.candidate_id, now),
+    ).fetchall()
+    eligible, principals = [], set(record.authors)
+    for row in rows:
+        try:
+            grant = TestWeakeningApproval.from_dict(json.loads(row["record"]))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise Failure("invalid", "invalid", "stored weakening approval record is malformed") from exc
+        canonical = json.dumps(grant.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        if (
+            grant.id != row["id"] or canonical != row["record"]
+            or grant.comparison_id != row["comparison_id"] or grant.candidate_id != row["candidate_id"]
+            or grant.principal_id != row["principal_id"] or grant.review != row["review"]
+            or grant.granted_at != int(row["granted_at"]) or grant.expires_at != int(row["expires_at"])
+        ):
+            raise Failure("invalid", "invalid", "stored weakening approval fields do not match its content ID")
+        if grant.principal_id not in principals:
+            eligible.append(row)
+            principals.add(grant.principal_id)
+    return eligible
+
+
+def test_weakening_eligibility(ctx, plan_row, now=None):
+    """Return fresh-use eligibility for this plan's exact comparison."""
+    policy = json.loads(plan_row["policy"])
+    # Legacy schema-1/opaque bindings retain ordinary check behavior, while
+    # their weakening-detection result remains explicitly unsupported.
+    if policy.get("port") is None:
+        return True, {"status": "unsupported", "required": False, "eligible": []}
+    record = stored_weakening_comparison(ctx.store.connection, plan_row["id"])
+    if record is None:
+        return False, {"status": "missing", "required": True, "eligible": []}
+    candidate = json.loads(plan_row["candidate"])
+    expected_binding = check_adapter.binding_fingerprint(policy.get("port"))
+    if (
+        record.candidate_id != candidate.get("id")
+        or record.base != candidate.get("base")
+        or record.head != candidate.get("commit")
+        or record.policy_digest != json.loads(plan_row["record"])["policy_digest"]
+        or record.binding_fingerprint != expected_binding
+    ):
+        raise Failure("invalid", "invalid", "stored weakening comparison does not match its trusted plan bindings")
+    if not record.complete:
+        return False, {"status": "incomplete", "comparison_id": record.id, "required": True, "eligible": []}
+    if not record.decreases:
+        return True, {"status": "compared", "comparison_id": record.id, "required": False, "eligible": []}
+    try:
+        record.require_approvable()
+    except ValueError as exc:
+        return False, {"status": "unattributed", "comparison_id": record.id, "required": True, "eligible": [], "reason": str(exc)}
+    eligible = live_weakening_approvals(ctx.store.connection, record, ctx.store.clock() if now is None else now)
+    return bool(eligible), {
+        "status": "approved" if eligible else "approval-required",
+        "comparison_id": record.id,
+        "required": 1,
+        "eligible": [row["id"] for row in eligible],
+        "excluded_authors": list(record.authors),
+    }
 
 
 def file_digest(path):
@@ -887,9 +1006,12 @@ def assess(ctx, receipt_id, target=None, *, historical=False):
     head = gitops.resolve(repository, record.target)
     if head != record.base:
         stale_reasons.append(f"{record.target} in the {'coordinator mirror' if LANE_REF.fullmatch(record.target) else 'authority'} is {head}, not the receipt base {record.base}")
+    weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row)
+    if not weakening_ok:
+        stale_reasons.append("test-weakening authorization is no longer eligible for a fresh use: " + weakening["status"])
     status = "invalid" if invalid_reasons else "failed" if record.outcome != "passed" else "stale" if stale_reasons else "valid"
     reasons = invalid_reasons + stale_reasons + (["receipt records a failed outcome"] if record.outcome != "passed" else [])
-    return status, {"receipt_id": receipt_id, "status": status, "outcome": record.outcome, "reasons": reasons, "plan_id": record.plan_id, "run_id": row["run_id"], "candidate_id": record.candidate_id, "target": record.target, "expected_target": expected, "base": record.base, "authority_head": head, "policy_digest": record.policy_digest, "trusted_digest": trusted["digest"] if trusted else None, "verifier": record.verifier, "current_fingerprint": current_fingerprint, "authorizes": status == "valid", "consumed_approvals": [{**item, "live": item not in dead} for item in consumed], "receipt": record.to_dict()}
+    return status, {"receipt_id": receipt_id, "status": status, "outcome": record.outcome, "reasons": reasons, "plan_id": record.plan_id, "run_id": row["run_id"], "candidate_id": record.candidate_id, "target": record.target, "expected_target": expected, "base": record.base, "authority_head": head, "policy_digest": record.policy_digest, "trusted_digest": trusted["digest"] if trusted else None, "verifier": record.verifier, "current_fingerprint": current_fingerprint, "authorizes": status == "valid", "consumed_approvals": [{**item, "live": item not in dead} for item in consumed], "test_weakening": weakening, "receipt": record.to_dict()}
 
 
 def check(ctx, receipt_id, target=None):

@@ -78,6 +78,7 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(rows["delegation.mint"], "coordinator")
         self.assertEqual(rows["delegation.revoke"], "grantor-or-uid-0")
         self.assertEqual(rows["test_weakening.approve"], "distinct_approver_role")
+        self.assertEqual(rows["test_weakening.revoke"], "distinct_approver_role")
         self.assertEqual(rows["contract_break.approve"], "distinct_approver_role")
         self.assertEqual(rows["intake.garbage_collect"], "service_policy")
         self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("delegation.mint")]["requestSchema"], "delegationMint")

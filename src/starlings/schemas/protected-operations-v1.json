@@ -298,7 +298,13 @@
       "method": "test_weakening.approve",
       "authority": "distinct_approver_role",
       "rationale": "Tier A ST-D27 requires audited approver distinct from every author; policy may raise to uid 0.",
-      "requestSchema": "independentApproval"
+      "requestSchema": "testWeakeningApproval"
+    },
+    {
+      "method": "test_weakening.revoke",
+      "authority": "distinct_approver_role",
+      "rationale": "Revocation is audited and bound to the exact weakening grant and target fence.",
+      "requestSchema": "testWeakeningRevocation"
     }
   ],
   "modeRules": {

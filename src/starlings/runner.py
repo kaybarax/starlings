@@ -18,7 +18,7 @@ from .batches import Failure, default_owner, invalid
 from .contracts import Evidence, Receipt
 from .state import private_dir
 from .store import LeaseHeld, LeaseLost, request_digest
-from .verifier import assess, current_trust, file_digest
+from .verifier import assess, current_trust, file_digest, test_weakening_eligibility
 
 GRACE = 2.0
 POLL = 0.05
@@ -574,6 +574,15 @@ def run(ctx, plan_id, force_fresh=False, timeout=None, owner=None, interrupt=Non
     trusted = current_trust(c, plan_row["authority"])
     if trusted is None or trusted["digest"] != record["policy_digest"]:
         raise Failure("stale", "stale-plan", f"plan {plan_id} was made under policy {record['policy_digest']}, which is no longer the trusted policy; plan again")
+    weakening_ok, weakening = test_weakening_eligibility(ctx, plan_row)
+    if not weakening_ok:
+        if weakening["status"] == "incomplete":
+            message = "the configured check-port comparison is incomplete; visible decreases cannot authorize a passing run"
+        elif weakening["status"] == "unattributed":
+            message = "canonical author attribution is unavailable for the detected test decrease; no weakening approval can authorize it"
+        else:
+            message = "the exact detected test decrease needs one live independent test-weakening approval before checks can run"
+        raise Failure("blocked", "test-weakening-approval", message, {"plan_id": plan_id, "test_weakening": weakening})
     if not signer.present(ctx.root):
         raise Failure("blocked", "no-signer", "no verifier signer in the state directory; run starlings signer init before running")
     try:

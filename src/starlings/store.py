@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -208,6 +208,32 @@ CREATE TABLE IF NOT EXISTS approval_authorizations(
 CREATE TRIGGER approval_authorizations_no_update BEFORE UPDATE ON approval_authorizations BEGIN SELECT RAISE(ABORT, 'approval authorizations are immutable'); END;
 CREATE TRIGGER approval_authorizations_no_delete BEFORE DELETE ON approval_authorizations BEGIN SELECT RAISE(ABORT, 'approval authorizations are immutable'); END;
 """
+SCHEMA_V15 = SCHEMA
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS test_weakening_comparisons(
+    id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, policy_digest TEXT NOT NULL,
+    binding_fingerprint TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('compared', 'incomplete')),
+    record TEXT NOT NULL, created REAL NOT NULL);
+CREATE TRIGGER test_weakening_comparisons_no_update BEFORE UPDATE ON test_weakening_comparisons BEGIN SELECT RAISE(ABORT, 'weakening comparisons are immutable'); END;
+CREATE TRIGGER test_weakening_comparisons_no_delete BEFORE DELETE ON test_weakening_comparisons BEGIN SELECT RAISE(ABORT, 'weakening comparisons are immutable'); END;
+CREATE TABLE IF NOT EXISTS plan_weakening_comparisons(
+    plan_id TEXT PRIMARY KEY REFERENCES plans(id), comparison_id TEXT NOT NULL REFERENCES test_weakening_comparisons(id));
+CREATE TRIGGER plan_weakening_comparisons_no_update BEFORE UPDATE ON plan_weakening_comparisons BEGIN SELECT RAISE(ABORT, 'plan comparison bindings are immutable'); END;
+CREATE TRIGGER plan_weakening_comparisons_no_delete BEFORE DELETE ON plan_weakening_comparisons BEGIN SELECT RAISE(ABORT, 'plan comparison bindings are immutable'); END;
+CREATE TABLE IF NOT EXISTS test_weakening_approvals(
+    id TEXT PRIMARY KEY, comparison_id TEXT NOT NULL REFERENCES test_weakening_comparisons(id), candidate_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL, review TEXT, identity_kind TEXT NOT NULL CHECK(identity_kind IN ('trusted-principal', 'legacy-label')),
+    granted_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS test_weakening_authorizations(
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id), comparison_id TEXT NOT NULL REFERENCES test_weakening_comparisons(id),
+    candidate_id TEXT NOT NULL, policy_digest TEXT NOT NULL, intent_at REAL NOT NULL, record TEXT NOT NULL, created REAL NOT NULL);
+CREATE TRIGGER test_weakening_authorizations_no_update BEFORE UPDATE ON test_weakening_authorizations BEGIN SELECT RAISE(ABORT, 'weakening authorizations are immutable'); END;
+CREATE TRIGGER test_weakening_authorizations_no_delete BEFORE DELETE ON test_weakening_authorizations BEGIN SELECT RAISE(ABORT, 'weakening authorizations are immutable'); END;
+CREATE TABLE IF NOT EXISTS promotion_test_weakening_authorizations(
+    promotion_id TEXT PRIMARY KEY REFERENCES promotions(id), authorization_id TEXT NOT NULL REFERENCES test_weakening_authorizations(id));
+CREATE TRIGGER promotion_test_weakening_authorizations_no_update BEFORE UPDATE ON promotion_test_weakening_authorizations BEGIN SELECT RAISE(ABORT, 'promotion weakening proofs are immutable'); END;
+CREATE TRIGGER promotion_test_weakening_authorizations_no_delete BEFORE DELETE ON promotion_test_weakening_authorizations BEGIN SELECT RAISE(ABORT, 'promotion weakening proofs are immutable'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
@@ -216,6 +242,7 @@ SCHEMA_TABLES_V11 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA
 SCHEMA_TABLES_V12 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V12))
 SCHEMA_TABLES_V13 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V13))
 SCHEMA_TABLES_V14 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V14))
+SCHEMA_TABLES_V15 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V15))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -231,8 +258,9 @@ MIGRATION_NAMES = {
     12: "park-unexplained-provenance-heads",
     13: "add-reviewed-provenance-park-resolutions",
     14: "add-approval-only-authorization-proofs",
+    15: "add-test-weakening-authorization",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-15"
+INITIAL_SCHEMA_NAME = "initialize-schema-16"
 
 
 class LeaseHeld(RuntimeError):
@@ -314,7 +342,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -378,6 +406,17 @@ def _validate_current_table_shape(connection, version):
         allowed_triggers.update({
             "approval_authorizations_no_update": "create trigger approval_authorizations_no_update before update on approval_authorizations begin select raise(abort, 'approval authorizations are immutable'); end",
             "approval_authorizations_no_delete": "create trigger approval_authorizations_no_delete before delete on approval_authorizations begin select raise(abort, 'approval authorizations are immutable'); end",
+        })
+    if version >= 16:
+        allowed_triggers.update({
+            "test_weakening_comparisons_no_update": "create trigger test_weakening_comparisons_no_update before update on test_weakening_comparisons begin select raise(abort, 'weakening comparisons are immutable'); end",
+            "test_weakening_comparisons_no_delete": "create trigger test_weakening_comparisons_no_delete before delete on test_weakening_comparisons begin select raise(abort, 'weakening comparisons are immutable'); end",
+            "plan_weakening_comparisons_no_update": "create trigger plan_weakening_comparisons_no_update before update on plan_weakening_comparisons begin select raise(abort, 'plan comparison bindings are immutable'); end",
+            "plan_weakening_comparisons_no_delete": "create trigger plan_weakening_comparisons_no_delete before delete on plan_weakening_comparisons begin select raise(abort, 'plan comparison bindings are immutable'); end",
+            "test_weakening_authorizations_no_update": "create trigger test_weakening_authorizations_no_update before update on test_weakening_authorizations begin select raise(abort, 'weakening authorizations are immutable'); end",
+            "test_weakening_authorizations_no_delete": "create trigger test_weakening_authorizations_no_delete before delete on test_weakening_authorizations begin select raise(abort, 'weakening authorizations are immutable'); end",
+            "promotion_test_weakening_authorizations_no_update": "create trigger promotion_test_weakening_authorizations_no_update before update on promotion_test_weakening_authorizations begin select raise(abort, 'promotion weakening proofs are immutable'); end",
+            "promotion_test_weakening_authorizations_no_delete": "create trigger promotion_test_weakening_authorizations_no_delete before delete on promotion_test_weakening_authorizations begin select raise(abort, 'promotion weakening proofs are immutable'); end",
         })
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
@@ -492,6 +531,21 @@ def _migration_step(connection, version, migration_start=None):
             )):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (15, ?)", (MIGRATION_NAMES[14],))
+    elif version == 15:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith((
+                "CREATE TABLE IF NOT EXISTS test_weakening_comparisons",
+                "CREATE TRIGGER test_weakening_comparisons_",
+                "CREATE TABLE IF NOT EXISTS plan_weakening_comparisons",
+                "CREATE TRIGGER plan_weakening_comparisons_",
+                "CREATE TABLE IF NOT EXISTS test_weakening_approvals",
+                "CREATE TABLE IF NOT EXISTS test_weakening_authorizations",
+                "CREATE TRIGGER test_weakening_authorizations_",
+                "CREATE TABLE IF NOT EXISTS promotion_test_weakening_authorizations",
+                "CREATE TRIGGER promotion_test_weakening_authorizations_",
+            )):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (16, ?)", (MIGRATION_NAMES[15],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -509,7 +563,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -526,6 +580,8 @@ def _validate_database(connection, allow_new=False):
             required.add("provenance_park_resolutions")
         if version >= 15:
             required.add("approval_authorizations")
+        if version >= 16:
+            required.update({"test_weakening_comparisons", "plan_weakening_comparisons", "test_weakening_approvals", "test_weakening_authorizations", "promotion_test_weakening_authorizations"})
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
@@ -623,7 +679,12 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 14
                 and entries[0]["name"] == "initialize-schema-14"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema15_init = (
+                versions == list(range(15, version + 1))
+                and entries[0]["version"] == 15
+                and entries[0]["name"] == "initialize-schema-15"
+            )
+            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -636,6 +697,7 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-12" if legacy_schema12_init and entry["version"] == 12
                     else "initialize-schema-13" if legacy_schema13_init and entry["version"] == 13
                     else "initialize-schema-14" if legacy_schema14_init and entry["version"] == 14
+                    else "initialize-schema-15" if legacy_schema15_init and entry["version"] == 15
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries

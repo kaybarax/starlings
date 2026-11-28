@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from starlings import check_adapter, runner, verifier
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 from test_verifier import VerifierCase, call, ok
 
@@ -159,6 +160,50 @@ class PortPlanIntegrationTests(VerifierCase):
         # Port analysis is additive and does not alter the existing Plan v2 ID.
         self.assertEqual(result["plan_id"], result["plan"]["id"])
         self.assertEqual(self.slot_leases(fixture), [])
+
+    def test_detected_decrease_blocks_run_until_trusted_independent_service_approval(self):
+        from test_verifier import parse, render
+
+        base_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "selected"}]}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [{"id": "all", "status": "not_selected"}]}]
+        policy = parse(self.port_policy())
+        policy["gates"]["staging"].update({"scope": "full", "checks": ["ledger"]})
+        fixture = self.make(render(policy), files={"checks/port.py": port_source(base_groups)})
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups)}, batch="b1")
+        plan_result = self.plan(fixture)
+        with fixture.context() as ctx:
+            linked = ctx.store.connection.execute(
+                "SELECT comparison_id FROM plan_weakening_comparisons WHERE plan_id=?", (plan_result["plan_id"],),
+            ).fetchone()
+            self.assertIsNotNone(linked)
+            record = ctx.store.connection.execute(
+                "SELECT record FROM test_weakening_comparisons WHERE id=?", (linked["comparison_id"],),
+            ).fetchone()
+            self.assertIsNotNone(record)
+            self.assertEqual(ctx.store.connection.execute(
+                "SELECT json_extract(record,'$.authors[0]') FROM test_weakening_comparisons WHERE id=?", (linked["comparison_id"],),
+            ).fetchone()[0], "worker-a")
+        blocked = self.run_plan(fixture, plan_result["plan_id"], expected="blocked")
+        self.assertEqual(blocked.code, "test-weakening-approval")
+        with fixture.context() as ctx:
+            mode = ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            })
+            actor = AuthorityContext(mode, "reviewer-independent", frozenset({"distinct_approver_role"}))
+            service = AuthorityService(ctx, actor, fixture.authority)
+            approval = service.call(Request(
+                "test_weakening.approve",
+                {"candidateId": plan_result["candidate"]["id"], "comparisonId": linked["comparison_id"], "reviewRef": "review:weakening"},
+                {"expectedRef": plan_result["target"], "expectedHead": plan_result["candidate"]["commit"]},
+                "weakening-approve-key-1",
+            ))
+            self.assertTrue(approval.ok, approval.error)
+            self.assertEqual(approval.data["principal_id"], "reviewer-independent")
+            self.assertEqual(approval.data["authorityResult"], "authorized_cooperative")
+        passed = self.run_plan(fixture, plan_result["plan_id"])
+        self.assertEqual(passed["outcome"], "passed")
 
     def test_plan_compares_exposed_count_from_independent_checkouts(self):
         counts = [{"id": "test_cases", "meaning": "discovered test cases", "lower_is_weaker": True}]
