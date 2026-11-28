@@ -303,6 +303,7 @@ class PublicReleaseCliTests(unittest.TestCase):
         self.assertEqual(code, batches.EXIT["blocked"], result)
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["error"]["code"], "untrusted-policy")
         self.assertTrue(mirror.authority.exists())
         self.assertEqual(mirror.head("dev", mirror.authority), mirror.head("dev"))
         self.assertEqual(self.operation(mirror)["state"], "failed")
