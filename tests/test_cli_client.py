@@ -654,6 +654,80 @@ class CliClientTests(unittest.TestCase):
                     cli_client.run(client, plan_id=second_plan["plan_id"], interrupt=interrupt)
         self.assertEqual(malformed.exception.code, "owner_result_unavailable")
 
+    def test_interrupted_run_rejects_coherent_wrong_artifact_resource(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from starlings.service import Response
+        from starlings import service_artifacts
+
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "plan", "b1") as client:
+            plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+
+        class WrongResourceInterruptedArtifact:
+            def __init__(self, delegate):
+                self.delegate = delegate
+                self.wrong_reference = None
+                self.artifact_data = None
+
+            def call(self, request):
+                return self.delegate.call(request)
+
+            def submit(self, request, *, interrupt=None):
+                response = self.delegate.submit(request, interrupt=interrupt)
+                original_reference = cli_client._plain(response.error.details["resultArtifact"])
+                status, data = original_reader(self.delegate, original_reference)
+                assert status == "failed"
+                payload = {"status": status, "data": data}
+                envelope = {
+                    "schema": original_reference["schema"],
+                    "profile": original_reference["profile"],
+                    "kind": original_reference["kind"],
+                    "resourceId": plan["plan_id"],
+                    "authorityScope": original_reference["authorityScope"],
+                    "payload": payload,
+                }
+                encoded = service_artifacts._canonical(envelope)
+                wrong_reference = {**original_reference, "resourceId": plan["plan_id"],
+                                   "digest": hashlib.sha256(encoded).hexdigest(),
+                                   "byteLength": len(encoded)}
+                self.wrong_reference = wrong_reference
+                self.artifact_data = (status, data)
+                details = dict(response.error.details)
+                details["resultArtifact"] = wrong_reference
+                handle = dict(response.operation_handle)
+                terminal = dict(handle["terminalOutcome"])
+                terminal_error = dict(terminal["error"])
+                terminal_error["details"] = details
+                terminal["error"] = terminal_error
+                handle["terminalOutcome"] = terminal
+                return Response(False, error=replace(response.error, details=details),
+                                operation_handle=handle)
+
+        interrupt = threading.Event()
+        interrupt.set()
+        original_reader = cli_client._read_result
+        with local_quality_client(args, "run", plan["plan_id"]) as client:
+            adapted = WrongResourceInterruptedArtifact(client)
+            def verified_resource_fault(port, reference):
+                if reference == adapted.wrong_reference:
+                    # Protocol fault injection: model a trusted reader
+                    # returning the canonical, digest-bound artifact whose
+                    # envelope names planId. The run body and request-bound
+                    # terminal error otherwise remain coherent.
+                    return adapted.artifact_data
+                return original_reader(port, reference)
+
+            try:
+                with patch("starlings.cli_client._read_result", side_effect=verified_resource_fault):
+                    cli_client.run(adapted, plan_id=plan["plan_id"], interrupt=interrupt)
+            except batches.Failure as failure:
+                caught = failure
+            else:
+                self.fail("coherent wrong-resource interrupted result was accepted")
+        self.assertEqual(caught.status, "parked")
+        self.assertEqual(caught.code, "owner_result_unavailable")
+
     def test_failed_run_and_failed_receipt_check_keep_legacy_exit_classes(self):
         failed = Fixture(policy=quality_policy(["python3", "-c", "raise SystemExit(7)"]))
         self.addCleanup(failed.close)

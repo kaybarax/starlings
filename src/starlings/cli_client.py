@@ -200,7 +200,8 @@ def _complete(client, response, *, request=None, failure_artifact=None):
                         if details.get("ownerCode") == "interrupted":
                             run_id = data.get("run_id")
                             owner_message = details.get("ownerMessage")
-                            if (response.error.code != "failed_check"
+                            if (reference.get("resourceId") != run_id
+                                    or response.error.code != "failed_check"
                                     or details.get("ownerStatus") != "failed"
                                     or details.get("outcome") != "interrupted"
                                     or details.get("runId") != run_id
