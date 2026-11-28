@@ -15,7 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
-from . import cli_client
+from . import cli_client, cli_release
 from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -327,6 +327,8 @@ def perform(args, json_output=False):
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
     if args.command in ("plan", "run", "cancel", "check"):
         return cli_client.perform(args)
+    if args.command == "release":
+        return cli_release.perform(args)
     if args.command == "inspect":
         return cli_inspection.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):

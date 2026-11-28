@@ -22,7 +22,7 @@ _EXPECTED_KEYS = {
     "provenanceDigest",
 }
 _ARGUMENT_KEYS = {
-    "releaseMode", "timeoutSeconds", "leaseSeconds", "approvalReview", "allowUnprotected",
+    "releaseMode", "timeoutSeconds", "leaseSeconds", "approvalReview", "allowUnprotected", "ownerLabel",
 }
 _MODES = {"dry-run", "promote", "publish"}
 
@@ -152,6 +152,10 @@ def validate(service, request, *, check_fence=True, require_key=False):
         return _failure("invalid_request")
     if "allowUnprotected" in args and type(args["allowUnprotected"]) is not bool:
         return _failure("invalid_request")
+    if "ownerLabel" in args and (
+            type(args["ownerLabel"]) is not str or not args["ownerLabel"].strip()
+            or len(args["ownerLabel"]) > 128):
+        return _failure("invalid_request")
     if not _valid_expected(request.expected):
         return _failure("invalid_request")
     if check_fence:
@@ -219,13 +223,14 @@ def _owner_error(exc):
     return Response(False, error=ApiError.create(code, resource_ref=details.get("journalId") or details.get("promotionId"), details=details))
 
 
-def _capture_result(service, active, status, result, error=None):
+def _capture_result(service, active, status, result, error=None, owner_error=None):
     from . import service_artifacts
     payload = {
         "schema": "starlings.release-result.v1", "operationId": active[1].operation_id,
         "method": METHOD, "status": status,
         "result": result,
         "error": error.to_dict() if error is not None else None,
+        "ownerError": owner_error,
     }
     try:
         return service_artifacts.capture_service_result(
@@ -258,6 +263,8 @@ def _projection(result, request, status, artifact):
     steps = result.get("steps")
     if type(steps) is list:
         value["completedSteps"] = [item for item in steps if type(item) is str][:16]
+    if type(request.arguments.get("ownerLabel")) is str:
+        value["ownerLabel"] = request.arguments["ownerLabel"]
     return value
 
 
@@ -302,7 +309,12 @@ def dispatch(service, request, authority_result):
         )
     except batches.Failure as exc:
         response = _owner_error(exc)
-        artifact = _capture_result(service, active, exc.status, exc.data, response.error)
+        owner_error = {"status": exc.status, "code": exc.code, "message": exc.message}
+        if exc.data is not None:
+            owner_error["data"] = exc.data
+        artifact = _capture_result(
+            service, active, exc.status, exc.data, response.error, owner_error,
+        )
         error = ApiError.create(
             response.error.code, resource_ref=artifact.resource_id,
             details={**dict(response.error.details or {}), "resultArtifact": artifact.to_dict()},
