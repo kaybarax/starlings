@@ -277,6 +277,38 @@ class TrunkCandidateFlowTests(unittest.TestCase):
             candidate_ref = f"refs/starlings/trunk-candidates/{inputs_id.split(':', 1)[1]}"
             self.assertIsNone(gitops.ref_value(mirror_path, candidate_ref))
 
+    def test_build_reconstructs_identical_candidate_after_ref_write_before_output_persistence(self):
+        ctx = self._context((("lane-a", self.tip_a), ("lane-b", self.tip_b)))
+        trunk_ref = "refs/heads/main"
+        trunk_before = gitops.resolve(self.mirror.upstream, trunk_ref)
+        with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
+            window, permit, _ = self._window(ctx)
+            inputs, _ = trunk_candidates.freeze_inputs(ctx, "trunk-batch", window["id"], release_permit=permit)
+            ctx.store.connection.execute(
+                "CREATE TEMP TRIGGER fail_candidate_output_insert BEFORE INSERT ON trunk_candidates "
+                "BEGIN SELECT RAISE(ABORT, 'injected candidate output persistence failure'); END"
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "injected candidate output persistence failure"):
+                trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            ctx.store.connection.execute("DROP TRIGGER fail_candidate_output_insert")
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidate_inputs WHERE id=?", (inputs.id,)).fetchone()[0], 1)
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidates WHERE inputs_id=?", (inputs.id,)).fetchone()[0], 0)
+            mirror_path = Path(ctx.store.connection.execute("SELECT mirror FROM batches WHERE name='trunk-batch'").fetchone()[0])
+            candidate_ref = f"refs/starlings/trunk-candidates/{inputs.id.split(':', 1)[1]}"
+            interrupted_commit = gitops.ref_value(mirror_path, candidate_ref)
+            self.assertIsNotNone(interrupted_commit)
+            interrupted_tree = gitops.tree_of(mirror_path, interrupted_commit)
+            interrupted_parents = gitops.parents_of(mirror_path, interrupted_commit)
+            rebuilt, replayed = trunk_candidates.build(ctx, inputs.id, release_permit=permit)
+            self.assertFalse(replayed)
+            rebuilt_core = json.loads(rebuilt.candidate_json)
+            self.assertEqual(rebuilt_core["commit"], interrupted_commit)
+            self.assertEqual(rebuilt_core["tree"], interrupted_tree)
+            self.assertEqual(tuple(rebuilt_core["parents"]), interrupted_parents)
+            self.assertEqual(gitops.ref_value(mirror_path, candidate_ref), interrupted_commit)
+            self.assertEqual(gitops.resolve(self.mirror.upstream, trunk_ref), trunk_before)
+            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM trunk_candidates WHERE inputs_id=?", (inputs.id,)).fetchone()[0], 1)
+
     def test_ci_plan_hashes_candidate_input_and_output_bindings(self):
         ctx = self._context((("lane-a", self.tip_a), ("lane-b", self.tip_b)))
         with audit.scope(ctx.store, method="release.execute", operation_id="trunk-release-op", correlation_id="trunk-release-corr"):
