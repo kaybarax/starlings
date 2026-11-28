@@ -45,6 +45,7 @@ def description(counts=(), port_version="1"):
 def port_source(groups, counts=(), behavior="normal"):
     return f'''#!/usr/bin/env python3
 import hashlib, json, pathlib, sys, time
+import subprocess
 args = sys.argv[1:]
 verb = args[0]
 def option(name): return args[args.index(name) + 1]
@@ -54,6 +55,7 @@ counts = {counts!r}
 groups = {groups!r}
 behavior = {behavior!r}
 if behavior == "timeout": time.sleep(10)
+if behavior == "no_remote" and subprocess.check_output(["git", "remote"], text=True).strip(): raise SystemExit(3)
 if verb == "describe":
     if behavior == "unsupported":
         print(json.dumps({{"schema":1,"kind":"check-port-description","status":"unsupported","candidate_fingerprint":candidate_fp,"binding_fingerprint":binding_fp,"reason":"inventory unavailable"}}))
@@ -148,6 +150,27 @@ class PortPlanIntegrationTests(VerifierCase):
         self.assertIn("step_selection_changed", {change["kind"] for change in comparison["changes"]})
         # Port analysis is additive and does not alter the existing Plan v2 ID.
         self.assertEqual(result["plan_id"], result["plan"]["id"])
+
+    def test_plan_compares_exposed_count_from_independent_checkouts(self):
+        counts = [{"id": "test_cases", "meaning": "discovered test cases", "lower_is_weaker": True}]
+        base_groups = [{"id": "unit", "status": "selected", "steps": [], "counts": {"test_cases": 12}}]
+        head_groups = [{"id": "unit", "status": "selected", "steps": [], "counts": {"test_cases": 8}}]
+        fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(base_groups, counts)})
+        self.ready(fixture)
+        self.stage(fixture, {"checks/port.py": port_source(head_groups, counts)})
+        result = self.plan(fixture)
+        comparison = result["port_comparison"]
+        self.assertEqual(comparison["status"], "compared")
+        decrease, = [change for change in comparison["changes"] if change["kind"] == "count_decreased"]
+        self.assertEqual((decrease["from"], decrease["to"], decrease["meaning"]), (12, 8, "discovered test cases"))
+
+    def test_port_processes_have_no_remote_to_protected_mirror(self):
+        groups = [{"id": "unit", "status": "selected", "steps": []}]
+        fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(groups, behavior="no_remote")})
+        self.ready(fixture)
+        self.stage(fixture, {"ledger.txt": "total = 1\n"})
+        result = self.plan(fixture)
+        self.assertEqual(result["port_comparison"]["status"], "compared")
 
     def test_opaque_binding_is_unsupported_without_execution(self):
         from test_verifier import parse, render, standard_policy
