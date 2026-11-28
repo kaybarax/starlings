@@ -514,6 +514,9 @@ class AuthorityService:
             )
             with self.context.store.transaction() as connection:
                 self.context.store.check(connection, lease)
+                validation = self._validate_baseline_request(request)
+                if validation is not None:
+                    return validation
                 previous = provenance.get_active_baseline(
                     self.context.store, str(self.authority), target_ref,
                 )
@@ -650,6 +653,15 @@ class AuthorityService:
             local = gitops.ref_value(self.authority, target_ref)
             if local != expected["expectedLocalObjectId"]:
                 return _failure("stale_candidate")
+            policy = self._history_policy(target_ref)
+            is_mirror = policy is not None and policy.get("authority", {}).get("mode") == "mirror"
+            if args["sourceDirection"] == "upstream" and not is_mirror:
+                return _failure("invalid_request")
+            if is_mirror:
+                branch = target_ref.removeprefix("refs/heads/")
+                fetched = gitops.ref_value(self.authority, f"refs/upstream/{branch}")
+                if fetched != expected["expectedOtherObjectId"]:
+                    return _failure("stale_candidate")
             if gitops.resolve(self.authority, args["acceptedHead"]) != args["acceptedHead"]:
                 return _failure("invalid_request")
             if gitops.resolve(self.authority, expected["expectedOtherObjectId"]) != expected["expectedOtherObjectId"]:
@@ -659,6 +671,20 @@ class AuthorityService:
         except (ValueError, OSError, gitops.GitError):
             return _failure("invalid_request")
         return None
+
+    def _history_policy(self, target_ref):
+        connection = self.context.store.connection
+        for row in connection.execute(
+            "SELECT policy, staging, release FROM batches WHERE authority=?", (str(self.authority),)
+        ):
+            if target_ref in {f"refs/heads/{row['staging']}", f"refs/heads/{row['release']}"}:
+                return json.loads(row["policy"])
+        trusted = verifier.current_trust(connection, str(self.authority))
+        if trusted is not None:
+            return verifier.trusted_policy(self.context, trusted["digest"])
+        from .policy import parse
+        source = (self.context.directory / "starlings.toml").read_bytes()
+        return parse(source.decode("utf-8"))
 
     def _accept_out_of_band(self, request, authority_result):
         validation = self._validate_out_of_band_request(request)
@@ -682,21 +708,16 @@ class AuthorityService:
                 if validation is not None:
                     return validation
                 park = provenance.active_park(self.context.store, str(self.authority), target_ref)
-                is_release = connection.execute(
-                    "SELECT 1 FROM batches WHERE authority=? AND ('refs/heads/' || release)=? LIMIT 1",
-                    (str(self.authority), target_ref),
-                ).fetchone() is not None
-                if not is_release:
-                    try:
-                        trusted = verifier.current_trust(connection, str(self.authority))
-                        if trusted is not None:
-                            policy = verifier.trusted_policy(self.context, trusted["digest"])
-                        else:
-                            from . import upstream
-                            policy = upstream.local_policy(self.context)
-                        is_release = target_ref == f"refs/heads/{policy['release']}"
-                    except Exception:
-                        return _failure("parked_conflict")
+                try:
+                    policy = self._history_policy(target_ref)
+                except Exception:
+                    return _failure("parked_conflict")
+                is_release = target_ref == f"refs/heads/{policy['release']}"
+                remote_freshness = (
+                    "retained_park_snapshot_only"
+                    if policy.get("authority", {}).get("mode") == "mirror"
+                    else "not_applicable_no_upstream"
+                )
                 try:
                     provenance.validate_park_predecessor(
                         self.context.store, self.authority, str(self.authority), park,
@@ -743,7 +764,7 @@ class AuthorityService:
         return Response(True, {
             "record": provenance.resolution_record_document(selected),
             "authorityResult": authority_result,
-            "remoteFreshness": "retained_park_snapshot_only",
+            "remoteFreshness": remote_freshness,
         })
 
     def _trust(self, request, authority_result):

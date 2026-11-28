@@ -222,7 +222,7 @@ def active_park(store, authority, target_ref):
         if len(resolution) > 1:
             raise ProvenanceError("provenance-corrupt", "stored park has multiple reviewed resolutions")
         if resolution:
-            _validate_park_resolution(park, dict(resolution[0]))
+            _validate_park_resolution(store, park, dict(resolution[0]))
         else:
             return park
     return None
@@ -253,7 +253,7 @@ def resolution_record_id(*, authority, target_ref, park, source_direction, revie
     ).id
 
 
-def _validate_park_resolution(park, record):
+def _validate_park_resolution(store, park, record):
     try:
         refs = json.loads(record["evidence_refs_json"])
         model = _resolution_model(record)
@@ -274,6 +274,45 @@ def _validate_park_resolution(park, record):
         for head in (record["predecessor_head"], record["accepted_head"]):
             if type(head) is not str or not _OID.fullmatch(head):
                 raise ValueError("reviewed park transition contains an invalid object ID")
+        operation = store.connection.execute(
+            "SELECT method, principal_id, service_mode, mode_generation FROM operations WHERE id=?",
+            (record["operation_id"],)
+        ).fetchone()
+        events = store.connection.execute(
+            "SELECT correlation_id, record FROM audit_events WHERE operation_id=? AND event='provenance-park-resolution'",
+            (record["operation_id"],),
+        ).fetchall()
+        if operation is None or operation["method"] != "history.accept_out_of_band" or len(events) != 1:
+            raise ValueError("reviewed resolution has no unique durable operation and audit event")
+        event = json.loads(events[0]["record"])
+        if type(event) is not dict:
+            raise ValueError("reviewed resolution audit event is not a JSON object")
+        expected_event = {
+            "method": "history.accept_out_of_band", "operationId": record["operation_id"],
+            "event": "provenance-park-resolution", "targetRef": park["target_ref"],
+            "parkId": park["park_id"], "resolutionRecordId": record["record_id"],
+            "predecessorHead": record["predecessor_head"], "acceptedHead": record["accepted_head"],
+            "sourceDirection": record["source_direction"], "reviewReason": record["review_reason"],
+            "evidenceRefs": refs, "outcome": "accepted",
+        }
+        expected_correlation = "corr_" + record["operation_id"][3:] if record["operation_id"].startswith("op_") else None
+        evaluations = event.get("authorityEvaluations")
+        if (any(event.get(key) != value for key, value in expected_event.items())
+                or expected_correlation is None
+                or events[0]["correlation_id"] != expected_correlation
+                or event.get("correlationId") != expected_correlation
+                or event.get("principalId") != operation["principal_id"]
+                or event.get("mode") != operation["service_mode"]
+                or event.get("modeGeneration") != operation["mode_generation"]
+                or type(evaluations) is not list or len(evaluations) != 1
+                or type(evaluations[0]) is not dict
+                or evaluations[0].get("rule") != "history.accept_out_of_band"
+                or evaluations[0].get("requiredAuthority") != "uid-0"
+                or evaluations[0].get("mode") != operation["service_mode"]
+                or (operation["service_mode"] == "cooperative"
+                    and (evaluations[0].get("result") != "not_enforced_cooperative"
+                         or evaluations[0].get("identitySource") != "cooperative-local-owner"))):
+            raise ValueError("reviewed resolution audit event does not match the immutable transition")
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ProvenanceError("provenance-corrupt", f"stored reviewed park resolution is malformed: {exc}") from exc
     return record
@@ -293,7 +332,7 @@ def external_transition_predecessor(store, authority, target_ref, commit):
     park_row = store.connection.execute("SELECT * FROM provenance_parks WHERE park_id=?", (record["park_id"],)).fetchone()
     if park_row is None:
         raise ProvenanceError("provenance-corrupt", "reviewed transition has no source park")
-    resolution = _validate_park_resolution(dict(park_row), record)
+    resolution = _validate_park_resolution(store, dict(park_row), record)
     return resolution["predecessor_head"]
 
 
@@ -319,7 +358,7 @@ def validate_park_predecessor(store, repository, authority, park, *, release=Fal
     with _park_predecessor_scope(store, park):
         if release:
             return verify_release_history(ctx, repository, authority, target_ref, park["expected_head"], required=True)
-        return verify_staged_history(store, repository, authority, target_ref, park["expected_head"], required=True)
+        return verify_staged_history(store, repository, authority, target_ref, park["expected_head"], required=True, ctx=ctx)
 
 
 def assert_unparked(store, authority, target_ref):
@@ -398,7 +437,7 @@ def create_park_resolution(store, *, authority, target_ref, park, source_directi
         "operation_id": operation_id, "created": store.clock(),
     }
     value["record_id"] = _resolution_model(value).id
-    _validate_park_resolution(park, value)
+    _validate_park_resolution(store, park, value)
     connection.execute(
         "INSERT INTO provenance_park_resolutions(record_id, park_id, authority, target_ref, expected_head, observed_head, "
         "baseline_record_id, baseline_version, predecessor_head, accepted_head, source_direction, review_reason, "
