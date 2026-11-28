@@ -303,6 +303,22 @@ class CliPromotionRecoveryTests(unittest.TestCase):
         })
         self.assertEqual(envelope["recoveryResult"], partial_result)
 
+    def test_public_cli_recover_preserves_scalar_owner_data(self):
+        fixture, _plan = self.fixture()
+        _service_config(fixture, roles=["policy_role", "coordinator"])
+        data = "owner scalar"
+        failure = batches.Failure("blocked", "recovery-owner-error", "original owner message", data)
+        failure.recovery_partial_result = {
+            "batch": "b1", "actions": [], "skipped": [], "parked": [],
+        }
+        with patch("starlings.service_recovery.promotion.recover", side_effect=failure):
+            code, envelope = self.cli_inline(fixture, "recover", "b1")
+        self.assertEqual(code, batches.EXIT["blocked"])
+        self.assertEqual(envelope["error"], {
+            "code": "recovery-owner-error", "message": "original owner message", "data": data,
+        })
+        self.assertNotIn("recoveryResult", envelope)
+
     def test_public_cli_recover_keeps_untyped_owner_exceptions_generic_and_parked(self):
         fixture, _plan = self.fixture()
         _service_config(fixture, roles=["policy_role", "coordinator"])
