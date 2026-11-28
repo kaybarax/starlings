@@ -19,15 +19,21 @@ batch. The CLI does not treat caller paths, owner labels, resource IDs, or
 principal names as proof of authority. The ClientPort handler performs no
 Store, SQL, Git, or owner calls.
 
-The current bootstrap uses the cooperative local process identity
-`cooperative-local-owner` and the `policy_role` role only. The protected
-operation matrix currently requires `staging` for ordinary promotion and
-`coordinator` for recovery. Those commands therefore return the versioned
-`policy_denied` service error unless a separately reviewed trusted startup
-role configuration is introduced. The CLI does not mint either role or
-reinterpret `--allow-unprotected` as a workaround. In cooperative mode an
-explicit `--allow-unprotected` remains the existing API's
-`not_enforced_cooperative` path; it is still recorded in the service audit.
+The cooperative bootstrap uses the fixed `cooperative-local-owner` identity.
+An explicit schema-1 config keeps the existing `policy_role` assignment.
+Schema 2 can carry an operator configured role set; the exact configured
+snapshot is audited before a mutation is served. A positively proven raw
+schema-6 legacy state can use the narrow migration bridge to the fixed
+`policy_role`, `coordinator`, and `staging` set. The bridge does not activate
+for pure reads, fresh stores, explicit schema-1 config, malformed state, or
+enforced mode. These role bootstrap paths are provisional in this candidate
+and remain pending independent review and root acceptance.
+
+Normal promotion requires the configured `staging` role and recovery requires
+`coordinator`, each through the existing authority matrix. The CLI does not
+mint roles from command arguments or reinterpret `--allow-unprotected` as a
+substitute. In cooperative mode an explicit `--allow-unprotected` remains the
+existing API's separately audited `not_enforced_cooperative` path.
 
 ## Fences and output
 
@@ -50,13 +56,14 @@ Service admission, fence, and API failures use the service error's stable
 version-1 code/message and carry a `serviceError.version` marker in `error.data`.
 They are not represented as legacy owner failures.
 
-The current recovery owner-failure artifact has a narrower error profile than
-the promotion artifact: it preserves the owner status, code, owner data, and
-full partial recovery result, but substitutes a service sentinel for the
-original owner message. In that case the CLI returns the versioned service
-error and includes the full recovery result plus an `ownerError` object with
-`messageAvailable: false`. It does not claim to reconstruct a legacy error
-message that was not captured by the service.
+Recovery owner-failure artifacts preserve the owner status, code, message, and
+optional data separately from the full partial recovery result. The CLI keeps
+`error.data` exactly as captured from the owner, including scalar or list
+values or omission. When the artifact also contains confirmed progress whose
+complete JSON value differs from the original owner data, schema-1 JSON
+includes it as an additive top-level
+`recoveryResult` sibling; partial actions are never merged into the original
+error data. Unknown owner exceptions remain generic parked service errors.
 
 Recovery cleanup never starts a guest runtime. Live workers and guest cleanup
 remain pending according to the recovery service's reported limitation.
