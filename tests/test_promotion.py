@@ -633,6 +633,10 @@ class MigrationTests(unittest.TestCase):
                     tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
                     self.assertTrue({"approvals", "promotions", "include_intents", "task_candidates", "run_processes", "receipts"} <= tables)
                     self.assertNotIn("tasks_v3", tables)
+                    self.assertEqual(
+                        [row[0] for row in c.execute("SELECT version FROM schema_migrations ORDER BY version")],
+                        list(range(version + 1, store.SCHEMA_VERSION + 1)),
+                    )
                     with self.assertRaises(sqlite3.IntegrityError):
                         c.execute("DELETE FROM tasks WHERE name = 'one'")
                 with store.Store(path) as reopened:
@@ -641,7 +645,7 @@ class MigrationTests(unittest.TestCase):
     def test_migrates_version_5_with_authority_journal(self):
         fixture, path = self.legacy(5)
         with store.Store(path) as migrated:
-            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], 6)
+            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertIn("authority_journal", {row[0] for row in migrated.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")})
         fixture.close()
 

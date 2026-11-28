@@ -1,0 +1,236 @@
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from starlings import migrations, store
+
+
+class StoreMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        os.chmod(self.root, 0o700)
+        self.path = self.root / "starlings.db"
+
+    def schema6(self):
+        connection = sqlite3.connect(self.path)
+        for statement in store.SCHEMA.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_version(version) VALUES (6)")
+        connection.execute("INSERT INTO batches VALUES ('b1', 'project', '/authority.git', '/mirror.git', 'staging', 'release', 'policy-digest', '{\"authority\":{}}', 'base', '', 1)")
+        connection.execute("INSERT INTO lanes(batch, name, position, tip) VALUES ('b1', 'ledger', 0, 'commit-a')")
+        connection.execute("INSERT INTO tasks(batch, name, lane, owner, seq, worktree, branch, state, head, review) VALUES ('b1', 'task-a', 'ledger', 'worker', 1, '/work', 'branch', 'included', 'commit-a', 'review-a')")
+        connection.execute("INSERT INTO trusted_policies(authority, digest, commit_sha, review, previous_digest, trusted_at) VALUES ('/authority.git', 'digest', 'commit-a', 'review', NULL, 1.5)")
+        connection.execute("INSERT INTO plans VALUES ('plan-a', 'b1', 'gate', 'candidate-a', '{\"id\":\"candidate-a\"}', '{\"plan\":1}', '{\"policy\":1}', '/authority.git', 'release', '[]', '[]', 1)")
+        connection.execute("INSERT INTO runs(id, plan_id, owner, state, started) VALUES ('run-a', 'plan-a', 'worker', 'completed', 1)")
+        connection.execute("INSERT INTO receipts VALUES ('receipt-a', 'run-a', 'plan-a', '/authority.git', 'passed', '{\"receipt\":1}', 'signature-bytes', 2)")
+        connection.execute("INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES ('journal-a', 'publish', 'pending', '{\"release\":\"abc\"}', 1, 2)")
+        connection.commit()
+        return connection
+
+    def test_populated_schema6_migrates_preserving_ids_and_serialized_records(self):
+        source = self.schema6()
+        source.close()
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 7)
+            self.assertEqual(tuple(connection.execute("SELECT id, details FROM authority_journal").fetchone()), ("journal-a", '{"release":"abc"}'))
+            self.assertEqual(tuple(connection.execute("SELECT authority, digest, commit_sha, review FROM trusted_policies").fetchone()), ("/authority.git", "digest", "commit-a", "review"))
+            self.assertEqual(tuple(connection.execute("SELECT batch, name, lane, head, review FROM tasks").fetchone()), ("b1", "task-a", "ledger", "commit-a", "review-a"))
+            self.assertEqual(tuple(connection.execute("SELECT id, run_id, plan_id, record, signature FROM receipts").fetchone()), ("receipt-a", "run-a", "plan-a", '{"receipt":1}', "signature-bytes"))
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with store.Store(self.path) as reopened:
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 7)
+        backups = list((self.root / "migration-backups").glob("*.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "migration-backups").stat().st_mode & 0o777, 0o700)
+        metadata = json.loads(Path(str(backups[0]) + ".json").read_text())
+        self.assertEqual(metadata["source_schema"], 6)
+        backup_connection = sqlite3.connect(backups[0])
+        self.assertEqual(metadata["source_logical_sha256"], migrations.logical_digest(backup_connection))
+        backup_connection.close()
+
+    def test_online_backup_includes_committed_wal_rows_and_preview_is_stable(self):
+        source = self.schema6()
+        source.execute("PRAGMA journal_mode = WAL")
+        source.execute("INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES ('wal-row', 'publish', 'pending', '{}', 3, 4)")
+        source.commit()
+        self.assertTrue(Path(str(self.path) + "-wal").exists())
+        before_preview = self.path.read_bytes()
+        preview = store.migration_preview(self.path)
+        self.assertEqual(preview, store.migration_preview(self.path))
+        self.assertEqual(self.path.read_bytes(), before_preview)
+        self.assertEqual(preview["steps"], [6])
+        self.assertNotEqual(preview["input_digest"], preview["output_digest"])
+        with store.Store(self.path):
+            pass
+        backup = sqlite3.connect(next((self.root / "migration-backups").glob("*.sqlite3")))
+        self.assertEqual(backup.execute("SELECT details FROM authority_journal WHERE id = 'wal-row'").fetchone()[0], "{}")
+        restored = sqlite3.connect(self.root / "restored.db")
+        backup.backup(restored)
+        self.assertEqual(restored.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(restored.execute("SELECT id FROM authority_journal WHERE id = 'wal-row'").fetchone()[0], "wal-row")
+        restored.close()
+        backup.close()
+        source.close()
+
+    def test_interrupted_step_rolls_back_and_reopen_resumes(self):
+        self.schema6().close()
+
+        def interrupt(point, step):
+            if step["from_version"] == 6:
+                raise KeyboardInterrupt("injected interruption")
+
+        with self.assertRaises(KeyboardInterrupt):
+            store.Store(self.path, _migration_hook=interrupt)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 6)
+        self.assertNotIn("schema_migrations", {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")})
+        raw.close()
+        with store.Store(self.path) as migrated:
+            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], 7)
+        self.assertEqual(len(list((self.root / "migration-backups").glob("*.sqlite3"))), 1)
+
+    def test_injected_step_failure_rolls_back_and_preserves_recoverable_backup(self):
+        self.schema6().close()
+
+        def fail(point, step):
+            if step["from_version"] == 6:
+                raise RuntimeError("injected migration failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            store.Store(self.path, _migration_hook=fail)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 6)
+        self.assertNotIn("schema_migrations", {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")})
+        raw.close()
+        backup = sqlite3.connect(next((self.root / "migration-backups").glob("*.sqlite3")))
+        self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        backup.close()
+
+    def test_foreign_key_corruption_is_refused_before_backup_or_database_mutation(self):
+        connection = self.schema6()
+        connection.execute("INSERT INTO lanes(batch, name, position, tip) VALUES ('missing-batch', 'bad', 1, 'x')")
+        connection.commit()
+        connection.close()
+        before_connection = sqlite3.connect(self.path)
+        before = migrations.logical_digest(before_connection)
+        before_connection.close()
+        with self.assertRaisesRegex(ValueError, "foreign key violations"):
+            store.Store(self.path)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 6)
+        self.assertEqual(migrations.logical_digest(raw), before)
+        raw.close()
+        self.assertFalse((self.root / "migration-backups").exists())
+
+    def test_invalid_versions_and_unversioned_nonempty_refuse_without_database_mutation(self):
+        cases = {
+            "missing": "CREATE TABLE unrelated(value TEXT)",
+            "malformed": "CREATE TABLE schema_version(value TEXT PRIMARY KEY); INSERT INTO schema_version VALUES ('6')",
+            "duplicate": "CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES (6); INSERT INTO schema_version VALUES (6)",
+            "negative": "CREATE TABLE schema_version(version INTEGER PRIMARY KEY); INSERT INTO schema_version VALUES (-1)",
+            "newer": "CREATE TABLE schema_version(version INTEGER PRIMARY KEY); INSERT INTO schema_version VALUES (8)",
+        }
+        for label, sql in cases.items():
+            with self.subTest(label=label):
+                path = self.root / f"{label}.db"
+                connection = sqlite3.connect(path)
+                connection.executescript(sql)
+                connection.commit()
+                connection.close()
+                original = path.read_bytes()
+                with self.assertRaises(ValueError):
+                    store.Store(path)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(Path(str(path) + "-wal").exists())
+                self.assertFalse((self.root / "migration-backups").exists())
+
+    def test_incomplete_schema6_is_refused_before_backup(self):
+        connection = self.schema6()
+        connection.execute("DROP TABLE authority_journal")
+        connection.commit()
+        connection.close()
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "missing required tables"):
+            store.Store(self.path)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse((self.root / "migration-backups").exists())
+
+    def test_new_empty_store_initializes_and_backup_symlink_collision_refuses(self):
+        self.path.touch(mode=0o600)
+        with store.Store(self.path) as initialized:
+            self.assertEqual(initialized.connection.execute("SELECT version FROM schema_version").fetchone()[0], 7)
+            self.assertEqual(initialized.connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(tuple(initialized.connection.execute("SELECT version, name FROM schema_migrations").fetchone()), (7, store.INITIAL_SCHEMA_NAME))
+        with store.Store(self.path) as reopened:
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 7)
+
+        self.path.unlink()
+        self.schema6().close()
+        backup_dir = self.root / "migration-backups"
+        backup_dir.mkdir(mode=0o700)
+        source = sqlite3.connect(self.path)
+        digest = migrations.logical_digest(source)
+        source.close()
+        name = f"schema-6-{digest}.sqlite3"
+        (backup_dir / name).symlink_to(self.path)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "collision"):
+            store.Store(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_schema7_with_empty_migration_ledger_is_refused(self):
+        with store.Store(self.path):
+            pass
+        connection = sqlite3.connect(self.path)
+        connection.execute("DELETE FROM schema_migrations")
+        connection.commit()
+        connection.close()
+        before_connection = sqlite3.connect(self.path)
+        before = migrations.logical_digest(before_connection)
+        before_connection.close()
+        with self.assertRaisesRegex(ValueError, "ledger is empty"):
+            store.Store(self.path)
+        after_connection = sqlite3.connect(self.path)
+        self.assertEqual(migrations.logical_digest(after_connection), before)
+        after_connection.close()
+
+    def test_hardlinked_existing_backup_is_rejected_without_changing_source(self):
+        self.schema6().close()
+        backup_dir = self.root / "migration-backups"
+        backup_dir.mkdir(mode=0o700)
+        source = sqlite3.connect(self.path)
+        digest = migrations.logical_digest(source)
+        source.close()
+        name = f"schema-6-{digest}.sqlite3"
+        target = backup_dir / name
+        os.link(self.path, target)
+        metadata = {
+            "format": 1,
+            "source": str(self.path.resolve()),
+            "source_schema": 6,
+            "source_logical_sha256": digest,
+            "backup": name,
+            "backup_file_sha256": migrations._sha256_file(target),
+        }
+        Path(str(target) + ".json").write_text(json.dumps(metadata))
+        os.chmod(Path(str(target) + ".json"), 0o600)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "singly linked"):
+            store.Store(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+        hardlink = sqlite3.connect(target)
+        self.assertEqual(hardlink.execute("SELECT version FROM schema_version").fetchone()[0], 6)
+        hardlink.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

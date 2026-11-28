@@ -3,7 +3,7 @@ from pathlib import Path
 import stat
 
 
-ENTRIES = ("policy", "logs", "evidence", "artifacts", "signer-references", "journal.sqlite3", "starlings.db", "starlings.db-wal", "starlings.db-shm", "mirrors", "worktrees", "adapters")
+ENTRIES = ("policy", "logs", "evidence", "artifacts", "signer-references", "journal.sqlite3", "starlings.db", "starlings.db-wal", "starlings.db-shm", "mirrors", "worktrees", "adapters", "migration-backups")
 FILES = ("journal.sqlite3", "starlings.db", "starlings.db-wal", "starlings.db-shm")
 
 

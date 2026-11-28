@@ -1,11 +1,15 @@
 from contextlib import contextmanager
 import hashlib
 import json
+from pathlib import Path
+import re
 import secrets
 import sqlite3
 import time
 
-SCHEMA_VERSION = 6
+from . import migrations
+
+SCHEMA_VERSION = 7
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -94,6 +98,16 @@ CREATE TABLE IF NOT EXISTS authority_journal(
     id TEXT PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL, details TEXT NOT NULL,
     created REAL NOT NULL, updated REAL NOT NULL);
 """.format(tasks=TASKS.format(name="tasks"))
+SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
+MIGRATION_NAMES = {
+    1: "advance-schema-1-to-2",
+    2: "rebuild-task-state-constraint",
+    3: "advance-schema-3-to-4",
+    4: "advance-schema-4-to-5",
+    5: "complete-schema-6-tables",
+    6: "create-migration-ledger",
+}
+INITIAL_SCHEMA_NAME = "initialize-schema-7"
 
 
 class LeaseHeld(RuntimeError):
@@ -108,38 +122,211 @@ class RequestConflict(RuntimeError):
     pass
 
 
+def _tables(connection):
+    return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _read_schema_version(connection, allow_new=False):
+    tables = _tables(connection)
+    if "schema_version" not in tables:
+        if allow_new and not tables:
+            return None
+        raise ValueError("state database has no schema version metadata")
+    columns = connection.execute("PRAGMA table_info(schema_version)").fetchall()
+    if len(columns) != 1 or columns[0]["name"] != "version" or columns[0]["type"].upper() != "INTEGER" or columns[0]["pk"] != 1:
+        raise ValueError("state database schema version metadata is malformed")
+    rows = connection.execute("SELECT version, typeof(version) AS value_type FROM schema_version").fetchall()
+    if len(rows) != 1 or rows[0]["value_type"] != "integer":
+        raise ValueError("state database must contain exactly one integer schema version")
+    version = rows[0]["version"]
+    if version < 1 or version > SCHEMA_VERSION:
+        raise ValueError(f"unsupported state database schema version {version}")
+    return version
+
+
+def _create_schema(connection):
+    for statement in SCHEMA.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
+def _migration_step(connection, version, migration_start=None):
+    """Apply exactly one ordered schema transition inside the caller's transaction."""
+    if version == 2:
+        connection.execute(TASKS.format(name="tasks_v3"))
+        connection.execute("INSERT INTO tasks_v3 SELECT * FROM tasks")
+        connection.execute("DROP TABLE tasks")
+        connection.execute("ALTER TABLE tasks_v3 RENAME TO tasks")
+    elif version == 5:
+        # Earlier schemas grew by additive tables. CREATE IF NOT EXISTS preserves all
+        # records while bringing supported legacy stores to the schema-6 shape.
+        _create_schema(connection)
+    elif version == 6:
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        start = version if migration_start is None else migration_start
+        connection.executemany(
+            "INSERT INTO schema_migrations(version, name) VALUES (?, ?)",
+            [(target, MIGRATION_NAMES[target - 1]) for target in range(start + 1, version + 2)],
+        )
+    violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise ValueError(f"state database migration from schema {version} found foreign key violations")
+    connection.execute("UPDATE schema_version SET version = ?", (version + 1,))
+    value = connection.execute("SELECT version FROM schema_version").fetchone()[0]
+    if value != version + 1:
+        raise ValueError("state database migration version postcondition failed")
+
+
+def _validate_database(connection, allow_new=False):
+    version = _read_schema_version(connection, allow_new=allow_new)
+    if version is not None:
+        tables = _tables(connection)
+        required = {"schema_version", "requests", "leases", "batches", "lanes", "tasks", "dependencies", "resolutions", "candidates", "stage_resolutions"}
+        if version >= 2:
+            required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
+        if version >= 6:
+            required.update(SCHEMA_TABLES)
+        if version >= 7:
+            required.add("schema_migrations")
+        missing = required - tables
+        if missing:
+            raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
+        violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise ValueError("state database has foreign key violations")
+        if version >= 7:
+            columns = connection.execute("PRAGMA table_info(schema_migrations)").fetchall()
+            if (len(columns) != 2 or columns[0]["name"] != "version" or columns[0]["type"].upper() != "INTEGER" or columns[0]["pk"] != 1
+                    or columns[1]["name"] != "name" or columns[1]["type"].upper() != "TEXT" or columns[1]["notnull"] != 1):
+                raise ValueError("state database migration ledger is malformed")
+            entries = connection.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
+            versions = [entry["version"] for entry in entries]
+            if not entries:
+                raise ValueError("state database migration ledger is empty")
+            initialized_directly = versions == [SCHEMA_VERSION] and entries[0]["name"] == INITIAL_SCHEMA_NAME
+            if not initialized_directly and versions != list(range(versions[0], SCHEMA_VERSION + 1)):
+                raise ValueError("state database migration ledger is incomplete")
+            if any(
+                entry["name"] != (INITIAL_SCHEMA_NAME if initialized_directly else MIGRATION_NAMES.get(entry["version"] - 1))
+                for entry in entries
+            ):
+                raise ValueError("state database migration ledger contains an unknown step")
+    return version
+
+
+def migration_preview(path):
+    """Read-only deterministic report of the supported migration path."""
+    source = migrations.readonly_connection(path)
+    try:
+        version = _validate_database(source)
+        input_digest = migrations.logical_digest(source)
+        if version == SCHEMA_VERSION:
+            return {"from_version": version, "to_version": version, "steps": [], "input_digest": input_digest, "output_digest": input_digest}
+        memory = sqlite3.connect(":memory:", isolation_level=None)
+        memory.row_factory = sqlite3.Row
+        try:
+            source.backup(memory)
+            while version < SCHEMA_VERSION:
+                memory.execute("BEGIN IMMEDIATE")
+                try:
+                    _migration_step(memory, version, migration_start=_read_schema_version(source))
+                    memory.execute("COMMIT")
+                except BaseException:
+                    memory.execute("ROLLBACK")
+                    raise
+                version += 1
+            _validate_database(memory)
+            integrity = memory.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise ValueError("migrated state database failed integrity check")
+            return {
+                "from_version": _read_schema_version(source),
+                "to_version": SCHEMA_VERSION,
+                "steps": list(range(_read_schema_version(source), SCHEMA_VERSION)),
+                "input_digest": input_digest,
+                "output_digest": migrations.logical_digest(memory),
+            }
+        finally:
+            memory.close()
+    finally:
+        source.close()
+
+
 def request_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
 
 
 class Store:
-    def __init__(self, path, clock=None):
+    def __init__(self, path, clock=None, _migration_hook=None):
         self.clock = clock or time.time
-        self.connection = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+        database = str(path)
+        self.connection = sqlite3.connect(database, timeout=30, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout = 30000")
-        self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA foreign_keys = OFF")
-        with self.transaction() as c:
-            for statement in SCHEMA.split(";"):
-                if statement.strip():
-                    c.execute(statement)
-            versions = [row[0] for row in c.execute("SELECT version FROM schema_version")]
-            if not versions:
-                c.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
-            elif versions in ([1], [2]):
-                c.execute(TASKS.format(name="tasks_v3"))
-                c.execute("INSERT INTO tasks_v3 SELECT * FROM tasks")
-                c.execute("DROP TABLE tasks")
-                c.execute("ALTER TABLE tasks_v3 RENAME TO tasks")
-                if c.execute("PRAGMA foreign_key_check").fetchall():
-                    raise ValueError("state database migration found foreign key violations")
-                c.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
-            elif versions in ([3], [4], [5]):
-                c.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
-            elif versions != [SCHEMA_VERSION]:
-                raise ValueError(f"unsupported state database schema version {versions}")
-        self.connection.execute("PRAGMA foreign_keys = ON")
+        # Validate before journal-mode changes, DDL, or other persistent setup.
+        try:
+            probe = migrations.readonly_connection(database)
+        except (sqlite3.OperationalError, FileNotFoundError):
+            # A newly-created zero-byte file (or a missing path) is initialized below.
+            if Path(database).exists() and Path(database).stat().st_size:
+                self.connection.close()
+                raise ValueError("state database is not a valid SQLite database") from None
+            probe = None
+        try:
+            version = _validate_database(probe, allow_new=True) if probe is not None else None
+            if version is not None and version < SCHEMA_VERSION:
+                # The write reservation prevents another process changing the source
+                # between the online backup and migration. Backup reads through a
+                # separate connection so it never copies an uncommitted transaction.
+                self.connection.execute("BEGIN IMMEDIATE")
+                try:
+                    current = _read_schema_version(self.connection)
+                    if current != version:
+                        raise ValueError("state database schema changed during migration setup")
+                    digest = migrations.logical_digest(probe)
+                    migrations.online_backup(probe, database, version, digest)
+                    while version < SCHEMA_VERSION:
+                        self.connection.execute("SAVEPOINT schema_step")
+                        try:
+                            _migration_step(self.connection, version, migration_start=_validate_database(probe))
+                            if _migration_hook is not None:
+                                _migration_hook("after-step", {"from_version": version, "to_version": version + 1})
+                            self.connection.execute("RELEASE schema_step")
+                        except BaseException:
+                            self.connection.execute("ROLLBACK TO schema_step")
+                            self.connection.execute("RELEASE schema_step")
+                            raise
+                        version += 1
+                    _validate_database(self.connection)
+                    integrity = self.connection.execute("PRAGMA integrity_check").fetchone()
+                    if integrity is None or integrity[0] != "ok":
+                        raise ValueError("migrated state database failed integrity check")
+                    self.connection.execute("COMMIT")
+                except BaseException:
+                    self.connection.execute("ROLLBACK")
+                    raise
+            elif version is None:
+                with self.transaction() as c:
+                    _create_schema(c)
+                    c.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+                    c.execute("INSERT INTO schema_migrations(version, name) VALUES (?, ?)", (SCHEMA_VERSION, INITIAL_SCHEMA_NAME))
+                    c.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+            if _validate_database(self.connection) != SCHEMA_VERSION:
+                raise ValueError("state database migration did not reach the current schema")
+            integrity = self.connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise ValueError("state database failed integrity check")
+            self.connection.execute("PRAGMA journal_mode = WAL")
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            if self.connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise ValueError("state database has foreign key violations")
+        except BaseException:
+            self.connection.close()
+            raise
+        finally:
+            if probe is not None:
+                probe.close()
 
     def close(self):
         self.connection.close()

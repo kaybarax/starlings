@@ -1,6 +1,6 @@
 # Compatibility statement
 
-This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. New behavior is not present until implemented and qualified.
+This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The published compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. The current source store is schema 7; the migration framework does not change these other compatibility surfaces.
 
 ## Defaults and policy files
 
@@ -12,7 +12,7 @@ Schema 2 introduces the `[port]` binding and managed-lane mode keys. The exact k
 
 ## State and receipts
 
-The existing schema-6 state store is the first supported source for the next migration. A successful migration preserves batch, task, lane, approval, receipt, signer, and journal records and their meaning. Migration failure leaves the source recoverable and does not enable writes. An unknown or newer schema is refused rather than reset or downgraded.
+The Store migrates supported schema versions 1 through 6 to schema 7 in fixed adjacent steps. The schema-7 ledger records each transition actually applied; a fresh schema-7 database records its initialization marker without inventing prior transitions. Before migration writes, the Store creates a recoverable SQLite online backup, including committed WAL data. Backup files and metadata are retained under the private state root. A successful migration preserves batch, task, lane, approval, receipt, signer, and journal records and their meaning. An interrupted or failed migration rolls back to the source schema, and the verified backup remains available. Missing, malformed, non-empty unversioned, or newer schemas are refused before persistent database changes.
 
 Existing schema-1 receipts and schema-2 plans retain their original content identities and are checked with their original format rules. They are not rewritten during store migration. A receipt unsupported by the installed verifier is reported unsupported, never silently accepted as valid. New receipt fields or semantics require a new receipt schema, and new APIs or clients negotiate their own versions separately.
 
@@ -31,7 +31,7 @@ Human-readable help may gain options. Machine-readable JSON keeps a declared out
 ## Compatibility guarantees and limits
 
 - Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.
-- Store schema 6 is migrated forward deterministically; unsupported future versions are not opened for writes.
+- Supported Store schemas 1 through 6 migrate forward to schema 7; unsupported future versions are not opened for writes.
 - Existing receipts are verified under their original schema and are never rewritten to appear current.
 - Existing hooks remain defense in depth in cooperative mode; hook presence is not evidence of a one-Mac security boundary.
 - Existing commands are preserved or receive an explicit migration/error path; no command silently switches authority mode.
