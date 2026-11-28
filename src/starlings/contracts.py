@@ -31,6 +31,50 @@ class Record:
         return json.loads(json.dumps({"schema": self.schema, "kind": self.kind, "id": self.id, **asdict(self)}))
 
 
+@dataclass(frozen=True)
+class OperationQuery:
+    """Typed read-only selector for one exact durable operation handle."""
+
+    resource_id: str
+
+    def __post_init__(self):
+        nonempty(self.resource_id, "resource_id")
+
+    def to_arguments(self):
+        return {"resourceId": self.resource_id}
+
+
+@dataclass(frozen=True)
+class ReleaseWindowQuery:
+    """Typed read-only selector for an exact or authority-active window."""
+
+    window_id: str | None = None
+    active: bool = False
+    target: str | None = None
+
+    def __post_init__(self):
+        if type(self.active) is not bool:
+            raise ValueError("active: expected a boolean")
+        if self.active:
+            if self.window_id is not None:
+                raise ValueError("window_id: cannot be combined with active selection")
+            if self.target is not None:
+                if type(self.target) is not str or not self.target.startswith("refs/heads/"):
+                    raise ValueError("target: expected a fully qualified branch ref")
+        else:
+            if self.target is not None:
+                raise ValueError("target: is supported only with active selection")
+            nonempty(self.window_id, "window_id")
+
+    def method(self):
+        return "release_window.active.get" if self.active else "release_window.get"
+
+    def to_arguments(self):
+        if self.active:
+            return {} if self.target is None else {"target": self.target}
+        return {"windowId": self.window_id}
+
+
 def reference(value, kind):
     if type(value) is not str or not value.startswith(kind + ":"):
         raise ValueError(f"expected a {kind} content ID")

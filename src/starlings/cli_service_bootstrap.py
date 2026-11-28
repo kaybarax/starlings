@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import threading
+from types import SimpleNamespace
 
 from . import batches, gitops, migrations, store as store_module
 from .cooperative_bootstrap import (
@@ -66,7 +68,7 @@ def _private_file(path):
             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
 
 
-def _private_state(state_dir):
+def _private_state_paths(state_dir):
     root = Path(state_dir)
     try:
         info = root.lstat()
@@ -87,8 +89,12 @@ def _private_state(state_dir):
         if (not stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode)
                 or child.st_uid != os.geteuid() or stat.S_IMODE(child.st_mode) & 0o077):
             _fail()
-    # Validate through the migration framework's read-only path before Context
-    # can migrate or initialize the store.
+    return database
+
+
+def _private_state(state_dir):
+    """Validate existing state through the migration framework's read-only path."""
+    database = _private_state_paths(state_dir)
     try:
         connection = migrations.readonly_connection(database)
         try:
@@ -307,3 +313,67 @@ def local_quality_client(args, command, resource_id):
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise BootstrapError("local service startup failed closed; inspect the authority configuration and state") from exc
+
+
+class _ReadOnlyStore:
+    """Minimal Store-shaped facade backed by SQLite query-only mode."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self._operation_lock = threading.RLock()
+
+
+@contextmanager
+def local_inspection_client(args):
+    """Open an explicitly configured service client without writable state setup.
+
+    Inspection rejects old schemas rather than invoking migration or normal
+    ``batches.Context`` setup, both of which can change files on read paths.
+    The service's inspection handlers use only the exposed query connection.
+    """
+    state_dir = args.state_dir
+    if state_dir is None:
+        from .cli import default_state
+        state_dir = default_state(args.directory)
+    if state_dir is None:
+        _fail("--state-dir or an existing project policy with a valid project name is required")
+    state_dir = Path(state_dir).absolute()
+    database = _private_state_paths(state_dir)
+    connection = None
+    try:
+        connection = migrations.readonly_connection(database)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        # The first schema read establishes this transaction's WAL snapshot.
+        # Keep it open through schema validation, authority binding, resource
+        # lookup, and projection so concurrent commits cannot mix row versions.
+        connection.execute("BEGIN")
+        schema_version = store_module._validate_database(connection)
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if integrity is None or integrity[0] != "ok":
+            _fail("local Starlings state failed integrity validation")
+        ledger = ([(row["version"], row["name"]) for row in connection.execute(
+            "SELECT version,name FROM schema_migrations ORDER BY version",
+        )] if schema_version >= 7 else [])
+        if schema_version != SCHEMA_VERSION:
+            _fail("read-only inspection requires the current state schema; run the documented migration first")
+        mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+        if configured_authority is None:
+            _fail("read-only inspection requires an explicit configured authority")
+        store = _ReadOnlyStore(connection)
+        context = SimpleNamespace(store=store)
+        authority_context = AuthorityContext(
+            mode, principal_id="cooperative-local-owner",
+            roles=frozenset({"policy_role"}), local_state_owner=True,
+        )
+        service = AuthorityService(context, authority_context, configured_authority)
+        yield InProcessClient(service)
+    except BootstrapError:
+        raise
+    except (OSError, ValueError, sqlite3.Error):
+        _fail("read-only local service startup failed closed; inspect the authority configuration and state")
+    finally:
+        if connection is not None:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
