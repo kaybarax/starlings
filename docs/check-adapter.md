@@ -1,0 +1,185 @@
+# Project check-adapter contract, version 1
+
+This document defines the Starlings project check-port child protocol. The
+version here is independent of policy schema 1. A project supplies the port
+through its protected binding; Starlings treats every byte emitted by the port
+as untrusted data. The port may report a lie, so a structurally valid response
+is evidence from the project adapter, not proof that a test actually ran.
+
+The adapter owns the inventory and semantics of its quality checks. Starlings
+does not scan source or test files, prescribe a test framework, or need a code
+change when project checks are added, removed, or made conditional.
+
+## Invocation
+
+Starlings invokes the declared executable and fixed argv prefix directly, with
+no shell, appending exactly one verb and its documented flags:
+
+```text
+<port argv...> describe --candidate-fingerprint SHA256 --binding-fingerprint SHA256
+<port argv...> plan --base OBJECT_ID --head OBJECT_ID --candidate-id candidate:SHA256 \
+  --candidate-fingerprint SHA256 --binding-fingerprint SHA256
+<port argv...> run --base OBJECT_ID --head OBJECT_ID --candidate-id candidate:SHA256 \
+  --candidate-fingerprint SHA256 --binding-fingerprint SHA256 --plan-fingerprint SHA256
+```
+
+Each invocation receives no stdin. Base/head are full Git object IDs of equal
+length (40 or 64 lowercase hex digits). Fingerprints are 64 lowercase
+hexadecimal characters. The candidate ID is the exact Starlings content ID.
+The caller fixes the executable, argv prefix, working tree, environment,
+timeout, and resource boundary; version 1 does not grant the child access to
+Starlings state or signing material.
+
+The child writes one UTF-8 JSON object and one newline to stdout. No banners,
+progress, or other bytes may appear there. Diagnostics may go to stderr; stderr
+is not protocol data. The response is at most 1 MiB. Unknown top-level or
+record keys are errors, except arbitrary bounded JSON under `extensions` and
+per-check `evidence`. JSON strings may contain escaped newlines and other
+ordinary string characters; protocol identifiers, labels and reasons have
+their own character rules. Arrays preserve project-defined order and IDs are
+unique within their containing array. All JSON values must be finite; nesting is at
+most 32 levels, there are at most 20,000 JSON nodes, 2,000 members/items per
+object/array, and strings are at most 65,536 characters.
+
+The candidate fingerprint is the SHA-256 digest component of the exact
+`candidate:<digest>` content ID, whose digest covers Starlings' canonical
+candidate record. The binding fingerprint is SHA-256 of a two-member JSON
+object with keys `binding` (the complete protected binding record) and
+`port_contract` (the complete versioned port-contract record). Canonical JSON
+uses sorted object keys, compact separators, `ensure_ascii=true`, and no
+non-finite numbers. The port treats that caller-supplied digest as opaque. The caller must compare the
+echoed candidate ID, candidate fingerprint,
+binding fingerprint, base, head, and plan fingerprint against its invocation
+context. Echoing a digest does not authenticate the port or its output. This
+contract reserves that linkage for later exact-context checks; it does not
+claim that the current runtime enforces it.
+
+For `describe` and `plan`, exit 0 means a valid `supported` response; exit 2
+means a valid `unsupported` response. Exit 3 is a protocol error and exit 4 an
+infrastructure failure; neither yields accepted inventory. Other exits are
+protocol errors. The caller validates response shape and checks that exit 0/2
+matches the response status.
+
+## `describe`
+
+Supported response:
+
+```json
+{
+  "schema": 1,
+  "kind": "check-port-description",
+  "status": "supported",
+  "candidate_fingerprint": "<64 lowercase hex>",
+  "binding_fingerprint": "<64 lowercase hex>",
+  "port_version": "1.0",
+  "groups": [{"id": "unit", "label": "Unit tests", "steps": ["fast", "all"]}],
+  "counts": [{"id": "tests", "meaning": "discovered test cases", "lower_is_weaker": true}]
+}
+```
+
+Each group requires a stable `id`; `label` and `steps` are optional. Step IDs
+are strings. Count declarations are optional and each requires a unique `id`, a
+plain-language `meaning`, and `lower_is_weaker: true`. A plan may report only
+count IDs declared here. Counts are informational comparison dimensions, not a
+claim of completeness. Projects that cannot describe count semantics omit
+them.
+
+An adapter that cannot provide a trustworthy inventory returns the same
+candidate and binding fingerprints with `status: "unsupported"` and a
+`reason`.
+It must not return invented or partial inventory as complete. `extensions`
+may contain bounded project metadata and has no Starlings-defined meaning.
+
+## `plan`
+
+The caller invokes `plan` for the same exact base/head pair against each
+trusted candidate port. Repeating an invocation for the same checkout,
+context, and base/head pair with a deterministic port must produce identical
+canonical plan content and `plan_fingerprint`. The base-port and head-port
+plans may differ by design. Output order is significant for groups and steps.
+Object member order is not significant.
+
+A supported result uses the `check-port-plan` kind and contains the invocation
+linkage plus `groups`. Each group is `{ "id": ..., "status": "selected" |
+"not_selected", "steps": [...] }`, with optional `counts`. Each step has an
+`id` and the same selection status. Starlings compares group/step IDs and
+selection statuses between base and head. A disappeared ID, selected becoming
+not-selected, or a lower declared count is a possible weakening; an increase
+or newly added check is allowed. A conditionally inapplicable group/step is
+reported as `not_selected`, never omitted merely to make a count look smaller.
+Step IDs are scoped to their containing group. A run result ID names a group,
+never a step; this lets projects reuse step names across groups without an
+invented composite ID. A `not_selected` group cannot contain a selected step.
+If the plan has no selected groups, the caller decides the no-check outcome;
+the port must not report a synthetic passing check.
+
+If the adapter cannot produce an inventory suitable for comparison, it emits
+`status: "unsupported"` and a `reason`, without `groups`. Unsupported is not a
+pass and cannot be used as evidence that checks are complete. The legacy
+schema-1 opaque `[checks]` argv binding has no port inventory and therefore
+remains weakening-detection `unsupported` until a separately versioned port
+binding exists.
+
+The `plan_fingerprint` is SHA-256 of the UTF-8 canonical JSON encoding of the
+whole plan object with the `plan_fingerprint` member omitted: recursively
+sorted object keys, compact separators, `ensure_ascii=false`, no NaN or
+infinity. Array order is retained. The emitted plan includes the fingerprint
+field; the validator recomputes it.
+
+## `run` and evidence
+
+`run` executes the selected project checks according to the plan. Its
+`check-port-evidence` response contains the invocation linkage and a `checks`
+array. Each executed item has a unique `id`, status `passed`, `failed`,
+`infrastructure_failure`, or `unsupported`, and may carry arbitrary bounded
+JSON in `evidence`. Evidence is data: Starlings never imports it, evaluates it,
+or executes paths/commands named by it. A passed or failed run needs at least
+one executed check. An unsupported or infrastructure failure before any check
+can start uses an empty `checks` array and a `reason`; it must not invent a
+per-check result. A run cannot turn an empty selection into a successful
+check; the adapter must report unsupported or the caller must decide the
+appropriate no-check outcome.
+
+Each `checks[].id` must name a selected group from the exact supplied plan.
+Passed evidence includes one result for every selected group. A failed run may
+contain only the groups that actually ran before the failure; an adapter must
+not fabricate results for groups that did not execute. Run and plan must carry
+identical candidate ID and fingerprint, binding fingerprint, base, head, and
+plan fingerprint. These shape/linkage checks define the protocol; current
+runtime enforcement is assigned to later milestones.
+
+The process exit status is fixed:
+
+| Exit | Meaning | Required response behavior |
+| ---: | --- | --- |
+| 0 | Checks passed | Valid evidence with `status: "passed"` and all items passed |
+| 1 | Project check failure | Valid evidence with `status: "failed"` and at least one failed item |
+| 2 | Capability/inventory unsupported | Valid evidence with `status: "unsupported"` and a reason |
+| 3 | Invalid invocation or protocol violation | No evidence is accepted; Starlings reports a protocol error |
+| 4 | Adapter infrastructure failure | Valid evidence with `status: "infrastructure_failure"` and a reason |
+
+When results are mixed, test failure takes precedence over infrastructure
+failure, which takes precedence over unsupported. This prevents an adapter
+infrastructure retry policy from turning a result that already contains a
+failed test into a retryable infrastructure-only outcome; individual entries
+preserve all results. Empty results are valid only for unsupported or
+infrastructure failure. If per-check results disagree with top-level status,
+the response is invalid.
+Signals, timeout, inability to start the child, malformed stdout, nonzero
+statuses outside this table, and protocol validation failures are caller-side
+infrastructure/protocol failures; they never become passed evidence. This
+mapping is separate from Starlings CLI statuses in `batches.EXIT`.
+
+## Scope and trust
+
+The contract defines bytes and deterministic comparison behavior, not a
+security boundary. In cooperative mode the caller and adapter may share an OS
+identity. Later milestone work is responsible for protecting and fingerprinting
+the binding and port contract, comparing trusted base/head plans, and binding
+accepted execution evidence to the exact candidate, binding and plan. Until a
+port binding is available, Starlings must state weakening detection is
+unsupported; opaque checks are never treated as a passed inventory.
+
+The version 1 JSON Schema is packaged as `starlings/schemas/check-adapter-v1.json`.
+The Python conformance validators additionally enforce finite JSON, duplicate
+key rejection, and bounded nesting/item/string/byte limits.

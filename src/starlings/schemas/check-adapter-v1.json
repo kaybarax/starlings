@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starlings.invalid/schemas/check-adapter-v1.json",
+  "title": "Starlings check-adapter response version 1",
+  "description": "Closed top-level protocol shapes. Runtime conformance also applies finite JSON and resource bounds documented in docs/check-adapter.md.",
+  "oneOf": [
+    {"$ref": "#/$defs/DescriptionSupported"},
+    {"$ref": "#/$defs/DescriptionUnsupported"},
+    {"$ref": "#/$defs/PlanSupported"},
+    {"$ref": "#/$defs/PlanUnsupported"},
+    {"$ref": "#/$defs/RunEvidence"}
+  ],
+  "$defs": {
+    "Id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$"},
+    "Sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "GitObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+    "CandidateId": {"type": "string", "pattern": "^candidate:[0-9a-f]{64}$"},
+    "Text": {"type": "string", "minLength": 1, "maxLength": 65536, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+    "Extensions": {"type": "object"},
+    "GroupDescription": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/Id"}, "label": {"$ref": "#/$defs/Text"},
+        "steps": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/Id"}}
+      }
+    },
+    "CountDeclaration": {
+      "type": "object", "required": ["id", "meaning", "lower_is_weaker"], "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/Id"}, "meaning": {"$ref": "#/$defs/Text"}, "lower_is_weaker": {"const": true}}
+    },
+    "DescriptionSupported": {
+      "type": "object", "required": ["schema", "kind", "status", "candidate_fingerprint", "binding_fingerprint", "port_version", "groups"], "additionalProperties": false,
+      "properties": {
+        "schema": {"const": 1}, "kind": {"const": "check-port-description"}, "status": {"const": "supported"},
+        "candidate_fingerprint": {"$ref": "#/$defs/Sha256"}, "binding_fingerprint": {"$ref": "#/$defs/Sha256"},
+        "port_version": {"$ref": "#/$defs/Text"}, "groups": {"type": "array", "items": {"$ref": "#/$defs/GroupDescription"}},
+        "counts": {"type": "array", "items": {"$ref": "#/$defs/CountDeclaration"}}, "extensions": {"$ref": "#/$defs/Extensions"}
+      }
+    },
+    "DescriptionUnsupported": {
+      "type": "object", "required": ["schema", "kind", "status", "candidate_fingerprint", "binding_fingerprint", "reason"], "additionalProperties": false,
+      "properties": {"schema": {"const": 1}, "kind": {"const": "check-port-description"}, "status": {"const": "unsupported"}, "candidate_fingerprint": {"$ref": "#/$defs/Sha256"}, "binding_fingerprint": {"$ref": "#/$defs/Sha256"}, "reason": {"$ref": "#/$defs/Text"}, "extensions": {"$ref": "#/$defs/Extensions"}}
+    },
+    "Selection": {"enum": ["selected", "not_selected"]},
+    "StepSelection": {
+      "type": "object", "required": ["id", "status"], "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/Id"}, "status": {"$ref": "#/$defs/Selection"}}
+    },
+    "Counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "GroupPlan": {
+      "type": "object", "required": ["id", "status", "steps"], "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/Id"}, "status": {"$ref": "#/$defs/Selection"}, "steps": {"type": "array", "items": {"$ref": "#/$defs/StepSelection"}}, "counts": {"$ref": "#/$defs/Counts"}}
+    },
+    "PlanBase": {
+      "type": "object", "required": ["schema", "kind", "status", "candidate_id", "candidate_fingerprint", "binding_fingerprint", "base", "head", "plan_fingerprint"],
+      "properties": {
+        "schema": {"const": 1}, "kind": {"const": "check-port-plan"}, "status": {"enum": ["supported", "unsupported"]},
+        "candidate_id": {"$ref": "#/$defs/CandidateId"}, "candidate_fingerprint": {"$ref": "#/$defs/Sha256"},
+        "binding_fingerprint": {"$ref": "#/$defs/Sha256"}, "base": {"$ref": "#/$defs/GitObjectId"}, "head": {"$ref": "#/$defs/GitObjectId"},
+        "plan_fingerprint": {"$ref": "#/$defs/Sha256"}
+      }
+    },
+    "PlanSupported": {
+      "allOf": [
+        {"$ref": "#/$defs/PlanBase"},
+        {"type": "object", "required": ["groups"], "properties": {"status": {"const": "supported"}, "groups": {"type": "array", "items": {"$ref": "#/$defs/GroupPlan"}}, "extensions": {"$ref": "#/$defs/Extensions"}}, "not": {"required": ["reason"]}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "PlanUnsupported": {
+      "allOf": [
+        {"$ref": "#/$defs/PlanBase"},
+        {"type": "object", "required": ["reason"], "properties": {"status": {"const": "unsupported"}, "reason": {"$ref": "#/$defs/Text"}, "extensions": {"$ref": "#/$defs/Extensions"}}, "not": {"required": ["groups"]}}
+      ],
+      "unevaluatedProperties": false
+    },
+    "CheckStatus": {"enum": ["passed", "failed", "infrastructure_failure", "unsupported"]},
+    "CheckEvidence": {
+      "type": "object", "required": ["id", "status"], "additionalProperties": false,
+      "properties": {"id": {"$ref": "#/$defs/Id"}, "status": {"$ref": "#/$defs/CheckStatus"}, "evidence": {}}
+    },
+    "RunEvidence": {
+      "type": "object", "required": ["schema", "kind", "status", "candidate_id", "candidate_fingerprint", "binding_fingerprint", "base", "head", "plan_fingerprint", "checks"], "additionalProperties": false,
+      "properties": {
+        "schema": {"const": 1}, "kind": {"const": "check-port-evidence"}, "status": {"$ref": "#/$defs/CheckStatus"},
+        "candidate_id": {"$ref": "#/$defs/CandidateId"}, "candidate_fingerprint": {"$ref": "#/$defs/Sha256"},
+        "binding_fingerprint": {"$ref": "#/$defs/Sha256"}, "base": {"$ref": "#/$defs/GitObjectId"}, "head": {"$ref": "#/$defs/GitObjectId"},
+        "plan_fingerprint": {"$ref": "#/$defs/Sha256"}, "checks": {"type": "array", "items": {"$ref": "#/$defs/CheckEvidence"}},
+        "reason": {"$ref": "#/$defs/Text"}, "extensions": {"$ref": "#/$defs/Extensions"}
+      }
+    }
+  }
+}

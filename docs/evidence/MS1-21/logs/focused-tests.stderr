@@ -1,0 +1,14 @@
+test_describe_rejects_unknown_and_duplicate_capability_ids (test_check_adapter_protocol.CheckAdapterProtocolTests.test_describe_rejects_unknown_and_duplicate_capability_ids) ... ok
+test_parser_rejects_duplicate_keys_nonfinite_oversize_and_excessive_depth (test_check_adapter_protocol.CheckAdapterProtocolTests.test_parser_rejects_duplicate_keys_nonfinite_oversize_and_excessive_depth) ... ok
+test_plan_allows_conditional_selection_and_declared_counts (test_check_adapter_protocol.CheckAdapterProtocolTests.test_plan_allows_conditional_selection_and_declared_counts) ... ok
+test_plan_rejects_undeclared_counts_bad_fingerprint_and_unknown_keys (test_check_adapter_protocol.CheckAdapterProtocolTests.test_plan_rejects_undeclared_counts_bad_fingerprint_and_unknown_keys) ... ok
+test_run_accepts_nested_bounded_json_evidence (test_check_adapter_protocol.CheckAdapterProtocolTests.test_run_accepts_nested_bounded_json_evidence) ... ok
+test_run_distinguishes_failure_unsupported_and_infrastructure (test_check_adapter_protocol.CheckAdapterProtocolTests.test_run_distinguishes_failure_unsupported_and_infrastructure) ... ok
+test_run_rejects_status_disagreement_nonfinite_and_unknown_fields (test_check_adapter_protocol.CheckAdapterProtocolTests.test_run_rejects_status_disagreement_nonfinite_and_unknown_fields) ... ok
+test_schema_and_docs_publish_the_same_protocol_contract (test_check_adapter_protocol.CheckAdapterProtocolTests.test_schema_and_docs_publish_the_same_protocol_contract) ... ok
+test_supported_and_unsupported_describe_are_valid (test_check_adapter_protocol.CheckAdapterProtocolTests.test_supported_and_unsupported_describe_are_valid) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.007s
+
+OK
