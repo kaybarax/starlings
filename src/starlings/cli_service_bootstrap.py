@@ -113,21 +113,44 @@ def _private_state(state_dir):
     return database, version, ledger
 
 
-def _authority_path(path):
+def _authority_endpoint(path, *, allow_missing=False):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         _fail()
     try:
-        for component in (path, *path.parents):
+        for component in path.parents:
             info = component.lstat()
             if stat.S_ISLNK(info.st_mode):
                 _fail()
         info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            _fail()
     except OSError:
-        _fail("the configured authority path is unavailable")
+        if not (allow_missing and not path.exists() and not path.is_symlink()):
+            _fail("the configured authority path is unavailable")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not allow_missing:
+            _fail("the configured authority path is unavailable")
+        try:
+            parent = path.parent.resolve(strict=True)
+            parent_info = parent.lstat()
+        except OSError:
+            _fail("the configured authority parent is unavailable")
+        if (not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode)
+                or parent_info.st_uid != os.geteuid() or not os.access(parent, os.W_OK)
+                or stat.S_IMODE(parent_info.st_mode) & 0o022
+                or path.name in ("", ".", "..")):
+            _fail("the configured authority parent is not a safe writable directory")
+        return parent / path.name
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or not gitops.is_bare(path):
         _fail("the configured authority must be an operator-owned local bare repository")
     return path.resolve(strict=True)
+
+
+def _authority_path(path):
+    return _authority_endpoint(path)
 
 
 def _legacy_02_proven(version, ledger):
@@ -174,7 +197,7 @@ def _configuration(state_dir, version, ledger):
     return bundle.mode, bundle.authority
 
 
-def _startup_bundle(state_dir, version, ledger):
+def _startup_bundle(state_dir, version, ledger, *, allow_missing_authority=False):
     path = Path(state_dir) / CONFIG_NAME
     if path.exists() or path.is_symlink():
         value = _read_config(path)
@@ -210,7 +233,9 @@ def _startup_bundle(state_dir, version, ledger):
                 _fail("cooperative role configuration is invalid")
             roles = frozenset(raw_roles)
         return StartupBundle(
-            mode_configuration, _authority_path(Path(authority)), roles=roles,
+            mode_configuration, _authority_endpoint(
+                Path(authority), allow_missing=allow_missing_authority,
+            ), roles=roles,
             configuration_schema=schema,
         )
     if _legacy_02_proven(version, ledger):
@@ -221,47 +246,132 @@ def _startup_bundle(state_dir, version, ledger):
     _fail("local service configuration is required for this authority")
 
 
-def _resource_authority_row(connection, command, resource_id):
-    if command == "plan":
+_AUTHORITY_SCOPED_COMMANDS = frozenset({
+    "policy.trust", "authority.sync", "authority.publish", "authority.discard",
+    "release.execute", "provenance.baseline.set", "history.accept_out_of_band",
+    "release.advance", "authority.fence.get",
+})
+_FIRST_USE_COMMANDS = frozenset({"authority.sync", "release.execute", "authority.fence.get"})
+_ROLE_FREE_EVALUATIONS = frozenset({"check", "receipt.check"})
+
+
+def _command_key(command):
+    aliases = {
+        "plan": "quality.plan", "run": "quality.run", "cancel": "quality.cancel",
+        "check": "receipt.check", "promote": "promotion.promote",
+        "recover": "recovery.reconcile", "release": "release.execute",
+    }
+    return aliases.get(command, command)
+
+
+def _one_authority(rows, message):
+    authorities = set()
+    for row in rows:
+        value = row["authority"]
+        if type(value) is not str or not Path(value).is_absolute():
+            _fail(message)
+        authorities.add(value)
+    if len(authorities) != 1:
+        _fail(message)
+    return _authority_path(Path(next(iter(authorities))))
+
+
+def _registered_legacy_authority(connection):
+    rows = connection.execute(
+        "SELECT authority FROM trusted_policies UNION SELECT authority FROM batches ORDER BY authority",
+    ).fetchall()
+    return _one_authority(rows, "legacy startup needs one registered local authority")
+
+
+def _resource_authority_row(connection, command, resource_id, *, scoped_authority=None):
+    """Resolve only closed public selectors to their stored authority."""
+    command = _command_key(command)
+    if command in _AUTHORITY_SCOPED_COMMANDS:
+        if scoped_authority is not None:
+            return _authority_endpoint(
+                Path(scoped_authority), allow_missing=command in _FIRST_USE_COMMANDS,
+            )
+        return _registered_legacy_authority(connection)
+    if type(resource_id) is not str or not resource_id:
+        _fail("the requested resource is not registered in this local authority")
+
+    row = None
+    if command in {"quality.plan", "candidate.stage", "release.enqueue", "recovery.reconcile", "recovery.resolve"}:
         row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
-    elif command == "promote":
+    elif command in {"quality.run", "approval.create", "promotion.promote"}:
         row = connection.execute(
-            "SELECT p.authority AS plan_authority, b.authority AS batch_authority "
-            "FROM plans p JOIN batches b ON b.name=p.batch WHERE p.id=?",
+            "SELECT p.authority AS authority, b.authority AS batch_authority "
+            "FROM plans p JOIN batches b ON b.name=p.batch WHERE p.id=?", (resource_id,),
+        ).fetchone()
+        if row is not None and row["authority"] != row["batch_authority"]:
+            _fail("the requested plan is not registered to one local authority")
+    elif command == "approval.revoke":
+        row = connection.execute(
+            "SELECT p.authority AS authority, b.authority AS batch_authority "
+            "FROM approvals a JOIN plans p ON p.id=a.plan_id JOIN batches b ON b.name=p.batch "
+            "WHERE a.id=?", (resource_id,),
+        ).fetchone()
+        if row is not None and row["authority"] != row["batch_authority"]:
+            _fail("the requested approval is not registered to one local authority")
+    elif command == "test_weakening.approve":
+        row = connection.execute(
+            "SELECT p.authority AS authority, b.authority AS batch_authority "
+            "FROM plans p JOIN batches b ON b.name=p.batch WHERE p.id=?", (resource_id,),
+        ).fetchone()
+        if row is not None and row["authority"] != row["batch_authority"]:
+            _fail("the requested plan is not registered to one local authority")
+    elif command == "test_weakening.revoke":
+        rows = connection.execute(
+            "SELECT DISTINCT p.authority AS authority, b.authority AS batch_authority "
+            "FROM test_weakening_approvals g "
+            "JOIN plan_weakening_comparisons pc ON pc.comparison_id=g.comparison_id "
+            "JOIN plans p ON p.id=pc.plan_id AND p.candidate_id=g.candidate_id "
+            "JOIN batches b ON b.name=p.batch WHERE g.id=? ORDER BY p.authority", (resource_id,),
+        ).fetchall()
+        if not rows or len(rows) != 1 or rows[0]["authority"] != rows[0]["batch_authority"]:
+            _fail("the requested weakening grant is not bound to one local authority")
+        row = rows[0]
+    elif command == "quality.cancel":
+        row = connection.execute(
+            "SELECT p.authority AS authority, b.authority AS batch_authority "
+            "FROM runs r JOIN plans p ON p.id=r.plan_id JOIN batches b ON b.name=p.batch WHERE r.id=?",
             (resource_id,),
         ).fetchone()
-        if (row is None or type(row["plan_authority"]) is not str
-                or row["plan_authority"] != row["batch_authority"]):
-            _fail("the requested plan is not registered to one local authority")
-        row = {"authority": row["plan_authority"]}
-    elif command == "run":
+        if row is not None and row["authority"] != row["batch_authority"]:
+            _fail("the requested run is not registered to one local authority")
+    elif command == "receipt.check":
         row = connection.execute(
-            "SELECT p.authority FROM plans p WHERE p.id=?", (resource_id,),
+            "SELECT r.authority AS authority, p.authority AS plan_authority, b.authority AS batch_authority "
+            "FROM receipts r JOIN plans p ON p.id=r.plan_id JOIN batches b ON b.name=p.batch WHERE r.id=?",
+            (resource_id,),
         ).fetchone()
-    elif command == "recover":
-        row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
-    elif command == "cancel":
-        row = connection.execute(
-            "SELECT p.authority FROM runs r JOIN plans p ON p.id=r.plan_id WHERE r.id=?", (resource_id,),
-        ).fetchone()
-    elif command == "check":
-        row = connection.execute("SELECT authority FROM receipts WHERE id=?", (resource_id,)).fetchone()
+        if row is not None and (row["authority"] != row["plan_authority"]
+                                or row["authority"] != row["batch_authority"]):
+            _fail("the requested receipt is not registered to one local authority")
     else:
-        _fail()
-    if row is None or type(row["authority"]) is not str or not Path(row["authority"]).is_absolute():
+        _fail("unsupported local resource selector")
+
+    if row is None:
         _fail("the requested resource is not registered in this local authority")
-    return _authority_path(Path(row["authority"]))
+    authority = row["authority"]
+    if type(authority) is not str or not Path(authority).is_absolute():
+        _fail("the requested resource is not registered in this local authority")
+    return _authority_path(Path(authority))
 
 
-def _resource_authority(context, command, resource_id):
-    return _resource_authority_row(context.store.connection, command, resource_id)
+def _resource_authority(context, command, resource_id, *, scoped_authority=None):
+    return _resource_authority_row(
+        context.store.connection, command, resource_id, scoped_authority=scoped_authority,
+    )
 
 
-def _readonly_resource_authority(database, command, resource_id):
+def _readonly_resource_authority(database, command, resource_id, *, scoped_authority=None):
     try:
         connection = migrations.readonly_connection(database)
         try:
-            return _resource_authority_row(connection, command, resource_id)
+            return _resource_authority_row(
+                connection, command, resource_id, scoped_authority=scoped_authority,
+            )
         finally:
             connection.close()
     except sqlite3.Error:
@@ -269,8 +379,41 @@ def _readonly_resource_authority(database, command, resource_id):
 
 
 @contextmanager
-def local_quality_client(args, command, resource_id):
-    """Open one trusted local ClientPort bound to the actual stored resource."""
+def _readonly_connection(database):
+    connection = migrations.readonly_connection(database)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("BEGIN")
+        yield connection
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
+        connection.close()
+
+
+def _match_optional_cli_authority(args, actual_authority, *, allow_missing):
+    supplied = getattr(args, "authority", None)
+    if supplied is None:
+        return
+    candidate = _authority_endpoint(Path(supplied), allow_missing=allow_missing)
+    if candidate != actual_authority:
+        _fail("--authority must match trusted startup authority")
+
+
+@contextmanager
+def local_resource_client(args, command, resource_id=None, *, access="mutation"):
+    """Yield a trusted ClientPort bound to one stored resource or authority.
+
+    Read access pins validation, binding, and projection to a query-only
+    snapshot. Receipt checking remains a persisted evaluation and uses mutation
+    access while retaining the service's role-free check semantics.
+    """
+    if access not in {"read", "mutation"}:
+        _fail("unsupported local resource access mode")
+    command_key = _command_key(command)
+    if command_key in _AUTHORITY_SCOPED_COMMANDS and resource_id is not None:
+        _fail("authority-scoped commands do not accept a resource selector")
     state_dir = args.state_dir
     if state_dir is None:
         # The CLI's helper derives the state root from the existing policy.
@@ -279,29 +422,83 @@ def local_quality_client(args, command, resource_id):
     if state_dir is None:
         _fail("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
+
+    if access == "read":
+        database = _private_state_paths(state_dir)
+        try:
+            with _readonly_connection(database) as connection:
+                schema_version = store_module._validate_database(connection)
+                integrity = connection.execute("PRAGMA integrity_check").fetchone()
+                if integrity is None or integrity[0] != "ok":
+                    _fail("local Starlings state failed integrity validation")
+                if schema_version != SCHEMA_VERSION:
+                    _fail("read-only local service requires the current state schema")
+                ledger = [(row["version"], row["name"]) for row in connection.execute(
+                    "SELECT version,name FROM schema_migrations ORDER BY version",
+                )]
+                startup = _startup_bundle(
+                    state_dir, schema_version, ledger,
+                    allow_missing_authority=command_key in _FIRST_USE_COMMANDS,
+                )
+                if command_key in _AUTHORITY_SCOPED_COMMANDS:
+                    actual_authority = startup.authority or _registered_legacy_authority(connection)
+                else:
+                    actual_authority = _resource_authority_row(connection, command_key, resource_id)
+                    if startup.authority is not None and startup.authority != actual_authority:
+                        _fail("startup authority does not match the authority bound to this stored resource")
+                _match_optional_cli_authority(
+                    args, actual_authority, allow_missing=command_key in _FIRST_USE_COMMANDS,
+                )
+                readonly_context = SimpleNamespace(
+                    store=_ReadOnlyStore(connection), root=state_dir,
+                    directory=Path(args.directory).resolve(strict=True),
+                )
+                authority_context = AuthorityContext(
+                    startup.mode, principal_id=PRINCIPAL_ID,
+                    roles=frozenset(), local_state_owner=True,
+                )
+                yield InProcessClient(AuthorityService(readonly_context, authority_context, actual_authority))
+        except BootstrapError:
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise BootstrapError("read-only local service startup failed closed; inspect the authority configuration and state") from exc
+        return
+
     database, schema_version, ledger = _private_state(state_dir)
-    startup = _startup_bundle(state_dir, schema_version, ledger)
+    first_use = command_key in _FIRST_USE_COMMANDS
+    startup = _startup_bundle(state_dir, schema_version, ledger, allow_missing_authority=first_use)
     configured_authority = startup.authority
-    actual_authority = _readonly_resource_authority(database, command, resource_id)
-    if configured_authority is not None and configured_authority != actual_authority:
-        _fail("startup authority does not match the authority bound to this stored resource")
+    if command_key in _AUTHORITY_SCOPED_COMMANDS:
+        if configured_authority is not None:
+            actual_authority = configured_authority
+        else:
+            with _readonly_connection(database) as connection:
+                actual_authority = _registered_legacy_authority(connection)
+    else:
+        actual_authority = _readonly_resource_authority(database, command_key, resource_id)
+        if configured_authority is not None and configured_authority != actual_authority:
+            _fail("startup authority does not match the authority bound to this stored resource")
+    _match_optional_cli_authority(args, actual_authority, allow_missing=first_use)
     try:
         with batches.Context(state_dir, args.directory, create=False) as context:
-            context_authority = _resource_authority(context, command, resource_id)
+            if command_key in _AUTHORITY_SCOPED_COMMANDS:
+                context_authority = configured_authority or _registered_legacy_authority(context.store.connection)
+            else:
+                context_authority = _resource_authority(context, command_key, resource_id)
             if context_authority != actual_authority:
                 _fail("startup authority does not match the authority bound to this stored resource")
-            if command == "check":
-                # Receipt evaluation is a role-free read. Its artifact/audit
-                # writes are ordinary result persistence, not grant intent.
+            if command_key in _ROLE_FREE_EVALUATIONS:
+                # A receipt evaluation persists its result artifact without
+                # requesting bootstrap role activation.
                 startup = replace(startup, roles=frozenset())
             elif startup.mode.source == "legacy_compat_default":
                 startup = activate_legacy_owner_bridge(
-                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    state_dir=state_dir, command=command_key, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                 )
             elif startup.configuration_schema == 2:
                 startup = activate_configured_role_snapshot(
-                    state_dir=state_dir, command=command, resource_id=resource_id,
+                    state_dir=state_dir, command=command_key, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                     expected_bundle=startup,
                 )
@@ -318,6 +515,13 @@ def local_quality_client(args, command, resource_id):
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise BootstrapError("local service startup failed closed; inspect the authority configuration and state") from exc
+
+
+@contextmanager
+def local_quality_client(args, command, resource_id):
+    """Compatibility wrapper for existing quality command adapters."""
+    with local_resource_client(args, command, resource_id, access="mutation") as client:
+        yield client
 
 
 class _ReadOnlyStore:
