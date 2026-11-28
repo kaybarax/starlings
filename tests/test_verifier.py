@@ -732,6 +732,15 @@ class CLITests(VerifierCase):
         fixture = self.make(standard_policy())
         code, result = self.cli(fixture, "policy", "trust", "--authority", str(fixture.authority), "--commit", fixture.head("dev"), "--review", "review:1")
         self.assertEqual(code, 0, result)
+        service_configuration = {
+            "schema": 1,
+            "authority": str(fixture.authority),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "cli-test-v1",
+        }
+        service_record = fixture.state / "starlings-service.json"
+        service_record.write_text(json.dumps(service_configuration, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         self.assertEqual(self.cli(fixture, "signer", "init")[0], 0)
         self.stage(fixture, {"journeys/onboarding.txt": "welcome cli\n"})
         code, planned = self.cli(fixture, "plan", "b1", "--gate", "staging")
