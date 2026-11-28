@@ -43,9 +43,10 @@ class AuthorityServiceTests(unittest.TestCase):
             result.data["supportedMethods"],
             [
                 "approval.create", "approval.revoke", "candidate.stage", "capabilities.get",
-                "history.accept_out_of_band", "policy.trust", "provenance.baseline.set",
+                "history.accept_out_of_band", "plan.create", "plan.get", "policy.trust",
+                "provenance.baseline.set", "quality.fence.get", "receipt.check", "receipt.get",
                 "recovery.reconcile", "release.advance", "release.enqueue", "resource.list",
-                "test_weakening.approve", "test_weakening.revoke",
+                "run.cancel", "run.get", "run.start", "test_weakening.approve", "test_weakening.revoke",
             ],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])

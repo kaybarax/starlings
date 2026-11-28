@@ -889,6 +889,141 @@
           "const": "1.0"
         },
         "method": {
+          "const": "plan.create"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "idempotencyKey",
+            "arguments",
+            "expected"
+          ],
+          "properties": {
+            "idempotencyKey": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128
+            },
+            "arguments": {
+              "$ref": "#/$defs/planCreate"
+            },
+            "expected": {
+              "$ref": "#/$defs/ExpectedPlanFence",
+              "required": [
+                "resourceVersion",
+                "expectedRef",
+                "expectedObjectId",
+                "policyDigest",
+                "candidateId"
+              ]
+            },
+            "delegationToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "quality.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/QualityFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "plan.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ResourceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
           "const": "run.start"
         },
         "params": {
@@ -906,10 +1041,10 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/run"
+              "$ref": "#/$defs/runStart"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedRunFence",
               "required": [
                 "resourceVersion",
                 "expectedRef",
@@ -970,16 +1105,51 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/run"
+              "$ref": "#/$defs/runCancel"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence"
+              "$ref": "#/$defs/ExpectedRunCancelFence"
             },
             "delegationToken": {
               "type": "string",
               "minLength": 1
             }
           }
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "run.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ResourceQuery"
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -2769,6 +2939,41 @@
           "const": "1.0"
         },
         "method": {
+          "const": "receipt.check"
+        },
+        "params": {
+          "$ref": "#/$defs/ReceiptCheckQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
           "const": "resource.list"
         },
         "params": {
@@ -3720,6 +3925,12 @@
         },
         "error": {
           "$ref": "#/$defs/ApiError"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          }
         }
       }
     },
@@ -3849,6 +4060,16 @@
         "toolchain": {
           "type": "string",
           "minLength": 1
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "enum": [
+            "passed",
+            "failed"
+          ]
         }
       }
     },
@@ -4581,26 +4802,70 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["operationId", "evidenceRef"],
+          "required": [
+            "operationId",
+            "evidenceRef"
+          ],
           "properties": {
-            "operationId": {"type": "string", "minLength": 1},
-            "evidenceRef": {"type": "string", "minLength": 1},
-            "resolution": {"type": "string", "minLength": 1},
-            "expectedRef": {"type": "string", "minLength": 1},
-            "expectedHead": {"type": "string", "minLength": 1},
-            "reason": {"type": "string", "minLength": 1}
+            "operationId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "evidenceRef": {
+              "type": "string",
+              "minLength": 1
+            },
+            "resolution": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedRef": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedHead": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["resourceType", "windowId", "requestDigest", "inputDigest", "evidenceRef"],
+          "required": [
+            "resourceType",
+            "windowId",
+            "requestDigest",
+            "inputDigest",
+            "evidenceRef"
+          ],
           "properties": {
-            "resourceType": {"const": "release-window"},
-            "windowId": {"type": "string", "minLength": 1},
-            "requestDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "inputDigest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
-            "evidenceRef": {"type": "string", "minLength": 1}
+            "resourceType": {
+              "const": "release-window"
+            },
+            "windowId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "requestDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "inputDigest": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "evidenceRef": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       ]
@@ -4914,6 +5179,21 @@
             },
             "data": {
               "oneOf": [
+                {
+                  "$ref": "#/$defs/RunSummary"
+                },
+                {
+                  "$ref": "#/$defs/QualityFence"
+                },
+                {
+                  "$ref": "#/$defs/ReceiptCheck"
+                },
+                {
+                  "$ref": "#/$defs/Run"
+                },
+                {
+                  "$ref": "#/$defs/Plan"
+                },
                 {
                   "$ref": "#/$defs/Operation"
                 },
@@ -5907,35 +6187,669 @@
           "pattern": "^test-weakening-approval:[0-9a-f]{64}$"
         }
       }
+    },
+    "planCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "gate"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging",
+            "release"
+          ]
+        },
+        "candidateId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ExpectedPlanFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId",
+        "policyDigest",
+        "candidateId"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "candidateId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stagingRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedStagingObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "candidateId": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "candidateId"
+            ]
+          },
+          "then": {
+            "required": [
+              "stagingRef",
+              "expectedStagingObjectId"
+            ]
+          }
+        }
+      ]
+    },
+    "runStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "planId"
+      ],
+      "properties": {
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "forceFresh": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "ExpectedRunFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "expectedRef",
+        "expectedObjectId",
+        "candidateId"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "const": 1
+        },
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "runCancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId"
+      ],
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ExpectedRunCancelFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expectedRunFingerprint"
+      ],
+      "properties": {
+        "expectedRunFingerprint": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "QualityFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "gate"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging",
+            "release"
+          ]
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ReceiptCheckQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receiptId"
+      ],
+      "properties": {
+        "receiptId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "QualityFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "gate",
+        "candidateId",
+        "resourceVersion",
+        "policyDigest",
+        "expectedRef",
+        "expectedObjectId"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging",
+            "release"
+          ]
+        },
+        "candidateId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expectedRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectedObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "stagingRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectedStagingObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "Plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "planId",
+        "batch",
+        "gate",
+        "target",
+        "candidate",
+        "policyDigest",
+        "checks",
+        "selection"
+      ],
+      "properties": {
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging",
+            "release"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "target",
+            "base",
+            "commit",
+            "tree"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "commit": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tree": {
+              "type": "string",
+              "minLength": 1
+            },
+            "parents": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "policyDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selection": {
+          "type": "string",
+          "minLength": 1
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unmappedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unmappedChecks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approvalOnly": {
+          "type": "boolean"
+        },
+        "requiredApprovals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "candidateId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "pending",
+            "failed"
+          ]
+        },
+        "planId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "reused": {
+          "type": "boolean"
+        },
+        "receiptId": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "gate": {
+          "type": "string"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "unreaped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "ReceiptCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "authorizes"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "valid",
+            "invalid",
+            "stale",
+            "failed"
+          ]
+        },
+        "authorizes": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "maxItems": 32
+        },
+        "target": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "receiptId": {
+          "type": "string"
+        },
+        "planId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "candidateId": {
+          "type": "string"
+        },
+        "expectedTarget": {
+          "type": "string"
+        },
+        "authorityHead": {
+          "type": "string"
+        },
+        "policyDigest": {
+          "type": "string"
+        },
+        "trustedDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "consumedApprovals": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object"
+          }
+        },
+        "testWeakening": {
+          "type": "object"
+        }
+      }
+    },
+    "RunSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "planId",
+        "state",
+        "cancelRequested",
+        "runFingerprint"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "running",
+            "completed",
+            "cancelled",
+            "interrupted",
+            "failed"
+          ]
+        },
+        "cancelRequested": {
+          "type": "boolean"
+        },
+        "receiptId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runFingerprint": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "EvidenceRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "run"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "receipt"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "digest"
+          ],
+          "properties": {
+            "type": {
+              "const": "trusted_policy"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
     }
   },
   "readOnlyMethods": [
-    {
-      "method": "policy.effective.get",
-      "paramsSchema": "PolicyQuery"
-    },
-    {
-      "method": "capabilities.get",
-      "paramsSchema": "PolicyQuery"
-    },
-    {
-      "method": "principal.get",
-      "paramsSchema": "PrincipalQuery"
-    },
     {
       "method": "assignment.get",
       "paramsSchema": "ResourceQuery"
     },
     {
-      "method": "lane.get",
-      "paramsSchema": "ResourceQuery"
+      "method": "audit.list",
+      "paramsSchema": "AuditQuery"
+    },
+    {
+      "method": "authority.status",
+      "paramsSchema": "PolicyQuery"
+    },
+    {
+      "method": "bundle.export",
+      "paramsSchema": "BundleQuery"
     },
     {
       "method": "candidate.get",
       "paramsSchema": "ResourceQuery"
     },
     {
-      "method": "review.get",
+      "method": "capabilities.get",
+      "paramsSchema": "PolicyQuery"
+    },
+    {
+      "method": "lane.get",
       "paramsSchema": "ResourceQuery"
     },
     {
@@ -5943,11 +6857,31 @@
       "paramsSchema": "ResourceQuery"
     },
     {
-      "method": "release.get",
+      "method": "plan.get",
       "paramsSchema": "ResourceQuery"
     },
     {
+      "method": "policy.effective.get",
+      "paramsSchema": "PolicyQuery"
+    },
+    {
+      "method": "principal.get",
+      "paramsSchema": "PrincipalQuery"
+    },
+    {
+      "method": "quality.fence.get",
+      "paramsSchema": "QualityFenceQuery"
+    },
+    {
+      "method": "receipt.check",
+      "paramsSchema": "ReceiptCheckQuery"
+    },
+    {
       "method": "receipt.get",
+      "paramsSchema": "ResourceQuery"
+    },
+    {
+      "method": "release.get",
       "paramsSchema": "ResourceQuery"
     },
     {
@@ -5955,16 +6889,12 @@
       "paramsSchema": "ListQuery"
     },
     {
-      "method": "audit.list",
-      "paramsSchema": "AuditQuery"
+      "method": "review.get",
+      "paramsSchema": "ResourceQuery"
     },
     {
-      "method": "bundle.export",
-      "paramsSchema": "BundleQuery"
-    },
-    {
-      "method": "authority.status",
-      "paramsSchema": "PolicyQuery"
+      "method": "run.get",
+      "paramsSchema": "ResourceQuery"
     }
   ]
 }

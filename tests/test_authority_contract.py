@@ -47,7 +47,7 @@ class AuthorityContractTests(unittest.TestCase):
             if row["method"] in {
                 "task.handoff", "review.record", "candidate.stage", "candidate.refresh",
                 "release.open", "release.enqueue", "release.advance", "promotion.promote",
-                "run.start", "approval.create", "approval.revoke", "authority.sync", "authority.publish", "release.execute",
+                "plan.create", "run.start", "approval.create", "approval.revoke", "authority.sync", "authority.publish", "release.execute",
                 "policy.trust", "recovery.reconcile", "recovery.resolve", "authority.discard",
                 "provenance.baseline.set", "history.accept_out_of_band", "delegation.mint",
             }:
@@ -61,7 +61,7 @@ class AuthorityContractTests(unittest.TestCase):
                     }.issubset(required))
                 else:
                     self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
-                if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
+                if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "plan.create", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
                     self.assertIn("candidateId", required)
 
     def test_tier_a_protected_authority_choices_are_encoded(self):
@@ -81,6 +81,7 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(rows["test_weakening.revoke"], "distinct_approver_role")
         self.assertEqual(rows["contract_break.approve"], "distinct_approver_role")
         self.assertEqual(rows["intake.garbage_collect"], "service_policy")
+        self.assertEqual(rows["plan.create"], "policy_role")
         self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("delegation.mint")]["requestSchema"], "delegationMint")
         self.assertEqual(self.matrix["operations"][[row["method"] for row in self.matrix["operations"]].index("release.execute")]["requestSchema"], "release_execute")
         self.assertEqual(self.matrix["policyMayRaiseTo"], "uid-0")
@@ -93,6 +94,18 @@ class AuthorityContractTests(unittest.TestCase):
             row = next(item for item in self.matrix["operations"] if item["method"] == method)
             self.assertEqual(row["conditionalAuthorities"]["allowUnprotected"]["authority"], "uid-0")
             self.assertEqual(row["conditionalAuthorities"]["allowUnprotected"]["scope"], "single-operation")
+        methods = {v["properties"]["method"]["const"]: v for v in self.api["oneOf"]}
+        plan = methods["plan.create"]["properties"]["params"]
+        self.assertEqual(plan["properties"]["arguments"]["$ref"], "#/$defs/planCreate")
+        self.assertEqual(plan["properties"]["expected"]["$ref"], "#/$defs/ExpectedPlanFence")
+        cancel = methods["run.cancel"]["properties"]["params"]
+        self.assertEqual(cancel["properties"]["arguments"]["$ref"], "#/$defs/runCancel")
+        self.assertEqual(cancel["properties"]["expected"]["$ref"], "#/$defs/ExpectedRunCancelFence")
+        self.assertEqual(methods["run.start"]["properties"]["params"]["properties"]["expected"]["$ref"], "#/$defs/ExpectedRunFence")
+        self.assertEqual(methods["plan.create"]["properties"]["params"]["properties"]["arguments"]["$ref"], "#/$defs/planCreate")
+        self.assertEqual(set(self.api["$defs"]["ExpectedRunCancelFence"]["required"]), {"expectedRunFingerprint"})
+        self.assertIn("evidenceRefs", self.api["$defs"]["Operation"]["properties"])
+        self.assertEqual(len(self.api["$defs"]["EvidenceRef"]["oneOf"]), 3)
         for operation in ("test_weakening.approve", "contract_break.approve"):
             self.assertTrue(self.matrix["distinctApproverRoles"][operation]["audited"])
             self.assertEqual(self.matrix["distinctApproverRoles"][operation]["distinctFrom"], "every_author_principal")

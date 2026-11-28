@@ -253,16 +253,22 @@
       "requestSchema": "admin"
     },
     {
+      "method": "plan.create",
+      "authority": "policy_role",
+      "rationale": "Planning records an immutable candidate and policy-bound check selection; the effective project policy selects which authorized service may create it.",
+      "requestSchema": "planCreate"
+    },
+    {
       "method": "run.cancel",
       "authority": "policy_role",
       "rationale": "Cancellation is limited to policy-authorized run operators and remains cooperative.",
-      "requestSchema": "run"
+      "requestSchema": "runCancel"
     },
     {
       "method": "run.start",
       "authority": "policy_role",
       "rationale": "The effective gate policy selects which authorized service path may start checks.",
-      "requestSchema": "run"
+      "requestSchema": "runStart"
     },
     {
       "method": "setup.initialize",
