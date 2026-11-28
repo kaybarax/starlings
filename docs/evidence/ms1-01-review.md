@@ -19,7 +19,7 @@ The review covered source-version refusal, schema-6 table shape, schema-7 ledger
 
 The implementation author reported the following checks on the same commit:
 
-- `PYTHONPATH=src python3 -m unittest discover -s tests -v` — 213 passed, 2 skipped. The skips require an operator denylist or a configured guest image and root.
+- `PYTHONPATH=src python3 -m unittest discover -s tests -v` — 213 tests succeeded; 2 skipped. The skips require an operator denylist or a configured guest image and root.
 - `ruff check .` — passed.
 - `git diff --check` — passed.
 - `uv build --offline --wheel --out-dir <external-output>` — passed.

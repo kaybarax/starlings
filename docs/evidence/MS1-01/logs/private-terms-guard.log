@@ -1,0 +1,19 @@
+test_always_on_patterns_are_applied_to_publication_text (test_no_private_terms.PrivateTermsTests.test_always_on_patterns_are_applied_to_publication_text) ... ok
+test_dangling_tracked_symlink_scans_link_text (test_no_private_terms.PrivateTermsTests.test_dangling_tracked_symlink_scans_link_text) ... ok
+test_denylist_loaded_and_clean_in_current_checkout (test_no_private_terms.PrivateTermsTests.test_denylist_loaded_and_clean_in_current_checkout) ... ok
+test_denylist_scans_guard_and_test_files_and_filenames (test_no_private_terms.PrivateTermsTests.test_denylist_scans_guard_and_test_files_and_filenames) ... ok
+test_guard_source_has_no_built_in_pattern_exemption (test_no_private_terms.PrivateTermsTests.test_guard_source_has_no_built_in_pattern_exemption) ... ok
+test_missing_tracked_path_fails_closed (test_no_private_terms.PrivateTermsTests.test_missing_tracked_path_fails_closed) ... ok
+test_no_private_terms_in_tracked_files (test_no_private_terms.PrivateTermsTests.test_no_private_terms_in_tracked_files) ... ok
+test_operator_denylist_scans_full_tracked_relative_path (test_no_private_terms.PrivateTermsTests.test_operator_denylist_scans_full_tracked_relative_path) ... ok
+test_ordinary_mode_keeps_absent_denylist_optional (test_no_private_terms.PrivateTermsTests.test_ordinary_mode_keeps_absent_denylist_optional) ... ok
+test_publication_mode_fails_closed_without_denylist (test_no_private_terms.PrivateTermsTests.test_publication_mode_fails_closed_without_denylist) ... ok
+test_publication_scans_each_external_surface_and_accepts_neutral_text (test_no_private_terms.PrivateTermsTests.test_publication_scans_each_external_surface_and_accepts_neutral_text) ... ok
+test_publication_scans_tracked_files (test_no_private_terms.PrivateTermsTests.test_publication_scans_tracked_files) ... ok
+test_tracked_symlink_scans_link_text_not_target_content (test_no_private_terms.PrivateTermsTests.test_tracked_symlink_scans_link_text_not_target_content) ... ok
+test_unicode_casefold_and_safe_diagnostics (test_no_private_terms.PrivateTermsTests.test_unicode_casefold_and_safe_diagnostics) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 1.014s
+
+OK
