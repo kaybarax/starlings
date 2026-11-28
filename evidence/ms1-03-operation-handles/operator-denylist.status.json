@@ -1,0 +1,8 @@
+{
+  "denylist": "external_operator_denylist_enabled",
+  "guard_suite": "test_no_private_terms",
+  "passed": 14,
+  "result": "passed",
+  "skipped": 0,
+  "tests": 14
+}

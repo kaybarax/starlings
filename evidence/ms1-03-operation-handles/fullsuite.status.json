@@ -1,0 +1,13 @@
+{
+  "duration_seconds": 171.532,
+  "errors": 0,
+  "failures": 0,
+  "numeric_zero": true,
+  "returncode": 0,
+  "skipped": 1,
+  "source_commit": "0d40ff14279031191d244ed2736748fa3f89b3d3",
+  "stderr_log": "fullsuite.stderr.log",
+  "stdout_log": "fullsuite.stdout.log",
+  "summary": "OK (skipped=1)",
+  "tests": 238
+}
