@@ -10,18 +10,19 @@ authority.
 
 For a new schema-17 authority, place a mode-0600, operator-owned file named
 `starlings-service.json` in the private state root. The state root must be
-operator-owned and mode 0700 or stricter. The record is canonical UTF-8 JSON
-with these closed fields:
+operator-owned and mode 0700 or stricter. The record is UTF-8 JSON with these
+closed fields:
 
 ```json
 {"authority":"/absolute/path/to/authority.git","deploymentMode":"cooperative","modeGeneration":"local-v1","schema":1}
 ```
 
-The file's SHA-256 digest is computed from its canonical JSON bytes (without
-the trailing newline) and becomes the trusted mode-configuration digest.
-Duplicate keys, extra fields, non-canonical encoding, symlinks, incorrect
-ownership, or permissive file modes fail startup. The configured absolute
-authority must match the authority stored on the requested resource.
+The file's SHA-256 digest is computed from canonical JSON field ordering and
+separators, so key order and insignificant whitespace do not change the
+trusted mode-configuration digest. Duplicate keys, extra fields, incorrect
+types, symlinks, incorrect ownership, or permissive file modes fail startup.
+The configured absolute authority must match the authority stored on the
+requested resource.
 
 This in-process entry point supports only `cooperative`. An explicit
 `enforced` record fails closed because this build has no authenticated local
@@ -35,10 +36,11 @@ approver, assert a numeric UID, or claim OS identity separation. CLI `--by` and
 ## Existing 0.2 compatibility
 
 When the startup record is absent, the factory enables the legacy cooperative
-default only if the current store has the complete migration ledger proving
-the documented 0.2.0 schema-6 to schema-7 transition (`7/create-migration-ledger`)
-and all subsequent migrations through schema 17. A freshly initialized or
-otherwise unknown store does not satisfy that proof and needs the explicit
+default for a read-only-validated raw schema-6 store or a valid resumable
+migration prefix beginning with the documented 0.2.0 schema-6 to schema-7
+transition (`7/create-migration-ledger`). This lets the normal Store migration
+resume from an interrupted upgrade. Freshly initialized stores and unknown or
+malformed migration histories do not satisfy that proof and need the explicit
 startup record. Malformed configuration never falls back to legacy mode.
 
 The quality ClientPort subset is supported for this local cooperative entry

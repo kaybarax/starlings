@@ -16,13 +16,14 @@ from pathlib import Path
 import sqlite3
 import stat
 
-from . import batches, gitops
+from . import batches, gitops, migrations, store as store_module
 from .service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration
 from .store import MIGRATION_NAMES, SCHEMA_VERSION
 
 
 CONFIG_NAME = "starlings-service.json"
 _CONFIG_FIELDS = {"schema", "authority", "deploymentMode", "modeGeneration"}
+_MAX_CONFIG_BYTES = 64 * 1024
 
 
 class BootstrapError(ValueError):
@@ -78,24 +79,23 @@ def _private_state(state_dir):
         if (not stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode)
                 or child.st_uid != os.geteuid() or stat.S_IMODE(child.st_mode) & 0o077):
             _fail()
-    # This read-only opening is solely to distinguish an existing supported
-    # store from a fresh/unknown directory before Context can initialize it.
-    uri = database.resolve(strict=True).as_uri() + "?mode=ro"
+    # Validate through the migration framework's read-only path before Context
+    # can migrate or initialize the store.
     try:
-        connection = sqlite3.connect(uri, uri=True)
+        connection = migrations.readonly_connection(database)
         try:
-            rows = connection.execute("SELECT version FROM schema_version").fetchall()
-            if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] != SCHEMA_VERSION:
-                _fail("local Starlings state schema is unsupported; refusing CLI service startup")
-            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"schema_migrations", "batches", "plans", "runs", "receipts"}.issubset(tables):
-                _fail()
-            ledger = connection.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
+            version = store_module._validate_database(connection)
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                _fail("local Starlings state failed integrity validation")
+            ledger = ([(row["version"], row["name"]) for row in connection.execute(
+                "SELECT version,name FROM schema_migrations ORDER BY version",
+            )] if version >= 7 else [])
         finally:
             connection.close()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         _fail("local Starlings state schema is unsupported; refusing CLI service startup")
-    return database, ledger
+    return database, version, ledger
 
 
 def _authority_path(path):
@@ -115,29 +115,51 @@ def _authority_path(path):
     return path.resolve(strict=True)
 
 
-def _legacy_02_proven(ledger):
-    # 0.2.0 shipped store schema 6. The first ledger row `7/create-migration-ledger`
-    # is written only by the defined 6 -> 7 migration. Fresh schema-7+ stores
-    # carry an initialize-schema-N marker instead and do not pass this test.
-    expected = [(version, "create-migration-ledger" if version == 7 else MIGRATION_NAMES[version - 1])
-                for version in range(7, SCHEMA_VERSION + 1)]
+def _legacy_02_proven(version, ledger):
+    # 0.2.0 shipped store schema 6. A raw, structurally validated v6 store is
+    # direct positive evidence. After migration begins, the 6->7 step records
+    # `create-migration-ledger`; only its exact known prefix is accepted. A
+    # freshly initialized schema N has initialize-schema-N and is not legacy.
+    if version == 6:
+        return ledger == []
+    if type(version) is not int or version < 7 or version > SCHEMA_VERSION:
+        return False
+    expected = [(item, "create-migration-ledger" if item == 7 else MIGRATION_NAMES[item - 1])
+                for item in range(7, version + 1)]
     return ledger == expected
 
 
-def _configuration(state_dir, ledger):
-    path = Path(state_dir) / CONFIG_NAME
-    if path.exists() or path.is_symlink():
-        if not _private_file(path):
+def _read_config(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        _fail()
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size > _MAX_CONFIG_BYTES):
+            _fail()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(_MAX_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_CONFIG_BYTES:
             _fail()
         try:
-            raw = path.read_bytes()
-            value = _read_json_no_duplicates(raw)
-        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+            value = _read_json_no_duplicates(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, json.JSONDecodeError):
             _fail()
-        if type(value) is not dict or set(value) != _CONFIG_FIELDS or value.get("schema") != 1:
+        return value
+    finally:
+        os.close(fd)
+
+
+def _configuration(state_dir, version, ledger):
+    path = Path(state_dir) / CONFIG_NAME
+    if path.exists() or path.is_symlink():
+        value = _read_config(path)
+        if (type(value) is not dict or set(value) != _CONFIG_FIELDS
+                or type(value.get("schema")) is not int or value["schema"] != 1):
             _fail()
-        if raw != _canonical(value) + b"\n":
-            _fail("local service configuration must be canonical JSON")
         authority = value.get("authority")
         generation = value.get("modeGeneration")
         mode = value.get("deploymentMode")
@@ -155,13 +177,12 @@ def _configuration(state_dir, ledger):
             "modeGeneration": generation,
             "modeConfigurationDigest": digest,
         }), _authority_path(Path(authority))
-    if _legacy_02_proven(ledger):
+    if _legacy_02_proven(version, ledger):
         return ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None
     _fail("local service configuration is required for this authority")
 
 
-def _resource_authority(context, command, resource_id):
-    connection = context.store.connection
+def _resource_authority_row(connection, command, resource_id):
     if command == "plan":
         row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
     elif command == "run":
@@ -181,6 +202,21 @@ def _resource_authority(context, command, resource_id):
     return _authority_path(Path(row["authority"]))
 
 
+def _resource_authority(context, command, resource_id):
+    return _resource_authority_row(context.store.connection, command, resource_id)
+
+
+def _readonly_resource_authority(database, command, resource_id):
+    try:
+        connection = migrations.readonly_connection(database)
+        try:
+            return _resource_authority_row(connection, command, resource_id)
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        _fail("the requested resource is not registered in this local authority")
+
+
 @contextmanager
 def local_quality_client(args, command, resource_id):
     """Open one trusted local ClientPort bound to the actual stored resource."""
@@ -192,12 +228,15 @@ def local_quality_client(args, command, resource_id):
     if state_dir is None:
         _fail("--state-dir or an existing project policy with a valid project name is required")
     state_dir = Path(state_dir).absolute()
-    _, ledger = _private_state(state_dir)
-    mode, configured_authority = _configuration(state_dir, ledger)
+    database, schema_version, ledger = _private_state(state_dir)
+    mode, configured_authority = _configuration(state_dir, schema_version, ledger)
+    actual_authority = _readonly_resource_authority(database, command, resource_id)
+    if configured_authority is not None and configured_authority != actual_authority:
+        _fail("startup authority does not match the authority bound to this stored resource")
     try:
         with batches.Context(state_dir, args.directory, create=False) as context:
-            actual_authority = _resource_authority(context, command, resource_id)
-            if configured_authority is not None and configured_authority.resolve(strict=True) != actual_authority:
+            context_authority = _resource_authority(context, command, resource_id)
+            if context_authority != actual_authority:
                 _fail("startup authority does not match the authority bound to this stored resource")
             # The cooperative 0.2 owner could plan, run and verify its local
             # checks. This role means only the single OS state owner in the
