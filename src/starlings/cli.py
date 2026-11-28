@@ -121,6 +121,7 @@ def parser():
     discard.add_argument("--force", action="store_true", help="also set aside a valid, publishable promotion of the current upstream heads")
     for command in (sync, publish, discard):
         command.add_argument("--authority", type=Path, help="absolute path to the local bare authority (default: authority.git in the state directory)")
+        command.add_argument("--batch", help="select the exact registered trunk-only target fence (publish/discard remain unsupported)")
     provenance_cmd = commands.add_parser("provenance", help="review and record integration baseline or parked out-of-band history")
     provenance_actions = provenance_cmd.add_subparsers(dest="action", required=True, parser_class=Parser)
     baseline = provenance_actions.add_parser("baseline", help="select the current exact target head as a reviewed provenance baseline")

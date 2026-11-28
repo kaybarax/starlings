@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 
-from starlings import batches, cli_release
+from starlings import batches, cli_authority, cli_release
 from starlings.cli import parser
 from starlings.service import Request, Response
 
@@ -84,6 +86,43 @@ class TrunkReleaseCliTests(unittest.TestCase):
             with self.subTest(result=result), self.assertRaises(batches.Failure) as caught:
                 cli_release._reject_unconfirmed_trunk_success(result)
             self.assertEqual(caught.exception.status, "parked")
+
+
+class TrunkAuthorityCliTests(unittest.TestCase):
+    def test_authority_sync_batch_binds_fence_and_operation_request(self):
+        args = parser().parse_args(["authority", "sync", "--batch", "trunk-batch"])
+
+        class Client:
+            def __init__(self):
+                self.calls = []
+                self.submitted = None
+
+            def call(self, request):
+                self.calls.append(request)
+                return Response(True, TRUNK_FENCE)
+
+            def submit(self, request, *, interrupt=None):
+                self.submitted = request
+                handle = {
+                    "id": "op_trunk_authority_sync", "method": "authority.sync",
+                    "idempotencyKey": request.idempotency_key, "state": "accepted",
+                }
+                return Response(True, handle, operation_handle=handle)
+
+        client = Client()
+
+        @contextmanager
+        def client_factory(_args, _method):
+            yield client
+
+        with patch("starlings.cli_service_bootstrap.local_resource_client", client_factory):
+            status, data = cli_authority.authority(args)
+        self.assertEqual(status, "pending")
+        self.assertIn("operation_handle", data)
+        self.assertEqual(client.calls, [Request("authority.fence.get", {"trunkBatch": "trunk-batch"})])
+        self.assertEqual(client.submitted.method, "authority.sync")
+        self.assertEqual(client.submitted.arguments["trunkBatch"], "trunk-batch")
+        self.assertEqual(client.submitted.expected, TRUNK_FENCE)
 
 
 if __name__ == "__main__":

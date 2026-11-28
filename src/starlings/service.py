@@ -601,10 +601,17 @@ class AuthorityService:
         candidate = inputs.get("candidate", {}).get("commit")
         mode = inputs.get("mode")
         promotions = store.connection.execute(
-            "SELECT state, new FROM promotions WHERE plan_id = ? AND target = ? ORDER BY created",
+            "SELECT * FROM promotions WHERE plan_id = ? AND target = ? ORDER BY created",
             (plan_id, window["target"]),
         ).fetchall()
-        if (mode == "promote" and candidate == expected["expectedObjectId"]
+        frozen_policy = inputs.get("policy", {}).get("canonical")
+        managed_selector = type(frozen_policy) is dict and "managed" in frozen_policy
+        if managed_selector:
+            evidence = self._classify_trunk_window(
+                window, inputs, promotions, expected["expectedObjectId"], frozen["digest"],
+                args["evidenceRef"],
+            )
+        elif (mode == "promote" and candidate == expected["expectedObjectId"]
                 and any(row["state"] == "landed" and row["new"] == candidate for row in promotions)):
             evidence = {"resolution": "landed", "target": window["target"], "observed": expected["expectedObjectId"],
                         "inputDigest": frozen["digest"], "evidenceRef": args["evidenceRef"]}
@@ -636,6 +643,191 @@ class AuthorityService:
         )
         return Response(True, {"windowId": closed["id"], "state": closed["state"], "outcome": closed["outcome"],
                                "version": closed["version"], "evidence": evidence})
+
+    def _classify_trunk_window(self, window, inputs, promotions, local_head, input_digest, evidence_ref):
+        """Accept only the same release operation's verified one-target landing."""
+        try:
+            from . import promotion as promotion_owner, trunk_candidates, trunk_proof
+
+            authority = str(self.authority)
+            trust = verifier.current_trust(self.context.store.connection, authority)
+            policy_snapshot = inputs["policy"]
+            if (trust is None or trust["digest"] != policy_snapshot["digest"]
+                    or hashlib.sha256(policy_snapshot["source"].encode("utf-8")).hexdigest() != trust["digest"]):
+                return None
+            policy = verifier.trusted_policy(self.context, trust["digest"])
+            managed = policy_module.managed_topology(policy)
+            target = f"refs/heads/{managed.target}" if managed is not None else None
+            if (managed is None or policy != policy_snapshot["canonical"]
+                    or window["authority"] != authority or window["target"] != target
+                    or inputs.get("authority") != authority or inputs.get("target") != target
+                    or inputs.get("refs", {}).get("target") != target):
+                return None
+            plan_snapshot = inputs["plan"]
+            plan_id = plan_snapshot["id"]
+            plan_row = self.context.store.connection.execute(
+                "SELECT * FROM plans WHERE id=?", (plan_id,),
+            ).fetchone()
+            batch = self.context.store.connection.execute(
+                "SELECT * FROM batches WHERE name=?", (plan_row["batch"],),
+            ).fetchone() if plan_row is not None else None
+            if (plan_row is None or batch is None or batch["authority"] != authority
+                    or batch["policy_digest"] != trust["digest"]
+                    or json.loads(batch["policy"]) != policy
+                    or plan_row["authority"] != authority or plan_row["target"] != target
+                    or plan_row["gate"] != "release"
+                    or json.loads(plan_row["record"]) != plan_snapshot["record"]
+                    or json.loads(plan_row["policy"]) != plan_snapshot["policy"]
+                    or json.loads(plan_row["candidate"]) != inputs["candidate"]):
+                return None
+            model, candidate, stored_policy, _ = verifier.validate_stored_plan(
+                plan_row, self.context.store.connection,
+            )
+            binding = trunk_candidates.validate_plan_binding(
+                self.context.store.connection, plan_row, model, candidate,
+            )
+            if binding is None or stored_policy != policy:
+                return None
+            trunk_inputs, output = binding["inputs"], binding["output"]
+            trunk = inputs["trunk"]
+            current_approvals = [{
+                "approval_id": row["id"], "candidate_id": row["candidate_id"],
+                "by": row["by_identity"], "review": row["review"],
+                "granted_at": row["granted_at"], "expires_at": row["expires_at"],
+                "revoked_at": row["revoked_at"], "record": json.loads(row["record"]),
+            } for row in self.context.store.connection.execute(
+                "SELECT * FROM approvals WHERE plan_id=? ORDER BY id", (plan_id,),
+            ).fetchall()]
+            if (trunk.get("window_id") != window["id"]
+                    or trunk.get("window_id") != trunk_inputs.window_id
+                    or trunk.get("input_id") != trunk_inputs.id
+                    or trunk.get("input_digest") != trunk_inputs.id.split(":", 1)[1]
+                    or trunk.get("candidate_id") != output.id
+                    or trunk.get("candidate_digest") != output.id.split(":", 1)[1]
+                    or trunk.get("candidate_ref") != output.candidate_ref
+                    or trunk.get("no_op") != output.no_op
+                    or trunk_inputs.authority != authority or trunk_inputs.target != target
+                    or trunk_inputs.batch != plan_row["batch"]
+                    or trunk_inputs.base != candidate.get("base")
+                    or candidate.get("authority") != authority
+                    or candidate.get("target") != target
+                    or inputs.get("approvals") != current_approvals):
+                return None
+            branch = managed.target
+            base = candidate.get("base")
+            commit = candidate.get("commit")
+            authority_refs = inputs.get("refs", {}).get("authority")
+            if (authority_refs != {target: base} or local_head != commit
+                    or gitops.ref_value(self.authority, target) != commit
+                    or len(promotions) != 1):
+                return None
+            landed = promotions[0]
+            if (landed["state"] != "landed" or landed["authority"] != authority
+                    or landed["repository"] != authority or landed["target"] != target
+                    or landed["batch"] != plan_row["batch"] or landed["gate"] != "release"
+                    or landed["plan_id"] != plan_id or landed["candidate_id"] != candidate["id"]
+                    or landed["old"] != base or landed["new"] != commit
+                    or landed["observed"] != commit or landed["tree"] != candidate.get("tree")
+                    or json.loads(landed["parents"]) != candidate.get("parents")):
+                return None
+            from .contracts import ApprovalOnlyPromotion, Promotion
+            stored_record = json.loads(landed["record"])
+            if stored_record.get("kind") == "promotion":
+                typed_record = Promotion(
+                    stored_record["plan_id"], stored_record["receipt_id"],
+                    tuple(stored_record["approvals"]), stored_record["target"],
+                    stored_record["old"], stored_record["new"], stored_record["tree"],
+                    tuple(stored_record["parents"]), stored_record["landed_at"],
+                )
+            elif stored_record.get("kind") == "approval-only-promotion":
+                typed_record = ApprovalOnlyPromotion(
+                    stored_record["plan_id"], stored_record["approval_authorization_id"],
+                    tuple(stored_record["approvals"]), stored_record["target"],
+                    stored_record["old"], stored_record["new"], stored_record["tree"],
+                    tuple(stored_record["parents"]), stored_record["landed_at"],
+                )
+            else:
+                return None
+            if (stored_record != typed_record.to_dict()
+                    or typed_record.plan_id != plan_id or typed_record.target != target
+                    or typed_record.old != base or typed_record.new != commit
+                    or typed_record.tree != candidate.get("tree")
+                    or list(typed_record.parents) != candidate.get("parents")
+                    or list(typed_record.approvals) != json.loads(landed["approvals"])):
+                return None
+            if (isinstance(typed_record, Promotion)
+                    and (landed["proof_kind"] != "ci-receipt"
+                         or typed_record.receipt_id != landed["receipt_id"]
+                         or landed["proof_id"] != landed["receipt_id"])
+                    or isinstance(typed_record, ApprovalOnlyPromotion)
+                    and (landed["proof_kind"] != "approval-authorization"
+                         or typed_record.approval_authorization_id != landed["proof_id"])):
+                return None
+
+            if policy["authority"]["mode"] == "local-bare":
+                if (inputs.get("mode") != "promote" or trunk_inputs.window_id != window["id"]
+                        or inputs.get("refs", {}).get("upstream") != {}):
+                    return None
+                unrelated = self.context.store.connection.execute(
+                    "SELECT 1 FROM authority_journal WHERE operation='trunk-provider'",
+                ).fetchall()
+                for row in unrelated:
+                    details = json.loads(row[0])
+                    if details.get("operationId") == window["operation_id"]:
+                        return None
+            elif policy["authority"]["mode"] == "mirror":
+                if inputs.get("mode") != "publish":
+                    return None
+                frozen_upstream = inputs.get("refs", {}).get("upstream")
+                if frozen_upstream != {branch: base}:
+                    return None
+                journals = self.context.store.connection.execute(
+                    "SELECT id,state,details FROM authority_journal WHERE operation='trunk-provider' ORDER BY created,id",
+                ).fetchall()
+                same_operation = []
+                for journal in journals:
+                    details = json.loads(journal["details"])
+                    if details.get("operationId") == window["operation_id"]:
+                        same_operation.append((journal, details))
+                if len(same_operation) != 1:
+                    return None
+                journal, details = same_operation[0]
+                expected_proof = promotion_owner._trunk_proof_bytes(
+                    plan_row=plan_row, candidate=candidate,
+                    inputs=trunk_inputs, output=output,
+                    promotion_id=landed["id"], operation_id=window["operation_id"],
+                    proof_kind=landed["proof_kind"], proof_id=landed["proof_id"],
+                )
+                proof_bytes = bytes.fromhex(details["proofBytes"])
+                proof = trunk_proof.parse_landing_proof(proof_bytes)
+                if (journal["state"] != "complete"
+                        or not upstream._trunk_provider_validate_journal_detail(details, authority, target)
+                        or details.get("authority") != authority or details.get("targetRef") != target
+                        or details.get("expectedProviderOld") != base or details.get("candidate") != commit
+                        or details.get("providerState") != "landed"
+                        or details.get("providerObserved") != commit
+                        or details.get("providerReadback") != "exact-candidate"
+                        or proof_bytes != expected_proof
+                        or hashlib.sha256(proof_bytes).hexdigest() != details.get("proofSha256")
+                        or proof.get("operationId") != window["operation_id"]
+                        or proof.get("windowId") != window["id"]
+                        or proof.get("promotionId") != landed["id"]
+                        or promotion_owner._trunk_provider_journal_evidence(self.context, landed) != "landed"):
+                    return None
+                observed = upstream.heads(self.context.root, policy)
+                if observed != {branch: commit}:
+                    return None
+            else:
+                return None
+            return {
+                "resolution": "landed", "basis": "same-operation-trunk-promotion-and-provider-proof",
+                "target": target, "observed": commit, "promotionId": landed["id"],
+                "inputDigest": input_digest, "evidenceRef": evidence_ref,
+                **({"providerJournalId": journal["id"], "upstreamHead": commit}
+                   if policy["authority"]["mode"] == "mirror" else {}),
+            }
+        except Exception:
+            return None
 
     def _classify_publish_window(self, window, inputs, candidate, local_head, input_digest, evidence_ref):
         """Classify the logical publish outcome using the audit, journal and current refs."""
@@ -877,7 +1069,10 @@ class AuthorityService:
         row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
         if row is None or self.authority is None or row["authority"] != str(self.authority):
             return _failure("invalid_request")
-        if self._managed_queue_batch(row):
+        managed_batch = self._managed_queue_batch(row)
+        if managed_batch is None:
+            return _failure("invalid_request", details={"reason": "stored_batch_policy_invalid"})
+        if managed_batch:
             return _failure("unsupported", details={"reason": "managed_trunk_stage_requires_candidate_workflow"})
         target = f"refs/heads/{row['staging']}"
         if row["staging"] == row["release"] or any(
@@ -901,8 +1096,12 @@ class AuthorityService:
         if any(type(value) is not str or not value for value in (batch, lane, assignment)):
             return _failure("invalid_request")
         row = self.context.store.connection.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
-        if row is not None and self.authority is not None and row["authority"] == str(self.authority) and self._managed_queue_batch(row):
-            return _failure("unsupported", details={"reason": "managed_trunk_enqueue_requires_window_workflow"})
+        if row is not None and self.authority is not None and row["authority"] == str(self.authority):
+            managed_batch = self._managed_queue_batch(row)
+            if managed_batch is None:
+                return _failure("invalid_request", details={"reason": "stored_batch_policy_invalid"})
+            if managed_batch:
+                return _failure("unsupported", details={"reason": "managed_trunk_enqueue_requires_window_workflow"})
         task = self.context.store.connection.execute("SELECT * FROM tasks WHERE batch = ? AND name = ?", (batch, assignment)).fetchone()
         if row is None or task is None or self.authority is None or row["authority"] != str(self.authority) or task["lane"] != lane or task["owner"] != self.authority_context.principal_id:
             return _failure("policy_denied", details={"reason": "assignment_not_owned_by_authenticated_worker"})
@@ -920,7 +1119,7 @@ class AuthorityService:
         try:
             managed = policy_module.managed_topology(json.loads(row["policy"]))
         except (TypeError, ValueError, policy_module.PolicyError):
-            return False
+            return None
         return managed is not None
 
     def _validate_release_advance_request(self, request, *, check_head=True, require_key=False):

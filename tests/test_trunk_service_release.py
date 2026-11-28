@@ -41,7 +41,7 @@ class TrunkServiceFenceTests(unittest.TestCase):
             "deploymentMode": "cooperative", "modeGeneration": "trunk-service-test",
             "modeConfigurationDigest": "sha256:" + "b" * 64,
         })
-        authority_context = AuthorityContext(mode, roles=frozenset({"staging", "policy_role", "worker"}))
+        authority_context = AuthorityContext(mode, roles=frozenset({"staging", "policy_role", "worker", "coordinator"}))
         return mirror, context, AuthorityService(context, authority_context, mirror.authority)
 
     def test_trunk_fence_is_exact_single_target_and_cas_callback_has_no_aliases(self):
@@ -108,6 +108,41 @@ class TrunkServiceFenceTests(unittest.TestCase):
         with self.assertRaises(upstream.Failure):
             fence(current_policy, local_heads, upstream_heads)
 
+    def test_public_authority_sync_uses_one_target_and_publish_discard_are_unsupported(self):
+        mirror, context, service = self.make()
+        expected = service_authority.fence(
+            service, Request("authority.fence.get", {"trunkBatch": "trunk-batch"}),
+        ).data
+        before = context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0]
+        for method, arguments in (
+                ("authority.publish", {"trunkBatch": "trunk-batch", "leaseSeconds": 60}),
+                ("authority.discard", {"trunkBatch": "trunk-batch", "leaseSeconds": 60, "force": False}),
+        ):
+            response = service.submit(Request(method, arguments, expected, f"unsupported-{method}"))
+            self.assertFalse(response.ok)
+            self.assertEqual(response.error.code, "unsupported")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
+        mixed = {**expected, "releaseRef": "refs/heads/main"}
+        malformed = service.submit(Request(
+            "authority.sync", {"trunkBatch": "trunk-batch", "leaseSeconds": 60},
+            mixed, "trunk-authority-sync-mixed-key",
+        ))
+        self.assertFalse(malformed.ok)
+        self.assertEqual(malformed.error.code, "invalid_request")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
+
+        response = service.submit(Request(
+            "authority.sync", {"trunkBatch": "trunk-batch", "leaseSeconds": 60},
+            expected, "trunk-authority-sync-key-001",
+        ))
+        self.assertTrue(response.ok, response.error)
+        data = response.data
+        self.assertEqual(data["authorityHeads"], {"main": mirror.head("main", mirror.authority)})
+        self.assertEqual(data["upstreamHeads"], {"main": mirror.head("main")})
+        self.assertNotIn("release", data["authorityHeads"])
+        self.assertNotIn("staging", data["authorityHeads"])
+        self.assertIn("resultArtifact", data)
+
     def test_managed_batch_stage_and_enqueue_are_rejected_before_operation_or_queue_record(self):
         _mirror, context, service = self.make()
         before = context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0]
@@ -125,6 +160,22 @@ class TrunkServiceFenceTests(unittest.TestCase):
         self.assertFalse(enqueue.ok)
         self.assertEqual(stage.error.code, "unsupported")
         self.assertEqual(enqueue.error.code, "unsupported")
+        self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
+        context.store.connection.execute(
+            "UPDATE batches SET policy=? WHERE name=?", ("not-json", "trunk-batch"),
+        )
+        malformed_stage = service.submit(Request(
+            "candidate.stage", {"batch": "trunk-batch", "laneIds": ["ledger"]},
+            {"resourceVersion": 0, "expectedRef": "refs/heads/", "expectedObjectId": None},
+            "trunk-stage-malformed-key",
+        ))
+        malformed_enqueue = service.submit(Request(
+            "release.enqueue", {"batch": "trunk-batch", "laneId": "ledger", "assignmentId": "task"},
+            {"resourceVersion": 0, "expectedRef": "refs/heads/", "expectedObjectId": None},
+            "trunk-enqueue-malformed-key",
+        ))
+        self.assertEqual(malformed_stage.error.code, "invalid_request")
+        self.assertEqual(malformed_enqueue.error.code, "invalid_request")
         self.assertEqual(context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], before)
 
 
