@@ -31,3 +31,18 @@ checkout.
 | Schema 10 to 11 migration and migration regressions | 18 tests passed, exit 0 | [store-migrations.log](store-migrations.log), [store-migrations.exit](store-migrations.exit) |
 | Operator private-term guard | 14 tests passed, exit 0 | [operator-guard.log](operator-guard.log), [operator-guard.exit](operator-guard.exit) |
 | Ruff | passed, exit 0 | [ruff.log](ruff.log), [ruff.exit](ruff.exit) |
+
+## Snapshot persistence follow-up
+
+A focused race regression mutates the caller-owned Candidate and Assembly
+objects, plus the caller's evidence list, during the Git verification calls.
+The persisted JSON and content ID remain tied to the deep-frozen validated
+record. Ordinary in-place dictionary union (`|=`) is also rejected by the
+immutable record view.
+
+| Check | Result | Log |
+| --- | --- | --- |
+| Updated provenance suite including the mutation-during-verification regression | 10 tests passed, exit 0 | [followup-provenance.log](followup-provenance.log), [followup-provenance.exit](followup-provenance.exit) |
+| Gated stage promotion | 1 test passed, exit 0 | [followup-gated-stage-promotion.log](followup-gated-stage-promotion.log), [followup-gated-stage-promotion.exit](followup-gated-stage-promotion.exit) |
+| Operator private-term guard | 14 tests passed, exit 0 | [followup-operator-guard.log](followup-operator-guard.log), [followup-operator-guard.exit](followup-operator-guard.exit) |
+| Ruff | passed, exit 0 | [followup-ruff.log](followup-ruff.log), [followup-ruff.exit](followup-ruff.exit) |

@@ -1,0 +1,6 @@
+test_staging_gate_each_lane_promotes_then_continues (test_promotion.GatedAssemblyTests.test_staging_gate_each_lane_promotes_then_continues) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.551s
+
+OK

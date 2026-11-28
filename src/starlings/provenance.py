@@ -28,7 +28,7 @@ class _FrozenDict(dict):
     def _immutable(self, *args, **kwargs):
         raise TypeError("provenance records are immutable")
 
-    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = _immutable
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _immutable
 
     def __deepcopy__(self, memo):
         return {deepcopy(key, memo): deepcopy(value, memo) for key, value in self.items()}
@@ -225,10 +225,10 @@ def record_staged_candidate(store, repository, *, authority, target_ref, base_he
         "candidate_commit": candidate.commit,
         "first_parent": record.first_parent,
         "parents_json": json.dumps(record.parents, separators=(",", ":")),
-        "candidate_record_json": _canonical(candidate_record),
-        "assembly_record_json": json.dumps(assembly_record, sort_keys=True, separators=(",", ":")),
-        "policy_digest": policy_digest,
-        "evidence_refs_json": json.dumps(tuple(evidence_refs), separators=(",", ":")),
+        "candidate_record_json": _canonical(record.candidate_record),
+        "assembly_record_json": _canonical(record.assembly_record),
+        "policy_digest": record.policy_digest,
+        "evidence_refs_json": json.dumps(record.evidence_refs, separators=(",", ":")),
     }
     with _transaction(store, connection) as tx:
         _insert_immutable(tx, "staged_candidate_provenance", ("record_id", record.id), values, store.clock())

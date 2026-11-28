@@ -3,6 +3,7 @@ import unittest
 import copy
 import json
 import sqlite3
+from unittest.mock import patch
 
 from fixtures import Fixture, git
 from starlings import promotion, provenance, runner, signer, verifier
@@ -153,6 +154,8 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(record.to_dict()["candidate_record"]["target"], "refs/heads/dev")
         with self.assertRaises(TypeError):
             record.candidate_record["target"] = "refs/heads/other"
+        with self.assertRaises(TypeError):
+            record.candidate_record |= {"target": "refs/heads/other"}
 
         for bad_candidate in (
             {**fresh_candidate, "kind": "other"},
@@ -172,6 +175,61 @@ class ProvenanceTests(unittest.TestCase):
                 fresh_candidate["commit"], fresh_candidate["parents"][0], tuple(fresh_candidate["parents"]),
                 fresh_candidate, forged_assembly,
             )
+
+    def test_original_inputs_mutated_during_git_checks_cannot_change_persisted_content(self):
+        f = self.fixture
+        self.assertEqual(f.call("prepare", "b1", ["ledger"], str(f.authority))[0], "ok")
+        assigned = f.call("assign", "b1", "change", "ledger", "worker-a", [])[1]
+        head = f.work(assigned["worktree"], {"ledger.txt": "total = 1\n"}, "ledger change")
+        self.assertEqual(f.call("handoff", "b1", "change", head, "review:change", [])[0], "ok")
+        self.assertEqual(f.call("assemble", "b1", "ledger")[0], "ok")
+        self.assertEqual(f.call("freeze", "b1", "ledger")[0], "ok")
+
+        original_writer = provenance.record_staged_candidate
+        observed = {}
+
+        def mutate_after_snapshot(store, repository, **kwargs):
+            candidate_record = kwargs["candidate_record"]
+            assembly_record = kwargs["assembly_record"]
+            kwargs.pop("evidence_refs", None)
+            evidence_refs = []
+            observed.update({
+                "candidate_record": copy.deepcopy(candidate_record),
+                "assembly_record": copy.deepcopy(assembly_record),
+                "evidence_refs": evidence_refs,
+            })
+            resolve = provenance.gitops.resolve
+            mutated = False
+
+            def mutate_inputs(repo, ref):
+                nonlocal mutated
+                if not mutated:
+                    candidate_record["target"] = "refs/heads/forged"
+                    assembly_record["batch"] = "forged"
+                    evidence_refs.append("evidence:" + "a" * 64)
+                    mutated = True
+                return resolve(repo, ref)
+
+            with patch("starlings.provenance.gitops.resolve", side_effect=mutate_inputs):
+                observed["record"] = original_writer(
+                    store, repository, **kwargs, evidence_refs=evidence_refs,
+                )
+            return observed["record"]
+
+        with patch("starlings.batches.provenance.record_staged_candidate", side_effect=mutate_after_snapshot):
+            staged = f.call("stage", "b1", ["ledger"])
+        self.assertEqual(staged[0], "ok", getattr(staged[1], "message", staged[1]))
+        self.assertEqual(observed["record"].candidate_record["target"], "refs/heads/dev")
+        self.assertEqual(observed["record"].assembly_record["batch"], "b1")
+        self.assertEqual(candidate_record_value := staged[1]["candidates"][0]["candidate"], observed["candidate_record"])
+        self.assertEqual(assembly_record_value := staged[1]["candidates"][0]["assembly"], observed["assembly_record"])
+        self.assertNotEqual(observed["record"].evidence_refs, tuple(observed["evidence_refs"]))
+        with Store(f.state / "starlings.db") as store:
+            row = store.connection.execute("SELECT * FROM staged_candidate_provenance WHERE candidate_id=?", (staged[1]["candidates"][0]["id"],)).fetchone()
+            self.assertEqual(row["record_id"], observed["record"].id)
+            self.assertEqual(json.loads(row["candidate_record_json"]), candidate_record_value)
+            self.assertEqual(json.loads(row["assembly_record_json"]), assembly_record_value)
+            self.assertEqual(json.loads(row["evidence_refs_json"]), [])
 
     def test_first_parent_must_be_recorded_baseline_and_actual_git_parent(self):
         f = self.fixture
