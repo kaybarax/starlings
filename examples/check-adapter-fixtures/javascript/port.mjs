@@ -91,16 +91,24 @@ if (verb === 'describe') {
 } else {
   const result = spawnSync(process.execPath, ['--test', ...files.map(file => join('tests', file))], { cwd: root, encoding: null, maxBuffer: 1024 * 1024, windowsHide: true });
   if (result.error) {
-    emit({ schema: 1, kind: 'check-port-evidence', status: 'infrastructure_failure', candidate_id: args['--candidate-id'], candidate_fingerprint: candidateFingerprint, binding_fingerprint: bindingFingerprint, base: args['--base'], head: args['--head'], plan_fingerprint: args['--plan-fingerprint'], checks: [], reason: 'Unable to start the Node test runner' });
+    const started = ['ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(result.error.code);
+    const response = { schema: 1, kind: 'check-port-evidence', status: 'infrastructure_failure', candidate_id: args['--candidate-id'], candidate_fingerprint: candidateFingerprint, binding_fingerprint: bindingFingerprint, base: args['--base'], head: args['--head'], plan_fingerprint: args['--plan-fingerprint'], checks: [], reason: 'Node test runner spawn or supervision failed' };
+    if (started) {
+      const stdout = bounded(result.stdout ?? Buffer.alloc(0));
+      const stderr = bounded(result.stderr ?? Buffer.alloc(0));
+      response.checks = [{ id: 'unit', status: 'infrastructure_failure', evidence: { stdout, stderr, truncated: (result.stdout?.length ?? 0) > evidenceLimit || (result.stderr?.length ?? 0) > evidenceLimit, supervision_error: result.error.code } }];
+    }
+    emit(response);
     process.exit(4);
   }
-  const code = result.status ?? 4;
-  const status = code === 0 ? 'passed' : code === 4 ? 'infrastructure_failure' : 'failed';
+  const code = result.status;
+  const interrupted = code === null && result.signal !== null;
+  const status = interrupted ? 'infrastructure_failure' : code === 0 ? 'passed' : code === null ? 'infrastructure_failure' : 'failed';
   const stdout = bounded(result.stdout ?? Buffer.alloc(0));
   const stderr = bounded(result.stderr ?? Buffer.alloc(0));
   if (stdout) process.stderr.write(stdout);
   if (stderr) process.stderr.write(stderr);
-  const evidence = { exit_code: code, stdout, stderr, truncated: (result.stdout?.length ?? 0) > evidenceLimit || (result.stderr?.length ?? 0) > evidenceLimit };
-  emit({ schema: 1, kind: 'check-port-evidence', status, candidate_id: args['--candidate-id'], candidate_fingerprint: candidateFingerprint, binding_fingerprint: bindingFingerprint, base: args['--base'], head: args['--head'], plan_fingerprint: args['--plan-fingerprint'], checks: [{ id: 'unit', status, evidence }], ...(status === 'passed' ? {} : { reason: `Node test runner exited with status ${code}` }) });
+  const evidence = { exit_code: code, signal: result.signal, stdout, stderr, truncated: (result.stdout?.length ?? 0) > evidenceLimit || (result.stderr?.length ?? 0) > evidenceLimit };
+  emit({ schema: 1, kind: 'check-port-evidence', status, candidate_id: args['--candidate-id'], candidate_fingerprint: candidateFingerprint, binding_fingerprint: bindingFingerprint, base: args['--base'], head: args['--head'], plan_fingerprint: args['--plan-fingerprint'], checks: [{ id: 'unit', status, evidence }], ...(status === 'passed' ? {} : { reason: interrupted ? `Node test runner terminated by signal ${result.signal}` : `Node test runner exited with status ${code}` }) });
   process.exit(status === 'passed' ? 0 : status === 'failed' ? 1 : 4);
 }
