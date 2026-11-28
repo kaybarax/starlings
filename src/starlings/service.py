@@ -10,11 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from importlib.resources import files
 import json
+import hashlib
 from pathlib import Path
 import secrets
 from typing import Mapping, Protocol
 
-from . import audit, batches, gitops, promotion, provenance, staging_queue, verifier, weakening
+from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
 from .errors import ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -179,6 +180,7 @@ class AuthorityService:
             "capabilities.get", "resource.list", "policy.trust",
             "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
             "release.advance",
+            "recovery.reconcile",
             "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
         })
@@ -290,6 +292,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke"}:
             return self.submit(request)
+        if isinstance(request, Request) and request.method == "recovery.reconcile":
+            return self._reconcile_abandoned_window(request)
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
@@ -325,11 +329,230 @@ class AuthorityService:
             return _failure("parked_conflict")
         if request.method == "release.advance":
             return self._advance_release(request)
+        if request.method == "recovery.reconcile":
+            return _failure("unsupported")
         if request.method in {"approval.create", "approval.revoke"}:
             return self._approval(request, authority_result)
         if request.method in {"test_weakening.approve", "test_weakening.revoke"}:
             return self._test_weakening(request, authority_result)
         return _failure("unsupported", f"method {request.method!r} is not implemented")
+
+    def _reconcile_abandoned_window(self, request):
+        """Reconcile one release window only from trusted coordinator context and observed durable truth."""
+        invalid = self._validate_request(request)
+        if invalid:
+            return _failure("invalid_request", invalid)
+        if (set(request.arguments) != {"resourceType", "windowId", "requestDigest", "inputDigest", "evidenceRef"}
+                or request.arguments.get("resourceType") != "release-window"
+                or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}):
+            return _failure("invalid_request")
+        args, expected = request.arguments, request.expected
+        if (type(args["windowId"]) is not str or not args["windowId"]
+                or type(args["requestDigest"]) is not str or len(args["requestDigest"]) != 64
+                or any(char not in "0123456789abcdef" for char in args["requestDigest"])
+                or type(args["inputDigest"]) not in (str, type(None))
+                or (type(args["inputDigest"]) is str and (len(args["inputDigest"]) != 64 or any(char not in "0123456789abcdef" for char in args["inputDigest"])))
+                or type(args["evidenceRef"]) is not str or not args["evidenceRef"]
+                or type(expected["resourceVersion"]) is not int or expected["resourceVersion"] < 1
+                or type(expected["expectedRef"]) is not str or not expected["expectedRef"]
+                or type(expected["expectedObjectId"]) is not str or len(expected["expectedObjectId"]) not in (40, 64)
+                or any(char not in "0123456789abcdef" for char in expected["expectedObjectId"])):
+            return _failure("invalid_request")
+        authority_result, denial = self._authorize("recovery.reconcile")
+        if denial:
+            try:
+                operation_id = self._record_denied("recovery.reconcile")
+            except audit.AuditFailure as exc:
+                return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
+            return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
+        if self.authority is None:
+            return _failure("unsupported")
+        operation_id = "reconcile_" + secrets.token_hex(16)
+        evaluation = self._audit_evaluation("recovery.reconcile")
+        audit_context = audit.AuditContext(
+            "corr_" + operation_id[10:], operation_id, "recovery.reconcile",
+            self.authority_context.principal_id, self.authority_context.mode.deployment_mode,
+            self.authority_context.mode.generation, self.authority_context.mode.digest,
+            (evaluation,), authority_decision=authority_result,
+        )
+        try:
+            audit.append(self.context.store, audit_context, "intent", expected={
+                "windowId": args["windowId"], "resourceVersion": expected["resourceVersion"],
+                "requestDigest": args["requestDigest"], "inputDigest": args["inputDigest"],
+                "target": expected["expectedRef"], "evidenceRef": args["evidenceRef"],
+            })
+            with audit.operation_scope(self.context.store, audit_context):
+                response = self._reconcile_window_from_observed_state(args, expected, audit_context)
+            outcome = response.data.get("outcome", "reconciliation-required") if response.ok and type(response.data) is dict else "reconciliation-required"
+            audit.append(self.context.store, audit_context, "outcome", outcome=outcome)
+            return response
+        except Exception:
+            return _failure("parked_conflict")
+
+    def _reconcile_window_from_observed_state(self, args, expected, audit_context):
+        store = self.context.store
+        window = release_windows.get(store, args["windowId"])
+        if (window is None or window["authority"] != str(self.authority)
+                or window["version"] != expected["resourceVersion"]
+                or window["target"] != expected["expectedRef"]
+                or window["request_digest"] != args["requestDigest"]
+                or window["state"] not in {"open", "parked", "ambiguous"}):
+            return _failure("stale_candidate")
+        if gitops.ref_value(self.authority, window["target"]) != expected["expectedObjectId"]:
+            return _failure("stale_candidate")
+        owner_lease = store.connection.execute(
+            "SELECT owner, token, expires FROM leases WHERE resource = ?",
+            ("release-window:" + window["id"],),
+        ).fetchone()
+        binding = release_windows._window_binding(store, store.connection.execute(
+            "SELECT * FROM release_windows WHERE id = ?", (window["id"],),
+        ).fetchone())
+        if (binding["resource"] != "release-window:" + window["id"]
+                or binding["requestDigest"] != window["request_digest"]
+                or binding["target"] != window["target"]
+                or binding["owner"] != window["operation_id"]
+                or binding["authorityDigest"] != hashlib.sha256(window["authority"].encode("utf-8")).hexdigest()
+                or binding["correlationId"] != window["correlation_id"]):
+            return _failure("parked_conflict", details={"reason": "release_lease_binding_missing_or_replaced"})
+        if owner_lease is not None and (
+                owner_lease["owner"] != window["operation_id"]
+                or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding["tokenDigest"]):
+            return _failure("parked_conflict", details={"reason": "release_lease_binding_missing_or_replaced"})
+        if owner_lease is not None and owner_lease["expires"] > store.clock():
+            return _failure("parked_conflict", details={"reason": "release_owner_lease_live"})
+        frozen = release_windows.frozen_inputs(store, window["id"])
+        if frozen is None:
+            if args["inputDigest"] is not None:
+                return _failure("stale_candidate")
+            permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
+            updated = release_windows.mark_ambiguous(
+                store, window["id"], expected["resourceVersion"], reconciler=permit,
+                evidence={"reason": "release_inputs_not_frozen; outcome_not_established",
+                          "target": window["target"], "observed": expected["expectedObjectId"]},
+            )
+            return Response(True, {"windowId": updated["id"], "state": updated["state"], "outcome": "ambiguous",
+                                   "version": updated["version"], "reason": "release_inputs_not_frozen; outcome_not_established"})
+        if (frozen["digest"] != args["inputDigest"]
+                or hashlib.sha256(json.dumps(frozen["inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest() != frozen["digest"]):
+            return _failure("stale_candidate")
+        inputs = frozen["inputs"]
+        plan_id = inputs.get("plan", {}).get("id")
+        candidate = inputs.get("candidate", {}).get("commit")
+        mode = inputs.get("mode")
+        promotions = store.connection.execute(
+            "SELECT state, new FROM promotions WHERE plan_id = ? AND target = ? ORDER BY created",
+            (plan_id, window["target"]),
+        ).fetchall()
+        if (mode == "promote" and candidate == expected["expectedObjectId"]
+                and any(row["state"] == "landed" and row["new"] == candidate for row in promotions)):
+            evidence = {"resolution": "landed", "target": window["target"], "observed": expected["expectedObjectId"],
+                        "inputDigest": frozen["digest"], "evidenceRef": args["evidenceRef"]}
+        elif (mode == "promote" and expected["expectedObjectId"] == inputs.get("refs", {}).get("authority", {}).get(window["target"])
+              and not promotions):
+            evidence = {"resolution": "not-applied", "target": window["target"], "observed": expected["expectedObjectId"],
+                        "inputDigest": frozen["digest"], "evidenceRef": args["evidenceRef"]}
+        elif mode == "publish":
+            if any(row["state"] == "landed" and row["new"] == candidate for row in promotions):
+                evidence = self._classify_publish_window(window, inputs, candidate, expected["expectedObjectId"], frozen["digest"], args["evidenceRef"])
+            else:
+                evidence = None
+        else:
+            evidence = None
+        if evidence is None:
+            permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
+            updated = release_windows.mark_ambiguous(
+                store, window["id"], expected["resourceVersion"], reconciler=permit,
+                evidence={"reason": "durable_journal_and_observed_refs_do_not_establish_outcome",
+                          "target": window["target"], "observed": expected["expectedObjectId"],
+                          "inputDigest": frozen["digest"]},
+            )
+            return Response(True, {"windowId": updated["id"], "state": updated["state"], "outcome": "ambiguous",
+                                   "version": updated["version"], "reason": "durable_journal_and_observed_refs_do_not_establish_outcome"})
+        permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
+        closed = release_windows.close(
+            store, window["id"], expected["resourceVersion"], "reconciled",
+            evidence=evidence, reconciler=permit,
+        )
+        return Response(True, {"windowId": closed["id"], "state": closed["state"], "outcome": closed["outcome"],
+                               "version": closed["version"], "evidence": evidence})
+
+    def _classify_publish_window(self, window, inputs, candidate, local_head, input_digest, evidence_ref):
+        """Classify the logical publish outcome using the audit, journal and current refs."""
+        try:
+            connection = self.context.store.connection
+            authority = str(self.authority)
+            trust = verifier.current_trust(connection, authority)
+            if trust is None or trust["digest"] != inputs["policy"]["digest"]:
+                return None
+            policy = upstream.governing(self.context, self.authority, trusted_only=True)
+            if policy != inputs["policy"]["canonical"]:
+                return None
+            release_branch, staging_branch = upstream.branches(policy)
+            release_ref, staging_ref = f"refs/heads/{release_branch}", f"refs/heads/{staging_branch}"
+            if window["target"] != release_ref or candidate != local_head:
+                return None
+            local_staging = gitops.ref_value(self.authority, staging_ref)
+            frozen_refs = inputs.get("refs", {}).get("upstream", {})
+            pre = {release_branch: frozen_refs.get(release_branch), staging_branch: frozen_refs.get(staging_branch)}
+            if not all(type(value) is str and len(value) in (40, 64) for value in pre.values()):
+                return None
+            observed_tuple = upstream.heads(self.authority, policy)
+            observed = {release_branch: observed_tuple[0], staging_branch: observed_tuple[1]}
+            publish_staging = bool(policy["authority"].get("publish_staging", False))
+            post = {release_branch: candidate, staging_branch: candidate if publish_staging else pre[staging_branch]}
+            local_pre_staging = inputs.get("refs", {}).get("authority", {}).get(staging_ref)
+            local_post_staging = candidate if publish_staging else local_pre_staging
+            if type(local_pre_staging) is not str:
+                return None
+            journal_rows = connection.execute(
+                "SELECT id, state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created",
+            ).fetchall()
+            matching = []
+            for row in journal_rows:
+                details = json.loads(row["details"])
+                same_subject = details.get("authority") == authority and details.get("commit") == candidate
+                same_operation = details.get("operationId") == window["operation_id"]
+                same_correlation = details.get("correlationId") == window["correlation_id"]
+                if same_subject or same_operation or same_correlation:
+                    if not (same_subject and same_operation and same_correlation):
+                        return None
+                    matching.append((row, details))
+            if len(matching) > 1:
+                return None
+            if not matching and observed == pre and local_staging == local_pre_staging:
+                # The immutable window intent binds the original audited operation.
+                # upstream.run commits a git/push event before starting Git.
+                push_events = connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'",
+                    (window["operation_id"],),
+                ).fetchall()
+                if any(json.loads(event["record"]).get("operation") == "push" for event in push_events):
+                    return None
+                return {"resolution": "not-published", "basis": "no-publish-intent-or-push-dispatch",
+                        "target": window["target"], "localHead": local_head,
+                        "upstreamHeads": observed, "inputDigest": input_digest, "evidenceRef": evidence_ref}
+            if not matching:
+                return None
+            row, details = matching[0]
+            expected_refspecs = [f"{candidate}:refs/heads/{release_branch}"]
+            if publish_staging:
+                expected_refspecs.append(f"{candidate}:refs/heads/{staging_branch}")
+            if (details.get("upstream") != upstream.redact(policy["authority"]["upstream"])
+                    or details.get("expected") != pre or details.get("publish_staging") is not publish_staging
+                    or details.get("refspecs") != expected_refspecs):
+                return None
+            if (row["state"] in {"intent", "ambiguous", "complete"} and observed == post and post != pre
+                    and local_staging == local_post_staging):
+                # The classification is scoped to the observed publication postcondition.
+                return {"resolution": "published", "basis": "observed-publication-postcondition",
+                        "journalId": row["id"], "journalState": row["state"],
+                        "target": window["target"], "localHead": local_head, "upstreamHeads": observed,
+                        "inputDigest": input_digest, "evidenceRef": evidence_ref}
+            # A dispatched push can have applied and then been externally reverted.
+            # Nonzero status plus pre-heads cannot establish historical nonpublication.
+        except Exception:
+            return None
+        return None
 
     def accept_operation(self, request: Request) -> Response:
         """Durably accept a supported mutation without starting its owner."""

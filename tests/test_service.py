@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import batches, promotion, verifier
+from starlings import audit, batches, gitops, promotion, release_windows, verifier
 from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext,
@@ -41,7 +41,12 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(result.data["serviceMode"], "cooperative")
         self.assertEqual(
             result.data["supportedMethods"],
-            ["approval.create", "approval.revoke", "candidate.stage", "capabilities.get", "history.accept_out_of_band", "policy.trust", "provenance.baseline.set", "release.advance", "release.enqueue", "resource.list", "test_weakening.approve", "test_weakening.revoke"],
+            [
+                "approval.create", "approval.revoke", "candidate.stage", "capabilities.get",
+                "history.accept_out_of_band", "policy.trust", "provenance.baseline.set",
+                "recovery.reconcile", "release.advance", "release.enqueue", "resource.list",
+                "test_weakening.approve", "test_weakening.revoke",
+            ],
         )
         self.assertIn("authority.operations.durable.v1", result.data["capabilityIds"])
         self.assertNotIn("durable_operations", result.data["deferredFeatures"])
@@ -230,6 +235,61 @@ class AuthorityServiceTests(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertEqual(result.error.code, "unsupported")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_release_window_reconcile_requires_coordinator_and_refuses_live_owner(self):
+        authority = str(self.fixture.authority)
+        target = "refs/heads/main"
+        head = gitops.ref_value(self.fixture.authority, target)
+        with audit.scope(self.context.store, method="release.execute", operation_id="live-release", correlation_id="corr-live-release") as context:
+            window = release_windows.begin(
+                self.context.store, authority, target, operation_id=context.operation_id,
+                correlation_id=context.correlation_id, request_digest="a" * 64, seconds=120,
+                protected_targets=(f"target:{authority}:refs/heads/main", f"target:{authority}:refs/heads/dev"),
+            )
+        arguments = {"resourceType": "release-window", "windowId": window["id"],
+                     "requestDigest": "a" * 64, "inputDigest": None, "evidenceRef": "operator:ticket-1"}
+        expected = {"resourceVersion": window["version"], "expectedRef": target, "expectedObjectId": head}
+        denied = AuthorityService(self.context, cooperative_context(), self.fixture.authority).call(
+            Request("recovery.reconcile", arguments, expected),
+        )
+        self.assertFalse(denied.ok)
+        self.assertEqual(denied.error.code, "policy_denied")
+        coordinator = AuthorityService(
+            self.context, cooperative_context(principal_id="coordinator-1", roles=frozenset({"coordinator"})),
+            self.fixture.authority,
+        )
+        live = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertFalse(live.ok)
+        self.assertEqual(live.error.code, "parked_conflict")
+        current = release_windows.get(self.context.store, window["id"])
+        self.assertEqual((current["state"], current["version"]), ("open", 1))
+        expiry = self.context.store.connection.execute(
+            "SELECT expires FROM leases WHERE resource = ?", (window["_lease"]["resource"],),
+        ).fetchone()["expires"]
+        now = [expiry + 1]
+        self.context.store.clock = lambda: now[0]
+        self.context.store.connection.execute(
+            "UPDATE leases SET token = 'replacement' WHERE resource = ?", (window["_lease"]["resource"],),
+        )
+        replaced = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertFalse(replaced.ok)
+        self.assertEqual(replaced.error.code, "parked_conflict")
+        self.assertEqual(release_windows.get(self.context.store, window["id"])["state"], "open")
+        self.context.store.connection.execute(
+            "UPDATE leases SET token = ? WHERE resource = ?", (window["_lease"]["token"], window["_lease"]["resource"]),
+        )
+        target_lease = self.context.store.acquire(f"target:{authority}:refs/heads/main", "live-substep", 120)
+        abandoned = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertFalse(abandoned.ok)
+        self.assertEqual(abandoned.error.code, "parked_conflict")
+        self.assertEqual(release_windows.get(self.context.store, window["id"])["state"], "open")
+        now[0] = target_lease["expires"] + 1
+        self.context.store.connection.execute("DELETE FROM leases WHERE resource = ?", (window["_lease"]["resource"],))
+        abandoned = coordinator.call(Request("recovery.reconcile", arguments, expected))
+        self.assertTrue(abandoned.ok, abandoned.error)
+        self.assertEqual((abandoned.data["state"], abandoned.data["outcome"], abandoned.data["version"]),
+                         ("ambiguous", "ambiguous", 2))
+        self.assertIsNotNone(release_windows.active(self.context.store, authority, target))
 
     def test_immediate_errors_use_owned_versioned_messages_and_remediations(self):
         results = (

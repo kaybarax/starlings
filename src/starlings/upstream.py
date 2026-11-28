@@ -216,12 +216,15 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
     held = []
     try:
         for branch in sorted(set(branches(policy))):
-            held.append(ctx.store.acquire(
+            lease = ctx.store.acquire(
                 f"target:{authority}:refs/heads/{branch}", owner, seconds,
                 admission_check=lambda connection: release_windows.require_write_admission(
                     ctx.store, str(authority), release_permit, connection=connection,
                 ),
-            ))
+            )
+            if release_permit is not None:
+                lease["_release_permit"] = release_permit
+            held.append(lease)
     except LeaseHeld as exc:
         for lease in held:
             ctx.store.release(lease)
@@ -273,6 +276,12 @@ def journal(ctx, operation, state, details, journal_id=None):
     c = ctx.store.connection
     now = ctx.store.clock()
     if journal_id is None:
+        details = dict(details)
+        active = audit.current()
+        if active is not None and active[0] is ctx.store:
+            audit_context = active[1]
+            details["operationId"] = audit_context.operation_id
+            details["correlationId"] = audit_context.correlation_id
         journal_id = "authority-" + secrets.token_hex(16)
         c.execute("INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES (?, ?, ?, ?, ?, ?)", (journal_id, operation, state, json.dumps(details, sort_keys=True), now, now))
     else:

@@ -310,6 +310,7 @@ class ReleaseFlowTests(ReleaseCase):
 
     def test_approval_only_release_cannot_replace_frozen_grant_after_target_lease(self):
         from test_promotion import Clock
+        from starlings import store as store_module
 
         m = self.make()
         m.clock = Clock(1_000_000_000)
@@ -361,11 +362,29 @@ class ReleaseFlowTests(ReleaseCase):
                 "approval-release-race-001",
             )).ok)
         replacement_attempt = {}
+        heartbeat_renewed = threading.Event()
+        last_heartbeat_time = [m.clock()]
+        original_renew_in = store_module.Store.renew_in
+
+        def observe_heartbeat(instance, connection, lease, seconds, deadline):
+            renewed = original_renew_in(instance, connection, lease, seconds, deadline)
+            if instance.clock is m.clock and threading.current_thread() is not threading.main_thread():
+                last_heartbeat_time[0] = instance.clock()
+                heartbeat_renewed.set()
+            return renewed
 
         def replace_after_freeze(point, _info):
             if point != "target-lease":
                 return
-            m.clock.advance(61)
+            # Keep the release operation live while the target lease expires.
+            # The real heartbeat thread renews the same window lease after each
+            # injected-clock step; the lease's total deadline remains immutable.
+            for _ in range(61):
+                expected_time = m.clock() + 1
+                m.clock.advance(1)
+                while last_heartbeat_time[0] < expected_time:
+                    self.assertTrue(heartbeat_renewed.wait(2), "release heartbeat did not renew after injected clock step")
+                    heartbeat_renewed.clear()
             with m.context() as ctx:
                 try:
                     promotion.approve_principal(ctx, plan_id, "late-reviewer", 86400, "review:late")
@@ -375,7 +394,11 @@ class ReleaseFlowTests(ReleaseCase):
                     replacement_attempt["inserted"] = True
 
         authority_main_before = m.head("main", m.authority)
-        result = self.release(m, "publish", "blocked", hook=replace_after_freeze)
+        with (
+            patch("starlings.release_windows._HEARTBEAT_INTERVAL_MAX", 0.001),
+            patch.object(store_module.Store, "renew_in", observe_heartbeat),
+        ):
+            result = self.release(m, "publish", "blocked", hook=replace_after_freeze)
         self.assertEqual(result.code, "approval-required")
         self.assertEqual(replacement_attempt["failure"].code, "lease-held")
         self.assertFalse(replacement_attempt.get("inserted"))

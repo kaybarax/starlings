@@ -67,9 +67,18 @@ class StagingQueueTests(unittest.TestCase):
             mode="cooperative", generation="queue-test",
             configuration_digest="sha256:" + "c" * 64,
         ):
+            lease = window.get("_lease")
+            if lease is None:
+                row = self.context.store.connection.execute(
+                    "SELECT owner, token, expires FROM leases WHERE resource = ?",
+                    ("release-window:" + window["id"],),
+                ).fetchone()
+                if row is not None:
+                    lease = {"resource": "release-window:" + window["id"], **dict(row)}
+            permit = release_windows.issue_write_permit(self.context.store, window["id"], lease) if outcome != "reconciled" else None
             return release_windows.close(
                 self.context.store, window["id"], window["version"], outcome,
-                evidence=evidence or {"observed": self.head},
+                evidence=evidence or {"observed": self.head}, permit=permit,
             )
 
     def test_window_queue_survives_reopen_and_generic_execute_cannot_bypass(self):
@@ -322,9 +331,9 @@ class StagingQueueTests(unittest.TestCase):
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM candidates").fetchone()[0], 0)
         self.assertEqual(self.fixture.head("dev"), self.head)
 
-    def test_closed_success_failure_and_reconciled_windows_each_allow_revalidated_drain(self):
+    def test_closed_success_and_failure_windows_each_allow_revalidated_drain(self):
         coordinator = self.service()
-        for index, outcome in enumerate(("success", "failure", "reconciled")):
+        for index, outcome in enumerate(("success", "failure")):
             with self.subTest(outcome=outcome):
                 name = f"window-drain-outcome-{index}"
                 window = self.open_window(name)
@@ -342,6 +351,61 @@ class StagingQueueTests(unittest.TestCase):
                 ))
                 self.assertTrue(response.ok, response.error)
                 self.assertEqual(coordinator.get_operation(parent).data["state"], "succeeded")
+
+    def test_authorized_evidence_reconciliation_closes_window_before_queue_drain(self):
+        name = "window-drain-authorized-reconcile"
+        protected = (f"target:{self.fixture.authority}:refs/heads/main",
+                     f"target:{self.fixture.authority}:refs/heads/dev")
+        window = self.open_window(name, protected_targets=protected)
+        coordinator = self.service()
+        parent = coordinator.accept_operation(self.stage_request(key="queue-stage-authorized-reconcile")).data["operation"]["id"]
+        inputs = {
+            "authority": str(self.fixture.authority), "target": "refs/heads/main", "mode": "promote",
+            "refs": {"authority": {"refs/heads/main": self.head, "refs/heads/dev": self.fixture.head("dev")}},
+            "candidate": {"commit": "1" * 40}, "plan": {"id": "plan-no-promotion"},
+        }
+        with audit.scope(
+            self.context.store, method="release.execute", operation_id=name,
+            correlation_id="corr-" + name, principal_id="release-owner",
+            mode="cooperative", generation="queue-test", configuration_digest="sha256:" + "c" * 64,
+        ):
+            frozen = release_windows.freeze_inputs(self.context.store, window["id"], inputs)
+        # A queue child remains held while the release owner lease is live.
+        held = coordinator.submit(Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent, "expectedRef": self.target,
+             "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-authorized-reconcile-held",
+        ))
+        self.assertTrue(held.ok, held.error)
+        self.assertFalse(held.data["advanced"])
+        expiry = self.context.store.connection.execute(
+            "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+        ).fetchone()["expires"]
+        self.context.store.clock = lambda: expiry + 1
+        release_coordinator = InProcessClient(AuthorityService(
+            self.context, AuthorityContext(mode(), principal_id="coordinator-1", roles=frozenset({"coordinator"})),
+            self.fixture.authority,
+        ))
+        reconciled = release_coordinator.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window["id"],
+             "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+             "evidenceRef": "test:release-not-applied"},
+            {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": self.head},
+        ))
+        self.assertTrue(reconciled.ok, reconciled.error)
+        self.assertEqual((reconciled.data["state"], reconciled.data["outcome"]), ("closed", "reconciled"))
+        advanced = coordinator.submit(Request(
+            "release.advance",
+            {"windowId": window["id"], "operationId": parent, "expectedRef": self.target,
+             "expectedHead": self.head, "expectedVersion": 0},
+            {"resourceVersion": 0, "expectedRef": self.target, "expectedObjectId": self.head},
+            "queue-advance-authorized-reconcile-drain",
+        ))
+        self.assertTrue(advanced.ok, advanced.error)
+        self.assertEqual(coordinator.get_operation(parent).data["state"], "succeeded")
 
     def test_open_or_mislinked_window_cannot_authorize_a_drain(self):
         window = self.open_window("window-drain-open")
@@ -582,8 +646,9 @@ class StagingQueueTests(unittest.TestCase):
         ))
         parent_id = queued.data["operation"]["id"]
         with audit.scope(context.store, method="release.execute", **window_context):
+            permit = release_windows.issue_write_permit(context.store, window["id"], window["_lease"])
             release_windows.close(context.store, window["id"], window["version"], "success",
-                                  evidence={"phase": "completed", "result_state": "success"})
+                                  evidence={"phase": "completed", "result_state": "success"}, permit=permit)
         original_snapshot = staging_queue.snapshot_for_operation(context.store, parent_id)
         interrupted = False
 
@@ -847,8 +912,9 @@ class StagingQueueTests(unittest.TestCase):
             correlation_id="corr-window-worker-lifecycle", principal_id="release-owner",
             mode="cooperative", generation="queue-test", configuration_digest="sha256:" + "c" * 64,
         ):
+            permit = release_windows.issue_write_permit(context.store, window["id"], window["_lease"])
             release_windows.close(context.store, window["id"], window["version"], "success",
-                                  evidence={"phase": "completed", "result_state": "success"})
+                                  evidence={"phase": "completed", "result_state": "success"}, permit=permit)
         coordinator = InProcessClient(AuthorityService(
             context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
             fixture.authority,
@@ -915,8 +981,9 @@ class StagingQueueTests(unittest.TestCase):
         self.assertTrue(queued.ok, queued.error)
         parent_id = queued.operation_handle["id"]
         with audit.scope(context.store, method="release.execute", **window_ctx):
+            permit = release_windows.issue_write_permit(context.store, window["id"], window["_lease"])
             release_windows.close(context.store, window["id"], window["version"], "success",
-                                  evidence={"phase": "completed", "result_state": "success"})
+                                  evidence={"phase": "completed", "result_state": "success"}, permit=permit)
         coordinator = InProcessClient(AuthorityService(
             context, AuthorityContext(mode(), principal_id="stage-coordinator", roles=frozenset({"staging"})),
             fixture.authority,

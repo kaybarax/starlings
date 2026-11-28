@@ -1,12 +1,16 @@
 from pathlib import Path
 import json
+import inspect
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from starlings import audit, batches, promotion, provenance, release_windows, store, upstream
+from starlings import audit, batches, gitops, promotion, provenance, release_windows, store, upstream
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 from test_release import FAIL, ReleaseCase
 
 
@@ -25,50 +29,53 @@ class ReleaseWindowStateTests(unittest.TestCase):
                 correlation_id=context.correlation_id, request_digest=digest,
             )
 
-    def mutate(self, operation, callback):
+    def mutate(self, operation, callback, window=None):
         with audit.scope(self.store, method="release.execute", operation_id=operation, correlation_id="corr-" + operation):
-            return callback()
+            state = release_windows.get(self.store, window["id"]) if window else None
+            permit = release_windows.issue_write_permit(self.store, window["id"], window["_lease"]) if window and window.get("_lease") and state["state"] == "open" else None
+            return callback(permit) if inspect.signature(callback).parameters else callback()
 
     def test_success_failure_and_reconciliation_are_explicit_terminal_outcomes(self):
         success = self.start()
         self.assertEqual((success["state"], success["version"], success["outcome"]), ("open", 1, None))
-        closed = self.mutate("op-1", lambda: release_windows.close(
-            self.store, success["id"], 1, "success", evidence={"observed": "published"},
-        ))
+        closed = self.mutate("op-1", lambda permit: release_windows.close(
+            self.store, success["id"], 1, "success", evidence={"observed": "published"}, permit=permit,
+        ), success)
         self.assertEqual((closed["state"], closed["outcome"], closed["version"]), ("closed", "success", 2))
 
         failed = self.start("op-2", target="refs/heads/stable")
-        failed = self.mutate("op-2", lambda: release_windows.close(
-            self.store, failed["id"], 1, "failure", evidence={"reason": "check-failed"},
-        ))
+        failed = self.mutate("op-2", lambda permit: release_windows.close(
+            self.store, failed["id"], 1, "failure", evidence={"reason": "check-failed"}, permit=permit,
+        ), failed)
         self.assertEqual((failed["state"], failed["outcome"]), ("closed", "failure"))
 
         pending = self.start("op-parked", target="refs/heads/pending")
-        parked = self.mutate("op-parked", lambda: release_windows.transition(
-            self.store, pending["id"], 1, "parked", evidence={"phase": "run", "status": "pending"},
-        ))
+        parked = self.mutate("op-parked", lambda permit: release_windows.transition(
+            self.store, pending["id"], 1, "parked", evidence={"phase": "run", "status": "pending"}, permit=permit,
+        ), pending)
         with self.assertRaises(release_windows.WindowConflict):
-            self.mutate("op-parked", lambda: release_windows.close(
-                self.store, pending["id"], 2, "failure", evidence={"reason": "not-terminal"},
-            ))
-        reconciled_parked = self.mutate("op-parked", lambda: release_windows.close(
-            self.store, pending["id"], parked["version"], "reconciled", evidence={"observed": "runner-finished"},
-        ))
-        self.assertEqual((reconciled_parked["state"], reconciled_parked["outcome"]), ("closed", "reconciled"))
+            self.mutate("op-parked", lambda permit: release_windows.close(
+                self.store, pending["id"], 2, "failure", evidence={"reason": "not-terminal"}, permit=permit,
+            ), pending)
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-parked", lambda permit: release_windows.close(
+                self.store, pending["id"], parked["version"], "reconciled", evidence={"observed": "runner-finished"},
+            ), pending)
 
         uncertain = self.start("op-3", target="refs/heads/next")
-        parked = self.mutate("op-3", lambda: release_windows.transition(
-            self.store, uncertain["id"], 1, "ambiguous", evidence={"phase": "publish", "ack": "unknown"},
-        ))
+        parked = self.mutate("op-3", lambda permit: release_windows.transition(
+            self.store, uncertain["id"], 1, "ambiguous", evidence={"phase": "publish", "ack": "unknown"}, permit=permit,
+        ), uncertain)
         self.assertEqual((parked["state"], parked["version"]), ("ambiguous", 2))
         with self.assertRaises(release_windows.WindowConflict):
-            self.mutate("op-3", lambda: release_windows.close(
+            self.mutate("op-3", lambda permit: release_windows.close(
                 self.store, uncertain["id"], 2, "success", evidence={"published": True},
-            ))
-        reconciled = self.mutate("op-3", lambda: release_windows.close(
-            self.store, uncertain["id"], 2, "reconciled", evidence={"observed": "published"},
-        ))
-        self.assertEqual((reconciled["state"], reconciled["outcome"], reconciled["version"]), ("closed", "reconciled", 3))
+                permit=permit,
+            ), uncertain)
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-3", lambda permit: release_windows.close(
+                self.store, uncertain["id"], 2, "reconciled", evidence={"observed": "published"},
+            ), uncertain)
 
     def test_operation_retries_conflicts_and_stale_versions_are_honest(self):
         opened = self.start()
@@ -79,21 +86,23 @@ class ReleaseWindowStateTests(unittest.TestCase):
             self.start("op-1", digest="b" * 64)
         with self.assertRaises(release_windows.WindowConflict):
             self.start("op-2")
-        closed = self.mutate("op-1", lambda: release_windows.close(
-            self.store, opened["id"], 1, "success", evidence={"result": "done"},
-        ))
-        again = self.mutate("op-1", lambda: release_windows.close(
-            self.store, opened["id"], 1, "success", evidence={"result": "done"},
-        ))
+        closed = self.mutate("op-1", lambda permit: release_windows.close(
+            self.store, opened["id"], 1, "success", evidence={"result": "done"}, permit=permit,
+        ), opened)
+        again = self.mutate("op-1", lambda permit: release_windows.close(
+            self.store, opened["id"], 1, "success", evidence={"result": "done"}, permit=permit,
+        ), opened)
         self.assertEqual(again, closed)
         with self.assertRaises(release_windows.WindowConflict):
-            self.mutate("op-1", lambda: release_windows.close(
+            self.mutate("op-1", lambda permit: release_windows.close(
                 self.store, opened["id"], 2, "failure", evidence={"result": "conflict"},
-            ))
+                permit=permit,
+            ), opened)
         with self.assertRaises(release_windows.StaleWindowVersion):
-            self.mutate("op-1", lambda: release_windows.transition(
+            self.mutate("op-1", lambda permit: release_windows.transition(
                 self.store, opened["id"], 1, "parked", evidence={"reason": "stale"},
-            ))
+                permit=permit,
+            ), opened)
 
     def test_audit_failure_rolls_back_window_open(self):
         with audit.scope(self.store, method="release.execute", operation_id="op-audit", correlation_id="corr-audit") as context:
@@ -111,6 +120,101 @@ class ReleaseWindowStateTests(unittest.TestCase):
         self.store.close()
         self.store = store.Store(self.path)
         self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["id"], opened["id"])
+
+    def test_window_lease_renews_exact_token_and_is_bounded_by_immutable_deadline(self):
+        now = [100.0]
+        self.store.clock = lambda: now[0]
+        with audit.scope(self.store, method="release.execute", operation_id="op-lease", correlation_id="corr-op-lease") as context:
+            opened = release_windows.begin(
+                self.store, "authority-A", "refs/heads/main", operation_id=context.operation_id,
+                correlation_id=context.correlation_id, request_digest="f" * 64, seconds=60,
+            )
+            token = opened["_lease"]["token"]
+            permit = release_windows.issue_write_permit(self.store, opened["id"], opened["_lease"])
+            audit_rows = self.store.connection.execute(
+                "SELECT record FROM audit_events WHERE operation_id = ?", (context.operation_id,),
+            ).fetchall()
+            self.assertNotIn(opened["_lease"]["token"], "".join(row["record"] for row in audit_rows))
+            self.assertEqual(opened["_lease"]["token"], permit.lease["token"])
+            now[0] = 125
+            with self.store.transaction() as connection:
+                release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+            row = self.store.connection.execute(
+                "SELECT owner, token, expires FROM leases WHERE resource = ?", (opened["_lease"]["resource"],),
+            ).fetchone()
+            self.assertEqual((row["owner"], row["token"], row["expires"]), ("op-lease", token, 155))
+            now[0] = 156
+            with self.assertRaises(release_windows.WindowConflict):
+                with self.store.transaction() as connection:
+                    release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+        self.assertEqual(release_windows.get(self.store, opened["id"])["state"], "open")
+
+    def test_background_heartbeat_uses_separate_store_connection_and_exact_token(self):
+        now = [100.0]
+        self.store.clock = lambda: now[0]
+        renewed = threading.Event()
+        original = store.Store.renew_in
+
+        def observe_renewal(instance, connection, lease, seconds, deadline):
+            result = original(instance, connection, lease, seconds, deadline)
+            if instance.path == self.store.path and instance is not self.store:
+                renewed.set()
+            return result
+
+        with audit.scope(self.store, method="release.execute", operation_id="op-heartbeat", correlation_id="corr-op-heartbeat") as context:
+            opened = release_windows.begin(
+                self.store, "authority-A", "refs/heads/main", operation_id=context.operation_id,
+                correlation_id=context.correlation_id, request_digest="d" * 64, seconds=60,
+            )
+            permit = release_windows.issue_write_permit(self.store, opened["id"], opened["_lease"])
+            now[0] = 110
+            with patch("starlings.release_windows._HEARTBEAT_INTERVAL_MAX", 0.01), patch.object(store.Store, "renew_in", observe_renewal):
+                with release_windows.heartbeat(self.store, permit):
+                    self.assertTrue(renewed.wait(2), "background heartbeat did not renew the operation lease")
+                    with self.store.transaction() as connection:
+                        row = connection.execute(
+                            "SELECT owner, token, expires FROM leases WHERE resource = ?", (permit.lease["resource"],),
+                        ).fetchone()
+                    self.assertEqual((row["owner"], row["token"], row["expires"]), ("op-heartbeat", permit.lease["token"], 140))
+
+    def test_replaced_window_lease_rejects_old_permit_and_keeps_window_blocking(self):
+        with audit.scope(self.store, method="release.execute", operation_id="op-replaced", correlation_id="corr-op-replaced") as context:
+            opened = release_windows.begin(
+                self.store, "authority-A", "refs/heads/main", operation_id=context.operation_id,
+                correlation_id=context.correlation_id, request_digest="e" * 64,
+            )
+            permit = release_windows.issue_write_permit(self.store, opened["id"], opened["_lease"])
+            self.store.connection.execute(
+                "UPDATE leases SET token = ? WHERE resource = ?", ("replacement", opened["_lease"]["resource"]),
+            )
+            with self.assertRaises(release_windows.WindowConflict):
+                with self.store.transaction() as connection:
+                    release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+        with self.assertRaises(release_windows.WindowConflict):
+            self.store.acquire("target:authority-A:refs/heads/main", "competitor", 10,
+                               admission_check=lambda connection: release_windows.require_write_admission(
+                                   self.store, "authority-A", connection=connection,
+                               ))
+
+    def test_stale_window_version_invalidates_the_write_permit(self):
+        with audit.scope(self.store, method="release.execute", operation_id="op-stale-version", correlation_id="corr-op-stale-version"):
+            opened = self.start("op-stale-version")
+            permit = release_windows.issue_write_permit(self.store, opened["id"], opened["_lease"])
+            release_windows.transition(self.store, opened["id"], 1, "parked",
+                                       evidence={"phase": "run", "status": "pending"}, permit=permit)
+            with self.assertRaises(release_windows.WindowConflict):
+                with self.store.transaction() as connection:
+                    release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+
+    def test_stale_permit_is_rejected_after_authorized_window_close(self):
+        opened = self.start("op-closed-permit")
+        def close_then_reuse(permit):
+            release_windows.close(self.store, opened["id"], opened["version"], "success",
+                                  evidence={"result": "complete"}, permit=permit)
+            with self.store.transaction() as connection:
+                release_windows.require_write_admission(self.store, "authority-A", permit, connection=connection)
+        with self.assertRaises(release_windows.WindowConflict):
+            self.mutate("op-closed-permit", close_then_reuse, opened)
 
     def test_begin_and_writer_admission_serialize_both_sides_of_the_race(self):
         authority = "authority-A"
@@ -150,7 +254,7 @@ class ReleaseWindowStateTests(unittest.TestCase):
         # If the opener gets the transaction first, a later target lease and
         # the admission check are one transaction: no competing ref writer can
         # slip between them. The injected clock keeps expiry deterministic.
-        with audit.scope(self.store, method="release.execute", operation_id="op-window-first") as context:
+        with audit.scope(self.store, method="release.execute", operation_id="op-window-first", correlation_id="corr-op-window-first") as context:
             opened = release_windows.begin(
                 self.store, authority, "refs/heads/main",
                 operation_id=context.operation_id, correlation_id=context.correlation_id,
@@ -183,11 +287,10 @@ class ReleaseWindowStateTests(unittest.TestCase):
             "SELECT 1 FROM leases WHERE resource = ?", (targets[1],),
         ).fetchone())
         self.assertEqual(opened["state"], "open")
-        with audit.scope(self.store, method="release.execute", operation_id="op-window-first"):
-            release_windows.close(
+        self.mutate("op-window-first", lambda permit: release_windows.close(
                 self.store, opened["id"], opened["version"], "success",
-                evidence={"fixture": "writer-admission-checked"},
-            )
+                evidence={"fixture": "writer-admission-checked"}, permit=permit,
+        ), opened)
 
         # Even a matching persisted operation ID and correlation ID in a new
         # audit context does not reproduce the request-bound capability.
@@ -197,7 +300,7 @@ class ReleaseWindowStateTests(unittest.TestCase):
                 operation_id=context.operation_id, correlation_id=context.correlation_id,
                 request_digest="c" * 64,
             )
-            permit = release_windows.issue_write_permit(self.store, window["id"])
+            permit = release_windows.issue_write_permit(self.store, window["id"], window["_lease"])
         with audit.scope(self.store, method="release.execute", operation_id="op-capability", correlation_id="corr-capability"):
             with self.assertRaises(release_windows.WindowConflict):
                 release_windows.require_write_admission(self.store, authority, permit)
@@ -338,6 +441,265 @@ class ReleaseWindowIntegrationTests(ReleaseCase):
         self.assertEqual(refused.code, "checks-failed")
         rows = self.window_rows(failed)
         self.assertEqual((rows[0]["state"], rows[0]["outcome"]), ("closed", "failure"))
+
+    def test_coordinator_reconciles_expired_window_from_landed_journal_and_observed_ref(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "reconcile me\n"})
+        self.ready(mirror)
+        close = release_windows.close
+
+        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
+            if outcome == "success":
+                raise RuntimeError("simulated crash before terminal close")
+            return close(store, window_id, expected_version, outcome, **kwargs)
+
+        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
+            with self.assertRaises(RuntimeError):
+                self.release(mirror)
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            head = gitops.ref_value(mirror.authority, window["target"])
+            lease = ctx.store.connection.execute(
+                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+            ).fetchone()
+            now = [lease["expires"] + 1]
+            ctx.store.clock = lambda: now[0]
+            service = AuthorityService(
+                ctx,
+                AuthorityContext(
+                    ModeConfiguration.bootstrap({
+                        "deploymentMode": "cooperative", "modeGeneration": "1",
+                        "modeConfigurationDigest": "sha256:" + "a" * 64,
+                    }),
+                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+                ),
+                mirror.authority,
+            )
+            response = service.call(Request(
+                "recovery.reconcile",
+                {"resourceType": "release-window", "windowId": window["id"],
+                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                 "evidenceRef": "test:landed-promotion"},
+                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
+            ))
+            self.assertTrue(response.ok, response.error)
+            self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
+            self.assertIsNone(release_windows.active_for_authority(ctx.store, str(mirror.authority)))
+
+    def reconcile_publish_window(self, mirror, evidence_ref):
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            head = gitops.ref_value(mirror.authority, window["target"])
+            lease = ctx.store.connection.execute(
+                "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],),
+            ).fetchone()
+            ctx.store.clock = lambda: lease["expires"] + 1
+            service = AuthorityService(
+                ctx,
+                AuthorityContext(
+                    ModeConfiguration.bootstrap({
+                        "deploymentMode": "cooperative", "modeGeneration": "1",
+                        "modeConfigurationDigest": "sha256:" + "a" * 64,
+                    }),
+                    principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+                ),
+                mirror.authority,
+            )
+            request = Request(
+                "recovery.reconcile",
+                {"resourceType": "release-window", "windowId": window["id"],
+                 "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                 "evidenceRef": evidence_ref},
+                {"resourceVersion": window["version"], "expectedRef": window["target"], "expectedObjectId": head},
+            )
+            refs_before = [
+                gitops.git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+                for repository in (mirror.authority, mirror.upstream)
+            ]
+            journal_query = "SELECT * FROM authority_journal ORDER BY id"
+            journal_before = ctx.store.connection.execute(journal_query).fetchall()
+            with patch("starlings.upstream.run", wraps=upstream.run) as remote_git, patch(
+                    "starlings.upstream.recover_publish") as recover:
+                response = service.call(request)
+            recover.assert_not_called()
+            self.assertEqual([call.args[1] for call in remote_git.call_args_list], ["ls-remote"])
+            self.assertEqual(ctx.store.connection.execute(journal_query).fetchall(), journal_before)
+            self.assertEqual([
+                gitops.git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+                for repository in (mirror.authority, mirror.upstream)
+            ], refs_before)
+            self.assertTrue(response.ok, response.error)
+            return response.data, release_windows.active_for_authority(ctx.store, str(mirror.authority))
+
+    def test_coordinator_reconciles_publish_only_from_matching_journal_and_fresh_remote_heads(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish reconcile\n"})
+        self.ready(mirror)
+        close = release_windows.close
+
+        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
+            if outcome == "success":
+                raise RuntimeError("simulated crash before terminal close")
+            return close(store, window_id, expected_version, outcome, **kwargs)
+
+        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
+            with self.assertRaises(RuntimeError):
+                self.release(mirror, "publish")
+        data, active = self.reconcile_publish_window(mirror, "test:published-journal")
+        self.assertEqual((data["state"], data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(data["evidence"]["resolution"], "published")
+        self.assertEqual(data["evidence"]["basis"], "observed-publication-postcondition")
+        self.assertIsNone(active)
+
+    def test_coordinator_keeps_unconfirmed_publish_ambiguous_when_fresh_remote_is_pre_state(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "unknown publish\n"})
+        self.ready(mirror)
+        actual_run, actual_heads = upstream.run, upstream.heads
+        state = {"push": False}
+
+        def uncertain_push(repository, *args):
+            if args and args[0] == "push":
+                state["push"] = True
+                return SimpleNamespace(returncode=1, stdout="", stderr="lost push response")
+            return actual_run(repository, *args)
+
+        def fail_owner_readback(authority, policy):
+            if state["push"]:
+                state["push"] = False
+                raise upstream.Failure("failed", "upstream", "injected unavailable owner readback")
+            return actual_heads(authority, policy)
+
+        with patch("starlings.upstream.run", side_effect=uncertain_push), patch(
+                "starlings.upstream.heads", side_effect=fail_owner_readback):
+            refused = self.release(mirror, "publish", "failed")
+        self.assertEqual(refused.code, "publish-unconfirmed")
+        data, active = self.reconcile_publish_window(mirror, "test:ambiguous-publish")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
+
+    def test_coordinator_keeps_publish_intent_ambiguous_when_fresh_remote_is_pre_state(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish intent\n"})
+        self.ready(mirror)
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
+        actual_run = subprocess.run
+
+        def interrupt_dispatch(argv, *args, **kwargs):
+            if "push" in argv and "--atomic" in argv:
+                raise RuntimeError("interrupted after durable push dispatch record")
+            return actual_run(argv, *args, **kwargs)
+
+        with patch("starlings.upstream.subprocess.run", side_effect=interrupt_dispatch):
+            with self.assertRaisesRegex(RuntimeError, "after durable push dispatch record"):
+                self.release(mirror, "publish")
+        self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+        with mirror.context() as ctx:
+            row = ctx.store.connection.execute(
+                "SELECT state FROM authority_journal WHERE operation = 'publish'",
+            ).fetchone()
+            self.assertEqual(row["state"], "intent")
+
+        data, active = self.reconcile_publish_window(mirror, "test:publish-intent")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
+
+    def test_coordinator_keeps_applied_then_reverted_publish_ambiguous(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "publish refused\n"})
+        self.ready(mirror)
+        actual_run = subprocess.run
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
+
+        def lose_acknowledgement_after_revert(argv, *args, **kwargs):
+            result = actual_run(argv, *args, **kwargs)
+            if "push" in argv and "--atomic" in argv:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                applied = {branch: mirror.head(branch) for branch in pre}
+                candidate = mirror.head("main", mirror.authority)
+                self.assertNotEqual(pre, applied)
+                self.assertEqual(applied, dict.fromkeys(pre, candidate))
+                transaction = "".join(
+                    f"update refs/heads/{branch} {old} {applied[branch]}\n"
+                    for branch, old in pre.items()
+                )
+                reverted = actual_run(
+                    ["git", "-C", str(mirror.upstream), "update-ref", "--stdin"],
+                    input=transaction, text=True, capture_output=True, check=True,
+                )
+                self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+                self.assertEqual(reverted.returncode, 0, reverted.stderr)
+                return subprocess.CompletedProcess(argv, 1, "", "injected lost push acknowledgement")
+            return result
+
+        with patch("starlings.upstream.subprocess.run", side_effect=lose_acknowledgement_after_revert):
+            refused = self.release(mirror, "publish", "failed")
+        self.assertEqual(refused.code, "publish-refused")
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+            journal = ctx.store.connection.execute(
+                "SELECT state, details FROM authority_journal WHERE operation = 'publish' ORDER BY created DESC LIMIT 1",
+            ).fetchone()
+            self.assertIsNotNone(journal)
+            details = json.loads(journal["details"])
+            self.assertEqual(journal["state"], "failed")
+            self.assertEqual(details["operationId"], window["operation_id"])
+            self.assertEqual(details["correlationId"], window["correlation_id"])
+            self.assertEqual(details["expected"], frozen["inputs"]["refs"]["upstream"])
+            self.assertEqual(gitops.ref_value(mirror.authority, "refs/heads/dev"), frozen["inputs"]["refs"]["authority"]["refs/heads/dev"])
+            publish_policy = upstream.governing(ctx, mirror.authority, trusted_only=True)
+            publish_staging = bool(publish_policy["authority"].get("publish_staging", False))
+            self.assertEqual(details["publish_staging"], publish_staging)
+            expected_refspecs = [f"{frozen['inputs']['candidate']['commit']}:refs/heads/main"]
+            if publish_staging:
+                expected_refspecs.append(f"{frozen['inputs']['candidate']['commit']}:refs/heads/dev")
+            self.assertEqual(details["refspecs"], expected_refspecs)
+            push_events = [
+                json.loads(event["record"]) for event in ctx.store.connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git' ORDER BY rowid",
+                    (window["operation_id"],),
+                )
+                if json.loads(event["record"])["operation"] == "push"
+            ]
+            self.assertEqual([event["status"] for event in push_events], [None, 1])
+            self.assertTrue(all(event["correlationId"] == window["correlation_id"] for event in push_events))
+
+        data, active = self.reconcile_publish_window(mirror, "test:reverted-publish")
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"))
+        self.assertIsNotNone(active)
+
+    def test_coordinator_reconciles_publish_refused_before_intent_and_dispatch(self):
+        mirror = self.make()
+        mirror.commit({"feature.txt": "pre-dispatch refusal\n"})
+        self.ready(mirror)
+        pre = {branch: mirror.head(branch) for branch in ("main", "dev")}
+
+        def refuse_before_dispatch(point, _details):
+            if point == "before-push":
+                raise upstream.Failure("failed", "test-pre-dispatch-refusal", "refused before Git dispatch")
+
+        refused = self.release(mirror, "publish", "failed", hook=refuse_before_dispatch)
+        self.assertEqual(refused.code, "test-pre-dispatch-refusal")
+        self.assertEqual({branch: mirror.head(branch) for branch in pre}, pre)
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+            self.assertIsNone(ctx.store.connection.execute(
+                "SELECT id FROM authority_journal WHERE operation = 'publish'",
+            ).fetchone())
+            events = [json.loads(row["record"]) for row in ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'",
+                (window["operation_id"],),
+            )]
+            self.assertNotIn("push", [event["operation"] for event in events])
+
+        data, active = self.reconcile_publish_window(mirror, "test:pre-dispatch-refusal")
+        self.assertEqual((data["state"], data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(data["evidence"]["resolution"], "not-published")
+        self.assertEqual(data["evidence"]["basis"], "no-publish-intent-or-push-dispatch")
+        self.assertIsNone(active)
 
     def test_release_capability_allows_own_journaled_writes_and_refuses_competitors(self):
         mirror = self.make()

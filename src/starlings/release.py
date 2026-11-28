@@ -234,7 +234,7 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
     _, audit_context = active_audit
     target = f"refs/heads/{release_branch}"
     request_digest = hashlib.sha256(json.dumps(
-        {"authority": str(authority), "target": target, "mode": mode or "promote"},
+        {"authority": str(authority), "target": target, "mode": mode or "promote", "seconds": seconds},
         sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     try:
@@ -243,6 +243,7 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
             operation_id=audit_context.operation_id,
             correlation_id=audit_context.correlation_id,
             request_digest=request_digest,
+            seconds=seconds,
             protected_targets=(
                 f"target:{authority}:refs/heads/{release_branch}",
                 f"target:{authority}:refs/heads/{staging_branch}",
@@ -259,48 +260,49 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
             "release_window_id": window["id"], "state": window["state"], "version": window["version"],
         })
     result["release_window"] = {"id": window["id"]}
-    permit = release_windows.issue_write_permit(ctx.store, window["id"])
-    try:
-        _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds,
-                         _release_permit=permit)
-        release_branch, staging_branch = synced["release"], synced["staging"]
-        release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
-        result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
-        outcome = _run_synced_release(
-            ctx, authority, mode, approve, by, timeout, owner, seconds,
-            allow_unprotected, interrupt, result, step, say, synced, permit,
-        )
-    except BaseException as exc:
-        current = release_windows.get(ctx.store, window["id"])
-        if current["state"] == "closed":
+    permit = release_windows.issue_write_permit(ctx.store, window["id"], window["_lease"])
+    with release_windows.heartbeat(ctx.store, permit):
+        try:
+            _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds,
+                             _release_permit=permit)
+            release_branch, staging_branch = synced["release"], synced["staging"]
+            release_head, staging_head = synced["upstream_heads"][release_branch], synced["upstream_heads"][staging_branch]
+            result.update({"authority": str(authority), "upstream": synced["upstream"], "release": release_branch, "staging": staging_branch, "release_head": release_head, "staging_head": staging_head})
+            outcome = _run_synced_release(
+                ctx, authority, mode, approve, by, timeout, owner, seconds,
+                allow_unprotected, interrupt, result, step, say, synced, permit,
+            )
+        except BaseException as exc:
+            current = release_windows.get(ctx.store, window["id"])
+            if current["state"] == "closed":
+                raise
+            phase = state.get("step", "release")
+            evidence = {"phase": phase, "error_type": type(exc).__name__}
+            unresolved_promotion = False
+            if phase == "promote":
+                unresolved_promotion = ctx.store.connection.execute(
+                    "SELECT 1 FROM promotions WHERE repository = ? AND target = ? "
+                    "AND state IN ('intent', 'ambiguous') LIMIT 1",
+                    (str(authority), f"refs/heads/{release_branch}"),
+                ).fetchone() is not None
+            if phase in ("publish", "restore") or unresolved_promotion:
+                release_windows.transition(
+                    ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence, permit=permit,
+                )
+            elif isinstance(exc, Failure) and exc.status == "pending":
+                release_windows.transition(
+                    ctx.store, window["id"], current["version"], "parked", evidence=evidence, permit=permit,
+                )
+            else:
+                release_windows.close(
+                    ctx.store, window["id"], current["version"], "failure", evidence=evidence, permit=permit,
+                )
             raise
-        phase = state.get("step", "release")
-        evidence = {"phase": phase, "error_type": type(exc).__name__}
-        unresolved_promotion = False
-        if phase == "promote":
-            unresolved_promotion = ctx.store.connection.execute(
-                "SELECT 1 FROM promotions WHERE repository = ? AND target = ? "
-                "AND state IN ('intent', 'ambiguous') LIMIT 1",
-                (str(authority), f"refs/heads/{release_branch}"),
-            ).fetchone() is not None
-        if phase in ("publish", "restore") or unresolved_promotion:
-            release_windows.transition(
-                ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence,
-            )
-        elif isinstance(exc, Failure) and exc.status == "pending":
-            release_windows.transition(
-                ctx.store, window["id"], current["version"], "parked", evidence=evidence,
-            )
-        else:
-            release_windows.close(
-                ctx.store, window["id"], current["version"], "failure", evidence=evidence,
-            )
-        raise
-    release_windows.close(
-        ctx.store, window["id"], window["version"], "success",
-        evidence={"phase": "completed", "result_state": outcome[1].get("state", "success")},
-    )
-    return outcome
+        release_windows.close(
+            ctx.store, window["id"], window["version"], "success",
+            evidence={"phase": "completed", "result_state": outcome[1].get("state", "success")}, permit=permit,
+        )
+        return outcome
 
 
 def _run_synced_release(ctx, authority, mode, approve, by, timeout, owner, seconds,

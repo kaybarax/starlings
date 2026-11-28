@@ -752,6 +752,7 @@ class Store:
     def __init__(self, path, clock=None, _migration_hook=None):
         self.clock = clock or time.time
         self._operation_lock = threading.RLock()
+        self.path = str(path)
         database = str(path)
         self.connection = sqlite3.connect(database, timeout=30, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
@@ -883,9 +884,40 @@ class Store:
         return {"resource": resource, "owner": owner, "token": token, "expires": now + seconds, "taken_over": row is not None}
 
     def check(self, c, lease):
-        row = c.execute("SELECT token, expires FROM leases WHERE resource = ?", (lease["resource"],)).fetchone()
-        if row is None or row["token"] != lease["token"] or row["expires"] <= self.clock():
+        row = c.execute("SELECT owner, token, expires FROM leases WHERE resource = ?", (lease["resource"],)).fetchone()
+        if (row is None or row["owner"] != lease["owner"] or row["token"] != lease["token"]
+                or row["expires"] <= self.clock()):
             raise LeaseLost(f"lease {lease['resource']} is no longer owned by {lease['owner']}")
+        permit = lease.get("_release_permit")
+        if permit is not None:
+            from . import release_windows
+            if c.in_transaction:
+                release_windows.require_write_admission(self, permit.authority, permit, connection=c)
+            else:
+                with self.transaction() as connection:
+                    release_windows.require_write_admission(self, permit.authority, permit, connection=connection)
+
+    def renew_in(self, connection, lease, seconds, deadline):
+        """Renew an exact, live lease without passing its immutable deadline."""
+        if connection is not self.connection or not connection.in_transaction:
+            raise ValueError("transaction-scoped lease renewal requires this Store's active transaction")
+        if type(seconds) is not int or not 0 < seconds <= 86400:
+            raise ValueError("lease seconds must be between 1 and 86400")
+        now = self.clock()
+        if type(deadline) not in (int, float) or deadline <= now:
+            raise LeaseLost(f"lease {lease['resource']} reached its operation deadline")
+        row = connection.execute(
+            "SELECT owner, token, expires FROM leases WHERE resource = ?", (lease["resource"],),
+        ).fetchone()
+        if (row is None or row["owner"] != lease["owner"] or row["token"] != lease["token"]
+                or row["expires"] <= now):
+            raise LeaseLost(f"lease {lease['resource']} is no longer owned by {lease['owner']}")
+        expires = min(now + seconds, deadline)
+        connection.execute(
+            "UPDATE leases SET expires = ? WHERE resource = ? AND owner = ? AND token = ? AND expires > ?",
+            (expires, lease["resource"], lease["owner"], lease["token"], now),
+        )
+        return {**lease, "expires": expires}
 
     def release(self, lease):
         with self.transaction() as c:
