@@ -3,8 +3,9 @@ import hashlib
 import unittest
 
 from fixtures import git
-from starlings import provenance, release, signer
+from starlings import provenance, release, signer, verifier
 from starlings.batches import Failure
+from starlings.contracts import Receipt
 from starlings.policy import render
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 import test_trunk_candidates
@@ -264,6 +265,105 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
             "SELECT state,outcome FROM release_windows",
         ).fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("ambiguous", None))
+
+    def make_trunk_service(self, ctx, local, generation):
+        mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative", "modeGeneration": generation,
+            "modeConfigurationDigest": "sha256:" + "e" * 64,
+        })
+        authority_context = AuthorityContext(
+            mode, principal_id=f"{generation}-principal",
+            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+        )
+        return AuthorityService(ctx, authority_context, local)
+
+    def test_real_service_local_bare_fence_checks_signed_ci_and_one_local_cas(self):
+        ctx, local = self.prepare(local_bare=True)
+        service = self.make_trunk_service(ctx, local, "trunk-composition-local-service")
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        self.assertEqual(expected.data["targetRef"], "refs/heads/main")
+        self.assertIsNone(expected.data["expectedUpstreamTargetObjectId"])
+        before = expected.data["expectedLocalTargetObjectId"]
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "promote", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            expected.data,
+            "trunk-composition-local-service-001",
+        ))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.operation_handle["state"], "succeeded")
+        self.assertEqual(response.data["state"], "promoted")
+        self.assertEqual(response.data["completedSteps"], [
+            "freeze-inputs", "build-candidate", "plan", "run", "check", "promote",
+        ])
+        self.assertEqual(response.data["commit"], git(local, "rev-parse", "refs/heads/main"))
+        self.assertNotEqual(response.data["commit"], before)
+        receipt_row = ctx.store.connection.execute(
+            "SELECT record,signature FROM receipts WHERE id=?", (response.data["receiptId"],),
+        ).fetchone()
+        receipt = Receipt.from_dict(json.loads(receipt_row["record"]))
+        self.assertEqual(receipt.outcome, "passed")
+        self.assertTrue(signer.verify(ctx.root, receipt.payload(), receipt_row["signature"]))
+        self.assertEqual(ctx.store.connection.execute(
+            "SELECT state FROM promotions WHERE plan_id=?", (response.data["planId"],),
+        ).fetchone()[0], "landed")
+        self.assertEqual(ctx.store.connection.execute(
+            "SELECT COUNT(*) FROM authority_journal WHERE operation='trunk-provider'",
+        ).fetchone()[0], 0)
+
+    def test_real_service_local_bare_noop_runs_ci_gate_without_write(self):
+        ctx, local = self.prepare(no_op=True, local_bare=True)
+        service = self.make_trunk_service(ctx, local, "trunk-composition-noop-service")
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        self.assertIsNone(expected.data["expectedUpstreamTargetObjectId"])
+        before = expected.data["expectedLocalTargetObjectId"]
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "promote", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            expected.data,
+            "trunk-composition-noop-service-001",
+        ))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.operation_handle["state"], "succeeded")
+        self.assertEqual(response.data["state"], "no-op")
+        self.assertIn("check", response.data["completedSteps"])
+        self.assertEqual(response.data["commit"], before)
+        self.assertEqual(git(local, "rev-parse", "refs/heads/main"), before)
+        self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM promotions").fetchone()[0], 0)
+        check_status, checked = verifier.check(ctx, response.data["receiptId"])
+        self.assertEqual((check_status, checked["status"]), ("ok", "valid"))
+        window = ctx.store.connection.execute(
+            "SELECT state,outcome FROM release_windows",
+        ).fetchone()
+        self.assertEqual((window["state"], window["outcome"]), ("closed", "success"))
+
+    def test_real_service_scope_none_approval_only_dry_run_uses_nullable_upstream_fence(self):
+        ctx, local = self.prepare(no_op=True, local_bare=True, scope="none", approvals=1)
+        service = self.make_trunk_service(ctx, local, "trunk-composition-approval-service")
+        expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
+        self.assertTrue(expected.ok, expected.error)
+        self.assertIsNone(expected.data["expectedUpstreamTargetObjectId"])
+        before = expected.data["expectedLocalTargetObjectId"]
+        response = service.submit(Request(
+            "release.execute",
+            {"releaseMode": "dry-run", "trunkBatch": "trunk-batch", "leaseSeconds": 600},
+            expected.data,
+            "trunk-composition-approval-service-001",
+        ))
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual(response.data["state"], "awaiting-approvals")
+        self.assertEqual(response.data["releaseMode"], "dry-run")
+        self.assertEqual(response.data["completedSteps"], ["freeze-inputs", "build-candidate", "plan"])
+        self.assertEqual(response.data["commit"], before)
+        self.assertEqual(git(local, "rev-parse", "refs/heads/main"), before)
+        self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 0)
+        self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM promotions").fetchone()[0], 0)
+        plan = ctx.store.connection.execute(
+            "SELECT record FROM plans WHERE id=?", (response.data["planId"],),
+        ).fetchone()
+        self.assertEqual(json.loads(plan["record"])["kind"], "approval-plan")
 
 
 if __name__ == "__main__":
