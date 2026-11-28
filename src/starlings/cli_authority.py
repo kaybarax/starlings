@@ -136,17 +136,20 @@ def _authority_complete(client, response, request):
                 or type(payload.get("status")) is not str):
             raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
         if response.ok:
-            if type(payload.get("data")) is not dict or payload.get("error") is not None:
-                raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
-            if payload["status"] not in batches.EXIT:
+            if (payload.get("status") != "ok" or type(payload.get("data")) is not dict
+                    or payload.get("error") is not None):
                 raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
             result = dict(payload["data"])
-            return payload["status"], result
+            return "ok", result
         error = payload.get("error")
         if (type(error) is not dict or set(error) - {"status", "code", "message", "data"}
                 or type(error.get("status")) is not str or error["status"] not in batches.EXIT
+                or error["status"] == "ok"
                 or error.get("status") != payload["status"]
                 or type(error.get("code")) is not str or type(error.get("message")) is not str):
+            raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
+        if ("ownerStatus" in details and details["ownerStatus"] != payload["status"]
+                or "ownerCode" in details and details["ownerCode"] != error["code"]):
             raise batches.Failure("parked", "owner_result_unavailable", "The mirror result could not be verified.")
         raise batches.Failure(error["status"], error["code"], error["message"], error.get("data"))
     # Service terminal errors without a known full owner artifact stay on the

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -458,6 +462,143 @@ class CliAuthorityTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertEqual(operation["principal_id"], "cooperative-local-owner")
         self.assertEqual(operation["method"], "test_weakening.approve")
+
+
+class AuthorityCliArtifactCoherenceTests(unittest.TestCase):
+    """Protocol-fake ClientPort cases through the real CLI parser and dispatcher."""
+
+    def run_fake(self, *, response_ok, owner_status=None, owner_code=None,
+                 artifact_status="ok", artifact_error_status=None,
+                 artifact_error_code="fixture-owner-error"):
+        from contextlib import contextmanager
+        from starlings.cli import main
+        from starlings.errors import ApiError
+        from starlings.service import Response
+
+        class FakePort:
+            def __init__(self):
+                self.payload = None
+                self.reference = None
+
+            def call(self, request):
+                if request.method == "authority.fence.get":
+                    return Response(True, {
+                        "resourceVersion": 0, "policyDigest": "a" * 64,
+                        "policySource": "local", "releaseRef": "refs/heads/main",
+                        "expectedLocalReleaseObjectId": None,
+                        "stagingRef": "refs/heads/dev", "expectedLocalStagingObjectId": None,
+                        "expectedUpstreamReleaseObjectId": "b" * 40,
+                        "expectedUpstreamStagingObjectId": "c" * 40,
+                        "provenanceDigest": "d" * 64,
+                    })
+                if request.method != "artifact.read" or request.arguments.get("reference") != self.reference:
+                    return Response(False, error=ApiError.create("invalid_request"))
+                content = json.dumps(
+                    {"schema": 1, "profile": "legacy_cooperative",
+                     "kind": "authority.sync.result", "resourceId": self.reference["resourceId"],
+                     "authorityScope": self.reference["authorityScope"], "payload": self.payload},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                ).encode("ascii")
+                if hashlib.sha256(content).hexdigest() != self.reference["digest"]:
+                    return Response(False, error=ApiError.create("invalid_request"))
+                return Response(True, {"reference": self.reference, "offset": 0,
+                                       "contentBase64": base64.b64encode(content).decode("ascii"),
+                                       "nextCursor": None})
+
+            def submit(self, request, *, interrupt=None):
+                operation_id = "op_protocol_fake_001"
+                self.payload = {
+                    "schema": "starlings.owner-result.v1", "method": request.method,
+                    "operationId": operation_id, "status": artifact_status,
+                    "data": {"state": "fixture"}, "error": None,
+                }
+                if artifact_error_status is not None:
+                    self.payload["error"] = {
+                        "status": artifact_error_status, "code": artifact_error_code,
+                        "message": "fixture owner error",
+                    }
+                envelope = {
+                    "schema": 1, "profile": "legacy_cooperative",
+                    "kind": "authority.sync.result",
+                    "resourceId": "authority-" + "e" * 64,
+                    "authorityScope": "sha256:" + "f" * 64,
+                    "payload": self.payload,
+                }
+                encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+                self.reference = {
+                    key: envelope[key] for key in (
+                        "schema", "profile", "kind", "resourceId", "authorityScope",
+                    )
+                }
+                self.reference.update({"digest": hashlib.sha256(encoded).hexdigest(), "byteLength": len(encoded)})
+                if response_ok:
+                    data = {"status": "ok", "state": "fixture", "resultArtifact": self.reference}
+                    handle = {
+                        "id": operation_id, "method": request.method,
+                        "idempotencyKey": request.idempotency_key, "state": "succeeded",
+                        "terminalOutcome": {"ok": True, "data": data},
+                    }
+                    return Response(True, data, operation_handle=handle)
+                details = {"ownerStatus": owner_status, "ownerCode": owner_code,
+                           "resultArtifact": self.reference}
+                error = ApiError.create("stale_candidate", details=details)
+                handle = {
+                    "id": operation_id, "method": request.method,
+                    "idempotencyKey": request.idempotency_key, "state": "failed",
+                    "terminalOutcome": {"ok": False, "error": error.to_dict()},
+                }
+                return Response(False, error=error, operation_handle=handle)
+
+        client = FakePort()
+
+        @contextmanager
+        def trusted_factory(*_args, **_kwargs):
+            yield client
+
+        with tempfile.TemporaryDirectory(prefix="starlings-cli-protocol-fake-") as root:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("starlings.cli_service_bootstrap.local_resource_client", trusted_factory), \
+                    patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                code = main(["--json", "authority", "sync", "--state-dir", root, "--directory", root])
+            return code, json.loads(stdout.getvalue()), stderr.getvalue()
+
+    def test_success_terminal_requires_owner_status_ok(self):
+        code, output, stderr = self.run_fake(
+            response_ok=True, artifact_status="stale",
+        )
+        self.assertEqual(stderr, "")
+        self.assertEqual((code, output.get("status"), output.get("error", {}).get("code")),
+                         (5, "parked", "owner_result_unavailable"), output)
+
+    def test_failed_terminal_rejects_owner_error_that_claims_ok(self):
+        code, output, stderr = self.run_fake(
+            response_ok=False, owner_status="stale", owner_code="service-fence",
+            artifact_status="ok", artifact_error_status="ok",
+        )
+        self.assertEqual(stderr, "")
+        self.assertEqual((code, output.get("status"), output.get("error", {}).get("code")),
+                         (5, "parked", "owner_result_unavailable"), output)
+
+    def test_coherent_failed_owner_result_preserves_stale_exit(self):
+        code, output, stderr = self.run_fake(
+            response_ok=False, owner_status="stale", owner_code="service-fence",
+            artifact_status="stale", artifact_error_status="stale",
+            artifact_error_code="service-fence",
+        )
+        self.assertEqual(stderr, "")
+        self.assertEqual(code, 6, output)
+        self.assertEqual(output["status"], "stale")
+        self.assertEqual(output["error"]["code"], "service-fence")
+
+    def test_failed_terminal_requires_owner_code_to_match_artifact_error(self):
+        code, output, stderr = self.run_fake(
+            response_ok=False, owner_status="stale", owner_code="service-fence",
+            artifact_status="stale", artifact_error_status="stale",
+            artifact_error_code="different-code",
+        )
+        self.assertEqual(stderr, "")
+        self.assertEqual((code, output.get("status"), output.get("error", {}).get("code")),
+                         (5, "parked", "owner_result_unavailable"), output)
 
 
 if __name__ == "__main__":
