@@ -89,20 +89,36 @@ def _fresh_tool_owned_state(driver):
 def initialize_tool_owned_service(driver):
     """Bind a freshly created fictional authority to the local cooperative port.
 
-    This setup path is only for the disposable authority that this driver just
-    created. It never adopts or replaces an existing operator state/config.
+    This setup path exclusively creates and seeds its authority. It never
+    adopts or replaces an existing operator authority or state/config.
     """
     state = _fresh_tool_owned_state(driver)
     config = state / "starlings-service.json"
 
     root = Path(driver.root).resolve(strict=True)
-    authority = Path(driver.authority).resolve(strict=True)
-    if authority != root / "authority.git":
+    supplied_authority = Path(driver.authority)
+    if supplied_authority.name != "authority.git" or supplied_authority.parent.resolve(strict=True) != root:
         raise RuntimeError("qualification service configuration must bind the driver's own authority")
-    authority_info = authority.lstat()
-    if (not stat.S_ISDIR(authority_info.st_mode) or stat.S_ISLNK(authority_info.st_mode)
-            or authority_info.st_uid != os.geteuid() or not gitops.is_bare(authority)):
-        raise RuntimeError("qualification authority must be a local bare repository owned by this process")
+    authority = root / "authority.git"
+    try:
+        # mkdir is the freshness proof: unlike `git init --bare <path>`, it
+        # cannot adopt an existing directory or bare repository.
+        os.mkdir(authority, 0o700)
+    except FileExistsError as exc:
+        raise RuntimeError("refusing to reuse an existing qualification authority") from exc
+    except OSError as exc:
+        raise RuntimeError("cannot create the private qualification authority") from exc
+    created_info = authority.lstat()
+    if (not stat.S_ISDIR(created_info.st_mode) or stat.S_ISLNK(created_info.st_mode)
+            or created_info.st_uid != os.geteuid() or stat.S_IMODE(created_info.st_mode) & 0o077):
+        raise RuntimeError("qualification authority must be a new private directory owned by this process")
+    git(None, "init", "--quiet", "--bare", str(authority))
+    initialized_info = authority.lstat()
+    if (initialized_info.st_dev, initialized_info.st_ino) != (created_info.st_dev, created_info.st_ino):
+        raise RuntimeError("qualification authority changed during initialization")
+    if not gitops.is_bare(authority):
+        raise RuntimeError("qualification authority initialization did not produce a bare repository")
+    git(driver.project, "push", "--quiet", str(authority), "HEAD:refs/heads/dev", "HEAD:refs/heads/main")
 
     record = {
         "schema": 1,
@@ -707,9 +723,6 @@ def seed_project(driver):
     git(driver.project, "init", "--quiet", "-b", "dev", ".")
     git(driver.project, "add", "-A")
     git(driver.project, "commit", "--quiet", "-m", "seed: starlings example project")
-    driver.authority.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    git(None, "init", "--quiet", "--bare", str(driver.authority))
-    git(driver.project, "push", "--quiet", str(driver.authority), "HEAD:refs/heads/dev", "HEAD:refs/heads/main")
     initialize_tool_owned_service(driver)
     driver.mark("seed", started)
 

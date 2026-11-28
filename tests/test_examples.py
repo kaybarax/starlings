@@ -127,6 +127,37 @@ class QualificationSpecTests(unittest.TestCase):
             self.assertFalse(driver.project.exists())
             self.assertFalse(driver.authority.exists())
 
+    def test_service_initializer_refuses_existing_bare_authority_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = qualification.Driver(Path(tmp) / "driver", "release-only", ("work",), {})
+            driver.root.mkdir(mode=0o700)
+            driver.state.mkdir(mode=0o700)
+            driver.project.mkdir()
+            qualification.git(driver.project, "init", "--quiet", "-b", "dev", ".")
+            (driver.project / "README.md").write_text("fixture\n", encoding="utf-8")
+            qualification.git(driver.project, "add", "README.md")
+            qualification.git(driver.project, "commit", "--quiet", "-m", "fixture")
+            qualification.git(None, "init", "--quiet", "--bare", str(driver.authority))
+            qualification.git(driver.project, "push", "--quiet", str(driver.authority), "HEAD:refs/heads/dev")
+            before = {
+                path.relative_to(driver.authority): path.read_bytes()
+                for path in driver.authority.rglob("*") if path.is_file()
+            }
+            project_readme = (driver.project / "README.md").read_bytes()
+
+            with self.assertRaisesRegex(RuntimeError, "refusing to reuse an existing qualification authority"):
+                qualification.initialize_tool_owned_service(driver)
+            with self.assertRaisesRegex(RuntimeError, "refusing to reuse an existing qualification authority"):
+                qualification.seed_project(driver)
+
+            after = {
+                path.relative_to(driver.authority): path.read_bytes()
+                for path in driver.authority.rglob("*") if path.is_file()
+            }
+            self.assertEqual(after, before)
+            self.assertEqual((driver.project / "README.md").read_bytes(), project_readme)
+            self.assertFalse((driver.state / "starlings-service.json").exists())
+
     def test_qualification_shape(self):
         spec = qualification.qualification_spec()
         self.assertEqual(sorted(spec), ["alpha", "beta", "delta", "gamma"])
