@@ -251,6 +251,38 @@ def create_private(path):
     return os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
 
 
+def process_resource_groups(policy, checks, guest=False):
+    """Build existing runner resource groups for one or more check IDs.
+
+    A combined port analysis reserves one CPU slot and the union of the
+    selected checks' existing exclusive resources.
+    """
+    groups = [[f"slot:cpu:{index}" for index in range(policy["limits"]["cpu_slots"])]]
+    if guest:
+        groups.append([f"slot:guest:{index}" for index in range(policy["limits"]["max_guests"])])
+    exclusive = sorted({name for check in checks for name in policy.get("exclusive", {}).get(check, [])})
+    groups.extend([[f"slot:exclusive:{name}"] for name in exclusive])
+    return groups
+
+
+def acquire_port_process_leases(ctx, policy, checks, timeout, owner=None):
+    """Try once for caller-mode CPU and selected-check exclusive resources."""
+    owner = owner or "port-" + secrets.token_hex(16)
+    seconds = min(86400, timeout + int(GRACE) + 300)
+    return ctx.store.acquire_set(process_resource_groups(policy, checks), owner, seconds)
+
+
+def release_process_leases(ctx, leases):
+    """Release known process leases; report lost leases without hiding them."""
+    released = True
+    for lease in leases:
+        try:
+            ctx.store.release(lease)
+        except LeaseLost:
+            released = False
+    return released
+
+
 def disk_usage(root):
     total = 0
     for directory, _, files in os.walk(root):
@@ -316,11 +348,7 @@ class Run:
         return bool(self.cancel_reason)
 
     def groups(self, check):
-        result = [[f"slot:cpu:{i}" for i in range(self.limits["cpu_slots"])]]
-        if self.guest:
-            result.append([f"slot:guest:{i}" for i in range(self.limits["max_guests"])])
-        result.extend([f"slot:exclusive:{name}"] for name in self.policy.get("exclusive", {}).get(check, []))
-        return result
+        return process_resource_groups(self.policy, [check], self.guest)
 
     def admit(self, check):
         seconds = min(86400, self.timeout + int(self.grace) + 300)
@@ -338,13 +366,7 @@ class Run:
             time.sleep(POLL)
 
     def release(self, leases):
-        released = True
-        for lease in leases:
-            try:
-                self.ctx.store.release(lease)
-            except LeaseLost:
-                released = False
-        return released
+        return release_process_leases(self.ctx, leases)
 
     def values(self):
         return {"base": self.candidate.get("base") or self.candidate["commit"], "head": self.candidate["commit"]}

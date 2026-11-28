@@ -158,6 +158,7 @@ class PortPlanIntegrationTests(VerifierCase):
         self.assertNotEqual(result["protected_binding_fingerprint"], result["candidate"]["id"].removeprefix("candidate:"))
         # Port analysis is additive and does not alter the existing Plan v2 ID.
         self.assertEqual(result["plan_id"], result["plan"]["id"])
+        self.assertEqual(self.slot_leases(fixture), [])
 
     def test_plan_compares_exposed_count_from_independent_checkouts(self):
         counts = [{"id": "test_cases", "meaning": "discovered test cases", "lower_is_weaker": True}]
@@ -193,6 +194,23 @@ class PortPlanIntegrationTests(VerifierCase):
         self.stage(fixture, {"ledger.txt": "total = 1\n"})
         result = self.plan(fixture)
         self.assertEqual(result["port_comparison"]["status"], "compared")
+
+    def test_port_admission_refuses_occupied_cpu_or_exclusive_resources_without_spawning(self):
+        groups = [{"id": "unit", "status": "selected", "steps": []}]
+        for held_resources in (("slot:cpu:0", "slot:cpu:1"), ("slot:exclusive:port-5432",)):
+            with self.subTest(held=held_resources):
+                fixture = self.make(self.port_policy(), files={"checks/port.py": port_source(groups)})
+                self.ready(fixture)
+                self.stage(fixture, {"ledger.txt": "total = 1\n"})
+                with fixture.context() as ctx:
+                    for resource in held_resources:
+                        ctx.store.acquire(resource, "held-by-test", 3600)
+                with patch.object(runner, "supervise_port") as supervise:
+                    failure = self.plan(fixture, expected="blocked")
+                self.assertEqual(failure.code, "check-port-comparison")
+                self.assertEqual(failure.data["port_comparison"]["status"], "resource_busy")
+                supervise.assert_not_called()
+                self.assert_no_plan_record(fixture)
 
     def test_opaque_binding_is_unsupported_without_execution(self):
         from test_verifier import parse, render, standard_policy
@@ -283,10 +301,15 @@ class PortPlanIntegrationTests(VerifierCase):
         self.assertEqual(comparison["status"], "infrastructure_failure")
         self.assertEqual(failure.code, "check-port-comparison")
         self.assertTrue(comparison["cleanup_incomplete"])
+        self.assertEqual(set(comparison["admission_leases_retained"]), {"slot:cpu:0", "slot:exclusive:port-5432"})
         self.assertFalse(comparison["invocation"]["process_group_reaped"])
         root, = fixture.root.glob("starlings-port-plans-*")
         self.assertTrue((root / "base" / "checks" / "port.py").is_file())
         self.assertTrue(any(path.is_dir() for path in root.glob("port-home-*")))
+        with fixture.context() as ctx:
+            retained = ctx.store.connection.execute("SELECT resource, owner FROM leases WHERE resource LIKE 'slot:%' ORDER BY resource").fetchall()
+        self.assertEqual({row["resource"] for row in retained}, set(comparison["admission_leases_retained"]))
+        self.assertTrue(all(row["owner"].startswith("port-") for row in retained))
         self.assert_no_plan_record(fixture)
 
     def test_timeout_reaps_port_process_group_and_cleans_clone(self):

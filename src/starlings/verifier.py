@@ -340,10 +340,14 @@ def _port_failure(status, reason, **details):
     return {"status": status, "reason": reason, **details}
 
 
-def _run_port_invocation(argv, args, cwd, temp_root, timeout):
+def _run_port_invocation(ctx, argv, args, cwd, temp_root, timeout, policy, resource_checks):
     from . import runner
 
+    leases = runner.acquire_port_process_leases(ctx, policy, resource_checks, timeout)
+    if leases is None:
+        return _port_failure("resource_busy", "project check-port admission is unavailable because configured CPU or exclusive resources are occupied")
     home = Path(tempfile.mkdtemp(prefix="port-home-", dir=temp_root))
+    process = None
     try:
         process = runner.supervise_port(
             [*argv, *args], cwd, runner.candidate_environment(home), timeout,
@@ -352,7 +356,13 @@ def _run_port_invocation(argv, args, cwd, temp_root, timeout):
         if process["start_error"] is not None:
             return _port_failure("infrastructure_failure", f"could not start project check-port executable: {process['start_error']}", process=process)
         if not process["process_group_reaped"]:
-            return _port_failure("infrastructure_failure", "project check-port cleanup is incomplete; its disposable checkout and HOME were retained", process=process, cleanup_incomplete=True)
+            return _port_failure(
+                "infrastructure_failure",
+                "project check-port cleanup is incomplete; its disposable checkout, HOME, and admission leases were retained",
+                process=process,
+                cleanup_incomplete=True,
+                admission_leases_retained=[lease["resource"] for lease in leases],
+            )
         if process["supervisor_error"] is not None:
             return _port_failure("infrastructure_failure", f"project check-port supervision failed: {process['supervisor_error']}", process=process)
         if process["cancelled"]:
@@ -365,12 +375,13 @@ def _run_port_invocation(argv, args, cwd, temp_root, timeout):
             return _port_failure("protocol_error", f"project check-port stdout exceeded {check_adapter.MAX_BYTES} bytes", process=process)
         return {"status": "exited", "process": process}
     finally:
-        if "process" in locals() and process["process_group_reaped"]:
+        if process is not None and process["process_group_reaped"]:
+            runner.release_process_leases(ctx, leases)
             shutil.rmtree(home, ignore_errors=True)
 
 
-def _checked_port_response(argv, verb, args, cwd, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids=()):
-    result = _run_port_invocation(argv, [verb, *args], cwd, temp_root, timeout)
+def _checked_port_response(ctx, argv, verb, args, cwd, temp_root, timeout, policy, resource_checks, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids=()):
+    result = _run_port_invocation(ctx, argv, [verb, *args], cwd, temp_root, timeout, policy, resource_checks)
     if result["status"] != "exited":
         return result
     process = result["process"]
@@ -398,12 +409,12 @@ def _checked_port_response(argv, verb, args, cwd, temp_root, timeout, binding_fi
     return {"status": "ok", "response": response, "process": process}
 
 
-def _port_version_inventory(argv, checkout, temp_root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, version):
+def _port_version_inventory(ctx, argv, checkout, temp_root, timeout, policy, resource_checks, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, version):
     describe_args = ["--candidate-fingerprint", candidate_fingerprint, "--binding-fingerprint", binding_fingerprint]
     descriptions = []
     invocations = []
     for _ in range(2):
-        outcome = _checked_port_response(argv, "describe", describe_args, checkout, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head)
+        outcome = _checked_port_response(ctx, argv, "describe", describe_args, checkout, temp_root, timeout, policy, resource_checks, binding_fingerprint, candidate_id, candidate_fingerprint, base, head)
         if outcome["status"] != "ok":
             outcome["reason"] = f"{version} project check-port describe failed: {outcome['reason']}"
             outcome["invocations"] = invocations
@@ -425,7 +436,7 @@ def _port_version_inventory(argv, checkout, temp_root, timeout, candidate_id, ca
     plans = []
     count_ids = [item["id"] for item in descriptions[0].get("counts", [])]
     for _ in range(2):
-        outcome = _checked_port_response(argv, "plan", plan_args, checkout, temp_root, timeout, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids)
+        outcome = _checked_port_response(ctx, argv, "plan", plan_args, checkout, temp_root, timeout, policy, resource_checks, binding_fingerprint, candidate_id, candidate_fingerprint, base, head, count_ids)
         if outcome["status"] != "ok":
             outcome["reason"] = f"{version} project check-port plan failed: {outcome['reason']}"
             outcome["invocations"] = invocations
@@ -439,7 +450,7 @@ def _port_version_inventory(argv, checkout, temp_root, timeout, candidate_id, ca
     return {"status": "ok", "description": descriptions[0], "plan": plans[0], "invocations": invocations}
 
 
-def compare_candidate_port(mirror, candidate, policy, binding_fingerprint):
+def compare_candidate_port(ctx, mirror, candidate, policy, binding_fingerprint, resource_checks):
     """Run both trusted checkout versions against the same candidate context."""
     binding = policy.get("port")
     if binding is None:
@@ -473,12 +484,12 @@ def compare_candidate_port(mirror, candidate, policy, binding_fingerprint):
         timeout = policy["limits"]["timeout_seconds"]
         # Keep the clone if an invocation exits without reporting cleanup.
         preserve_root = True
-        base_result = _port_version_inventory(binding["argv"], base_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "base")
+        base_result = _port_version_inventory(ctx, binding["argv"], base_checkout, root, timeout, policy, resource_checks, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "base")
         preserve_root = bool(base_result.get("cleanup_incomplete"))
         if base_result["status"] != "ok":
             return {**base_result, "base": base, "head": head}
         preserve_root = True
-        head_result = _port_version_inventory(binding["argv"], head_checkout, root, timeout, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "head")
+        head_result = _port_version_inventory(ctx, binding["argv"], head_checkout, root, timeout, policy, resource_checks, candidate_id, candidate_fingerprint, binding_fingerprint, base, head, "head")
         preserve_root = bool(head_result.get("cleanup_incomplete"))
         if head_result["status"] != "ok":
             return {**head_result, "base": base, "head": head}
@@ -547,8 +558,10 @@ def plan(ctx, batch, gate, candidate_id=None):
         candidate, ref, frozen = staging_candidate(c, b, candidate_id)
     mirror = Path(b["mirror"])
     protect_candidate_binding(mirror, candidate, policy)
+    changed = gitops.changed_paths(mirror, candidate.base, candidate.commit)
+    selection, checks, unmapped, unmapped_checks = select(policy, gate, changed)
     protected_binding_fingerprint = check_adapter.binding_fingerprint(policy.get("port"))
-    port_comparison = compare_candidate_port(mirror, candidate.to_dict(), policy, protected_binding_fingerprint)
+    port_comparison = compare_candidate_port(ctx, mirror, candidate.to_dict(), policy, protected_binding_fingerprint, checks)
     if policy.get("port") is not None and port_comparison.get("status") not in ("compared", "incomplete"):
         raise Failure(
             "blocked",
@@ -562,8 +575,6 @@ def plan(ctx, batch, gate, candidate_id=None):
                 "port_comparison": port_comparison,
             },
         )
-    changed = gitops.changed_paths(mirror, candidate.base, candidate.commit)
-    selection, checks, unmapped, unmapped_checks = select(policy, gate, changed)
     inputs = {"candidate": candidate.to_dict(), "policy_digest": trusted["digest"], "gate": gate, "changed": changed, "selection": selection, "checks": {check: policy["checks"][check] for check in checks}, "globs": policy.get("selection", {}), "artifacts": {check: policy.get("artifacts", {}).get(check, []) for check in checks}, "exclusive": {check: policy.get("exclusive", {}).get(check, []) for check in checks}, "limits": policy["limits"], "guest": policy.get("guest") if config["environment"] == "guest" else None, "github": policy.get("github") if executor == "github" else None}
     record = Plan(candidate.id, trusted["digest"], gate, tuple(checks), executor, config["environment"], selection, request_digest(inputs))
     with ctx.store.transaction() as tx:

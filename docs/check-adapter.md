@@ -168,9 +168,14 @@ object database, removes that clone's origin, and never uses a protected
 authority worktree as an execution directory. Both versions receive identical
 caller-computed candidate context and the same base/head pair. Each child gets
 an isolated temporary `HOME`, no stdin, a trusted timeout, bounded stdout and
-stderr capture, and its own process group. Starlings attempts bounded group
-cleanup and requires both reaping and stream EOF before accepting a comparison.
-This is cooperative caller execution, not an OS security boundary.
+stderr capture, and its own process group. Each invocation acquires one
+existing CPU slot and exclusive-resource leases for the statically selected
+checks through the normal lease store. If that resource set is busy, planning
+fails before starting the child. Starlings attempts bounded group cleanup and
+requires both reaping and stream EOF before accepting a comparison. It releases
+leases only after cleanup is confirmed; uncertain cleanup leaves the leases to
+expire under the existing bound. This is cooperative caller execution, not an
+OS security boundary or a claim of hard CPU or memory enforcement.
 MS3 moves port execution to the check user.
 
 Each checkout's `describe` and `plan` responses are repeated in the same
