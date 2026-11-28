@@ -207,7 +207,7 @@ class AuthorityService:
             "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
-            "receipt.get", "receipt.check",
+            "receipt.get", "receipt.check", "artifact.read",
             "authority.fence.get", "authority.sync", "authority.publish", "authority.discard",
         })
 
@@ -218,7 +218,10 @@ class AuthorityService:
             "modeGeneration": mode.generation,
             "modeConfigurationDigest": mode.digest,
             "modeSource": mode.source,
-            "capabilityIds": ["authority.service.in_process.v1", "authority.operations.durable.v1"],
+            "capabilityIds": [
+                "authority.service.in_process.v1", "authority.operations.durable.v1",
+                "authority.result_artifacts.v1",
+            ],
             "supportedMethods": sorted(self.supported_methods),
             "deferredFeatures": ["socket_transport", "mcp_adapter"],
         }
@@ -333,6 +336,12 @@ class AuthorityService:
             if request.arguments or request.expected:
                 return _failure("invalid_request", "capabilities.get takes no arguments or fence")
             return Response(True, self.capabilities())
+        if request.method == "artifact.read":
+            from . import service_quality
+            try:
+                return service_quality.read_artifact(self, request)
+            except Exception:
+                return _failure("parked_conflict")
         if request.method == "resource.list":
             try:
                 return self._list_resources(request)
