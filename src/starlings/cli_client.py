@@ -197,6 +197,21 @@ def _complete(client, response, *, request=None, failure_artifact=None):
                             or data.get("plan_id") != request.arguments.get("planId")):
                         raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
                     if status == "failed":
+                        if details.get("ownerCode") == "interrupted":
+                            run_id = data.get("run_id")
+                            owner_message = details.get("ownerMessage")
+                            if (response.error.code != "failed_check"
+                                    or details.get("ownerStatus") != "failed"
+                                    or details.get("outcome") != "interrupted"
+                                    or details.get("runId") != run_id
+                                    or details.get("planId") != data.get("plan_id")
+                                    or data.get("outcome") != "interrupted"
+                                    or data.get("status") != "failed"
+                                    or "receipt_id" in data
+                                    or type(run_id) is not str or not run_id
+                                    or owner_message != f"run {run_id} was interrupted; no receipt was signed"):
+                                raise batches.Failure("parked", "artifact_invalid_content", "The operation result could not be verified.")
+                            raise batches.Failure("failed", "interrupted", owner_message, data)
                         # Failed owner responses retain structured diagnostics;
                         # full artifacts are returned as the historical run data.
                         raise batches.Failure("failed", "failed_check", "A required check completed unsuccessfully.", data)

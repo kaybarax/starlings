@@ -571,6 +571,89 @@ class CliClientTests(unittest.TestCase):
         self.assertEqual(historical["status"], "valid")
         self.assertEqual(caught.exception.code, "artifact_invalid_content")
 
+    def test_interrupted_run_result_is_bound_and_replayed_without_receipt(self):
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "plan", "b1") as client:
+            plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+
+        interrupt = threading.Event()
+        interrupt.set()
+        with local_quality_client(args, "run", plan["plan_id"]) as client:
+            with self.assertRaises(batches.Failure) as caught:
+                cli_client.run(client, plan_id=plan["plan_id"], interrupt=interrupt)
+            failure = caught.exception
+            operation = client._service.context.store.connection.execute(
+                "SELECT id FROM operations WHERE method='run.start' ORDER BY created DESC LIMIT 1",
+            ).fetchone()
+            replay = client.get_operation(operation["id"])
+            self.assertEqual(replay.operation_handle["state"], "failed")
+            self.assertEqual(replay.operation_handle["terminalOutcome"]["error"]["details"]["ownerCode"], "interrupted")
+
+        self.assertEqual(failure.status, "failed")
+        self.assertEqual(failure.code, "interrupted")
+        self.assertIn("no receipt was signed", failure.message)
+        self.assertEqual(failure.data["outcome"], "interrupted")
+        self.assertEqual(failure.data["plan_id"], plan["plan_id"])
+        self.assertEqual(failure.data["status"], "failed")
+        self.assertNotIn("receipt_id", failure.data)
+        with self.fixture.context() as context:
+            run = context.store.connection.execute(
+                "SELECT id, state, receipt_id FROM runs WHERE plan_id=?", (plan["plan_id"],),
+            ).fetchone()
+            self.assertIsNotNone(run)
+            self.assertEqual(run["state"], "interrupted")
+            self.assertIsNone(run["receipt_id"])
+            self.assertEqual(context.store.connection.execute(
+                "SELECT count(*) FROM receipts WHERE run_id=?", (run["id"],),
+            ).fetchone()[0], 0)
+
+    def test_interrupted_run_rejects_missing_and_malformed_owner_artifact(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from starlings.service import Response
+
+        args = SimpleNamespace(state_dir=self.fixture.state, directory=self.fixture.project)
+        with local_quality_client(args, "plan", "b1") as client:
+            plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+
+        class RemoveInterruptedArtifact:
+            def __init__(self, delegate):
+                self.delegate = delegate
+
+            def call(self, request):
+                return self.delegate.call(request)
+
+            def submit(self, request, *, interrupt=None):
+                response = self.delegate.submit(request, interrupt=interrupt)
+                details = dict(response.error.details)
+                details.pop("resultArtifact", None)
+                return Response(False, error=replace(response.error, details=details),
+                                operation_handle=response.operation_handle)
+
+        interrupt = threading.Event()
+        interrupt.set()
+        with local_quality_client(args, "run", plan["plan_id"]) as client:
+            with self.assertRaises(batches.Failure) as missing:
+                cli_client.run(RemoveInterruptedArtifact(client), plan_id=plan["plan_id"], interrupt=interrupt)
+        self.assertEqual(missing.exception.code, "operation_handle_invalid")
+
+        # A fresh plan/run pair keeps this probe independent from the persisted
+        # failed operation above; only the authenticated artifact payload is
+        # fault-injected, while the real handle and response remain unchanged.
+        with local_quality_client(args, "plan", "b1") as client:
+            second_plan = cli_client.plan(client, batch="b1", gate="staging")[1]
+        with local_quality_client(args, "run", second_plan["plan_id"]) as client:
+            actual_reader = cli_client._read_result
+
+            def contradictory_owner_outcome(port, reference):
+                status, data = actual_reader(port, reference)
+                return status, {**data, "outcome": "passed"}
+
+            with patch("starlings.cli_client._read_result", side_effect=contradictory_owner_outcome):
+                with self.assertRaises(batches.Failure) as malformed:
+                    cli_client.run(client, plan_id=second_plan["plan_id"], interrupt=interrupt)
+        self.assertEqual(malformed.exception.code, "owner_result_unavailable")
+
     def test_failed_run_and_failed_receipt_check_keep_legacy_exit_classes(self):
         failed = Fixture(policy=quality_policy(["python3", "-c", "raise SystemExit(7)"]))
         self.addCleanup(failed.close)

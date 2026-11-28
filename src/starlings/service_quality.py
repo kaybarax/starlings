@@ -352,6 +352,15 @@ def start_run(service, request):
             timeout=timeout, owner=args.get("owner") or operation, interrupt=execution_interrupt(),
         )
     except batches.Failure as exc:
+        interrupted = _interrupted_run_result(service, request, exc)
+        if interrupted is not None:
+            result, artifact = interrupted
+            return Response(False, error=ApiError.create("failed_check", details={
+                "status": "failed", "runId": result["run_id"], "planId": result["plan_id"],
+                "outcome": "interrupted", "ownerStatus": exc.status, "ownerCode": exc.code,
+                "ownerMessage": exc.message,
+                "resultArtifact": artifact.to_dict(),
+            }))
         if exc.status == "failed":
             details = _run_failure_details(exc)
             return Response(False, error=ApiError.create("failed_check", details=details))
@@ -374,6 +383,38 @@ def start_run(service, request):
             if key in data and type(data[key]) in (str, int, bool, type(None))
         } | {"resultArtifact": artifact.to_dict()}))
     return Response(True, data)
+
+
+def _interrupted_run_result(service, request, exc):
+    """Capture only a runner-confirmed interrupted terminal run with no receipt."""
+    if (exc.status != "failed" or exc.code != "interrupted" or type(exc.data) is not dict):
+        return None
+    owner_result = exc.data
+    run_id, plan_id = owner_result.get("run_id"), owner_result.get("plan_id")
+    requested_plan = request.arguments.get("planId")
+    if (type(run_id) is not str or not run_id or plan_id != requested_plan
+            or type(plan_id) is not str or not plan_id
+            or exc.message != f"run {run_id} was interrupted; no receipt was signed"):
+        return None
+    row = service.context.store.connection.execute(
+        "SELECT state, receipt_id FROM runs WHERE id = ? AND plan_id = ?", (run_id, plan_id),
+    ).fetchone()
+    if row is None or row["state"] != "interrupted" or row["receipt_id"] is not None:
+        return None
+    if service.context.store.connection.execute(
+        "SELECT 1 FROM receipts WHERE run_id = ? LIMIT 1", (run_id,),
+    ).fetchone() is not None:
+        return None
+    data = dict(owner_result)
+    data.update({"status": "failed", "outcome": "interrupted"})
+    try:
+        artifact = capture_service_result(
+            service, kind="run.result", resource_id=run_id,
+            payload={"status": "failed", "data": data},
+        )
+    except ArtifactError:
+        return None
+    return data, artifact
 
 
 def audit_operation(service):
