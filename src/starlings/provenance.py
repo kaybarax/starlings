@@ -732,7 +732,7 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
 def _validate_approval_authorization(ctx, promotion_row, plan_row, plan_model, candidate, batch, target_ref, previous, commit):
     """Validate an approval-only landing against grants live at intent time."""
     from .contracts import Approval, ApprovalAuthorization
-    from .verifier import approval_authors, current_trust, trusted_policy
+    from .verifier import approval_authors, trusted_policy
 
     store = ctx.store
     value = json.loads(plan_row["record"])
