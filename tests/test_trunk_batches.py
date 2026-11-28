@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Mirror, git
-from starlings import batches, provenance
+from starlings import batches, gitops, provenance
 from starlings.policy import parse, render
 
 
@@ -114,6 +114,29 @@ class TrunkBatchPreparationTests(unittest.TestCase):
             with self.assertRaises(batches.Failure) as blocked:
                 batches.prepare(ctx, "trunk-batch", ["api"], self.fixture.upstream, source)
         self.assertEqual(blocked.exception.code, "promotion-in-flight")
+
+    def test_ambiguous_trunk_promotion_blocks_refresh_even_if_head_matches_baseline(self):
+        source, ctx = self.prepare_context()
+        self.addCleanup(ctx.close)
+        target = "refs/heads/main"
+        head = self.select_baseline(ctx, "main")
+        batches.prepare(ctx, "trunk-batch", ["api"], self.fixture.upstream, source)
+        ctx.store.connection.execute("PRAGMA foreign_keys=OFF")
+        with ctx.store.transaction() as tx:
+            tx.execute(
+                "INSERT INTO promotions(id,batch,gate,plan_id,receipt_id,candidate_id,approvals,authority,repository,target,old,new,tree,parents,sources,state,created) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("promotion:ambiguous", "trunk-batch", "release", "plan:" + "a" * 64, "receipt:" + "b" * 64,
+                 "candidate:" + "c" * 64, "[]", str(self.fixture.upstream), str(self.fixture.upstream), target,
+                 head, "c" * 40, "d" * 40, json.dumps([head, "c" * 40]), "[]", "ambiguous", 1700000001),
+            )
+        ctx.store.connection.execute("PRAGMA foreign_keys=ON")
+        with patch("starlings.gitops.fetch", wraps=gitops.fetch) as fetch:
+            with self.assertRaises(batches.Failure) as blocked:
+                batches.prepare(ctx, "trunk-batch", ["api"], self.fixture.upstream, source)
+        self.assertEqual(blocked.exception.code, "promotion-in-flight")
+        fetch.assert_not_called()
+        self.assertEqual(self.fixture.head("main"), head)
 
 
 if __name__ == "__main__":
