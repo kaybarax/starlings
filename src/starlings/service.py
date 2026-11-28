@@ -179,7 +179,7 @@ class AuthorityService:
             "capabilities.get", "resource.list", "policy.trust",
             "provenance.baseline.set", "history.accept_out_of_band", "candidate.stage", "release.enqueue",
             "release.advance",
-            "approval.create", "approval.revoke", "candidate.stage", "release.enqueue",
+            "approval.create", "approval.revoke",
             "test_weakening.approve", "test_weakening.revoke",
         })
 
