@@ -1,6 +1,7 @@
 import base64
 import json
 import unittest
+from unittest.mock import patch
 
 from fake_gh import FakeGh
 from fixtures import EXCLUDED, Fixture
@@ -155,9 +156,113 @@ class LocalProfileTests(GithubCase):
 
 
 class HostedRunTests(GithubCase):
+    def prepare_retry_hosted(self, fixture, files=None):
+        self.stage(fixture, files or {"journeys/onboarding.txt": "welcome back\n", "ledger.txt": "total = 1\n"})
+        return self.release_plan(fixture)
+
+    def retry_hosted_fixture(self):
+        policy = parse(github_policy())
+        policy["schema"] = 2
+        policy["retry"] = {"schema": 1, "max_attempts": 2, "classes": ["runner_start_error"]}
+        return self.make(render(policy))
+
     def prepare_hosted(self, fixture, files=None):
         self.stage(fixture, files or {"journeys/onboarding.txt": "welcome back\n", "ledger.txt": "total = 1\n"})
         return self.release_plan(fixture)
+
+    def test_retry_policy_records_confirmed_hosted_success_chain(self):
+        fixture = self.retry_hosted_fixture()
+        self.ready(fixture)
+        plan = self.prepare_retry_hosted(fixture)
+        self.assertEqual(plan["plan"]["schema"], 4)
+        run = ok(self, call(fixture, runner.run, plan["plan_id"]))
+        self.assertEqual(run["outcome"], "passed")
+        with fixture.context() as ctx:
+            starts = ctx.store.connection.execute("SELECT subject_id,ordinal FROM run_attempt_starts WHERE run_id=? ORDER BY subject_id", (run["run_id"],)).fetchall()
+            outcomes = ctx.store.connection.execute("SELECT subject_id,outcome_json FROM run_attempt_outcomes WHERE run_id=? ORDER BY subject_id", (run["run_id"],)).fetchall()
+            self.assertEqual([(row["subject_id"], row["ordinal"]) for row in starts], [("journey", 1), ("ledger", 1)])
+            for row in outcomes:
+                outcome = json.loads(row["outcome_json"])
+                self.assertEqual(outcome["execution_kind"], "hosted")
+                self.assertIs(outcome["remote_terminal"], True)
+                self.assertIsNone(outcome["cleanup_complete"])
+                self.assertIsNone(outcome["failure_class"])
+                self.assertIsNone(outcome["origin"])
+                self.assertEqual(outcome["host_binding"]["run_id"], outcome["host_event"]["run_id"])
+            checked, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(checked, "valid", detail)
+
+    def test_hosted_receipt_rejects_missing_subject_even_with_other_chain_intact(self):
+        fixture = self.retry_hosted_fixture()
+        self.ready(fixture)
+        plan = self.prepare_retry_hosted(fixture)
+        run = ok(self, call(fixture, runner.run, plan["plan_id"]))
+        with fixture.context() as ctx:
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "valid", detail)
+            for table in ("run_attempt_outcomes", "run_attempt_starts"):
+                ctx.store.connection.execute(f"DROP TRIGGER {table}_no_delete")
+                ctx.store.connection.execute(
+                    f"DELETE FROM {table} WHERE run_id=? AND subject_id='journey'", (run["run_id"],),
+                )
+            status, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(status, "invalid", detail)
+            self.assertIn("retry-enabled plan is missing durable attempt records for journey", detail["reasons"])
+
+    def test_retry_policy_records_confirmed_host_failure_as_non_authorizing(self):
+        fixture = self.retry_hosted_fixture()
+        self.ready(fixture)
+        plan = self.prepare_retry_hosted(fixture)
+        FakeHost(fixture.state).force_next(conclusion="failure")
+        status, run = call(fixture, runner.run, plan["plan_id"])
+        self.assertEqual(status, "failed")
+        self.assertEqual(run["outcome"], "failed")
+        with fixture.context() as ctx:
+            checked, detail = verifier.assess(ctx, run["receipt_id"])
+            self.assertEqual(checked, "failed", detail)
+            self.assertFalse(detail["authorizes"])
+            records = ctx.store.connection.execute("SELECT subject_id,outcome_json FROM run_attempt_outcomes WHERE run_id=? ORDER BY subject_id", (run["run_id"],)).fetchall()
+            self.assertEqual(len(records), 2)
+            self.assertTrue(any(json.loads(row["outcome_json"])["status"] == "failed" for row in records))
+
+    def test_pending_or_uncertain_host_submission_is_started_but_never_retried_or_signed(self):
+        fixture = self.retry_hosted_fixture()
+        self.ready(fixture)
+        plan = self.prepare_retry_hosted(fixture)
+        FakeHost(fixture.state).lose_next()
+        pending = ok(self, call(fixture, runner.run, plan["plan_id"], timeout=1), "pending")
+        self.assertNotIn("receipt_id", pending)
+        self.assertEqual(len(FakeHost(fixture.state).store["runs"]), 1)
+        with fixture.context() as ctx:
+            starts = ctx.store.connection.execute("SELECT ordinal FROM run_attempt_starts WHERE run_id=?", (pending["run_id"],)).fetchall()
+            outcomes = ctx.store.connection.execute("SELECT ordinal FROM run_attempt_outcomes WHERE run_id=?", (pending["run_id"],)).fetchall()
+            self.assertEqual([row["ordinal"] for row in starts], [1])
+            self.assertEqual(outcomes, [])
+            self.assertIsNone(ctx.store.connection.execute("SELECT 1 FROM receipts WHERE run_id=?", (pending["run_id"],)).fetchone())
+
+        uncertain_fixture = self.retry_hosted_fixture()
+        self.addCleanup(uncertain_fixture.close)
+        self.ready(uncertain_fixture)
+        uncertain_plan = self.prepare_retry_hosted(uncertain_fixture)
+        real_submit = FakeHost.submit_job
+        submissions = 0
+
+        def lose_submit_response(host, *args, **kwargs):
+            nonlocal submissions
+            real_submit(host, *args, **kwargs)
+            submissions += 1
+            raise OSError("simulated lost submit acknowledgement")
+
+        with patch.object(FakeHost, "submit_job", new=lose_submit_response):
+            with self.assertRaisesRegex(OSError, "lost submit acknowledgement"):
+                call(uncertain_fixture, runner.run, uncertain_plan["plan_id"])
+        self.assertEqual(submissions, 1)
+        self.assertEqual(len(FakeHost(uncertain_fixture.state).store["runs"]), 1)
+        with uncertain_fixture.context() as ctx:
+            run_id = ctx.store.connection.execute("SELECT id FROM runs WHERE plan_id=? ORDER BY started DESC LIMIT 1", (uncertain_plan["plan_id"],)).fetchone()["id"]
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM run_attempt_starts WHERE run_id=?", (run_id,)).fetchone()[0], 1)
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM run_attempt_outcomes WHERE run_id=?", (run_id,)).fetchone()[0], 0)
+            self.assertIsNone(ctx.store.connection.execute("SELECT 1 FROM receipts WHERE run_id=?", (run_id,)).fetchone())
 
     def test_completed_success_signs_receipt_with_host_binding(self):
         fixture = self.make(github_policy())
