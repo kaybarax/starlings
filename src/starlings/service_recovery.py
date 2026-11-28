@@ -499,6 +499,9 @@ def fence(service, request):
     if type(request) is not dict and not hasattr(request, "arguments"):
         return _failure("invalid_request")
     args = request.arguments
+    if (type(args) is dict and set(args) == {"resourceType", "windowId"}
+            and args.get("resourceType") == "release-window"):
+        return _window_fence(service, args["windowId"])
     if (type(args) is not dict or args.get("resourceType") not in {"promotion-batch", "promotion"}
             or not _has_exact_shape(args, _BATCH_REQUIRED if args.get("resourceType") == "promotion-batch" else _RESOLVE_REQUIRED,
                                     _BATCH_FENCE_FIELDS if args.get("resourceType") == "promotion-batch" else _RESOLVE_FENCE_FIELDS)
@@ -540,6 +543,83 @@ def fence(service, request):
             "expectedObjectId": observed,
         })
     return Response(True, result)
+
+
+def _window_fence(service, window_id):
+    """Return an exact, read-only release-window reconciliation observation."""
+    from . import release_windows
+
+    if (type(window_id) is not str or not _SAFE_ID.fullmatch(window_id)
+            or service.authority is None):
+        return _failure("invalid_request")
+    connection = service.context.store.connection
+    row = connection.execute(
+        "SELECT * FROM release_windows WHERE id = ? AND authority = ?",
+        (window_id, str(service.authority)),
+    ).fetchone()
+    if row is None or row["state"] not in {"open", "parked", "ambiguous"}:
+        return _failure("stale_candidate")
+    if (type(row["target"]) is not str or not _SAFE_REF.fullmatch(row["target"])
+            or type(row["request_digest"]) is not str or not _valid_digest(row["request_digest"])
+            or type(row["version"]) is not int or row["version"] < 1):
+        return _failure("parked_conflict")
+
+    binding = release_windows._window_binding(service.context.store, row)
+    owner_lease = connection.execute(
+        "SELECT owner,token,expires FROM leases WHERE resource = ?",
+        ("release-window:" + window_id,),
+    ).fetchone()
+    if (binding["resource"] != "release-window:" + window_id
+            or binding["requestDigest"] != row["request_digest"]
+            or binding["target"] != row["target"]
+            or binding["owner"] != row["operation_id"]
+            or binding["authorityDigest"] != hashlib.sha256(row["authority"].encode("utf-8")).hexdigest()
+            or binding["correlationId"] != row["correlation_id"]
+            or type(binding.get("deadline")) not in (int, float)
+            or type(binding.get("seconds")) is not int
+            or not 0 < binding["seconds"] <= 86400
+            or (owner_lease is not None and (
+                owner_lease["owner"] != row["operation_id"]
+                or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding["tokenDigest"]
+            ))):
+        return _failure("parked_conflict")
+    if owner_lease is not None and owner_lease["expires"] > service.context.store.clock():
+        return _failure("parked_conflict")
+    protected = binding.get("protectedTargets")
+    target_prefix = f"target:{service.authority}:refs/heads/"
+    if (type(protected) is not list or not protected or len(set(protected)) != len(protected)
+            or any(type(resource) is not str or not resource.startswith(target_prefix)
+                   or not _SAFE_REF.fullmatch(resource[len(f"target:{service.authority}:"):])
+                   for resource in protected)):
+        return _failure("parked_conflict")
+    for resource in protected:
+        lease = connection.execute(
+            "SELECT expires FROM leases WHERE resource = ?", (resource,),
+        ).fetchone()
+        if lease is not None and lease["expires"] > service.context.store.clock():
+            return _failure("parked_conflict")
+
+    frozen = release_windows.frozen_inputs(service.context.store, window_id)
+    if frozen is not None and frozen.get("frozen") is not True:
+        return _failure("parked_conflict")
+    input_digest = None if frozen is None else frozen.get("digest")
+    if (frozen is not None and (not _valid_digest(input_digest)
+            or hashlib.sha256(json.dumps(
+                frozen["inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")).hexdigest() != input_digest)):
+        return _failure("parked_conflict")
+    try:
+        observed = gitops.ref_value(service.authority, row["target"])
+    except Exception:
+        return _failure("parked_conflict")
+    if (type(observed) is not str or len(observed) not in (40, 64)
+            or any(ch not in "0123456789abcdef" for ch in observed)):
+        return _failure("stale_candidate")
+    return Response(True, {
+        "windowId": window_id, "requestDigest": row["request_digest"],
+        "inputDigest": input_digest, "resourceVersion": row["version"],
+        "targetRef": row["target"], "observedObjectId": observed,
+    })
 
 
 def validate(service, request, *, require_key=False, check_fence=True):

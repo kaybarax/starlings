@@ -368,7 +368,9 @@ class AuthorityService:
                 return Response(False, error=denial)
             from . import service_recovery
             try:
-                return service_recovery.fence(self, request)
+                from . import service_inspection
+                with service_inspection.read_snapshot(self.context.store):
+                    return service_recovery.fence(self, request)
             except Exception:
                 return _failure("parked_conflict")
         if request.method == "promotion.fence.get":
