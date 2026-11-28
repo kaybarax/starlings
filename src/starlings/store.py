@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -152,10 +152,24 @@ CREATE TRIGGER provenance_baselines_no_delete BEFORE DELETE ON provenance_baseli
 CREATE TRIGGER staged_candidate_provenance_no_update BEFORE UPDATE ON staged_candidate_provenance BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
 CREATE TRIGGER staged_candidate_provenance_no_delete BEFORE DELETE ON staged_candidate_provenance BEGIN SELECT RAISE(ABORT, 'provenance records are immutable'); END;
 """
+SCHEMA_V11 = SCHEMA
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS release_window_inputs(
+    window_id TEXT PRIMARY KEY REFERENCES release_windows(id), inputs_json TEXT NOT NULL,
+    digest TEXT NOT NULL, frozen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS provenance_active_baselines(
+    authority TEXT NOT NULL, target_ref TEXT NOT NULL,
+    record_id TEXT NOT NULL REFERENCES provenance_baselines(record_id),
+    version INTEGER NOT NULL CHECK(version > 0), updated REAL NOT NULL,
+    PRIMARY KEY(authority, target_ref));
+CREATE TRIGGER release_window_inputs_no_update BEFORE UPDATE ON release_window_inputs BEGIN SELECT RAISE(ABORT, 'release-window inputs are immutable'); END;
+CREATE TRIGGER release_window_inputs_no_delete BEFORE DELETE ON release_window_inputs BEGIN SELECT RAISE(ABORT, 'release-window inputs are immutable'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
 SCHEMA_TABLES_V10 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V10))
+SCHEMA_TABLES_V11 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V11))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -167,8 +181,9 @@ MIGRATION_NAMES = {
     8: "add-operation-idempotency-keys",
     9: "add-audit-events",
     10: "add-release-windows-and-provenance",
+    11: "freeze-release-window-inputs",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-11"
+INITIAL_SCHEMA_NAME = "initialize-schema-12"
 
 
 class LeaseHeld(RuntimeError):
@@ -250,7 +265,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -294,6 +309,11 @@ def _validate_current_table_shape(connection, version):
             "provenance_baselines_no_delete": "create trigger provenance_baselines_no_delete before delete on provenance_baselines begin select raise(abort, 'provenance records are immutable'); end",
             "staged_candidate_provenance_no_update": "create trigger staged_candidate_provenance_no_update before update on staged_candidate_provenance begin select raise(abort, 'provenance records are immutable'); end",
             "staged_candidate_provenance_no_delete": "create trigger staged_candidate_provenance_no_delete before delete on staged_candidate_provenance begin select raise(abort, 'provenance records are immutable'); end",
+        })
+    if version >= 12:
+        allowed_triggers.update({
+            "release_window_inputs_no_update": "create trigger release_window_inputs_no_update before update on release_window_inputs begin select raise(abort, 'release-window inputs are immutable'); end",
+            "release_window_inputs_no_delete": "create trigger release_window_inputs_no_delete before delete on release_window_inputs begin select raise(abort, 'release-window inputs are immutable'); end",
         })
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
@@ -358,6 +378,15 @@ def _migration_step(connection, version, migration_start=None):
             )):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (11, ?)", (MIGRATION_NAMES[10],))
+    elif version == 11:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith((
+                "CREATE TABLE IF NOT EXISTS release_window_inputs",
+                "CREATE TABLE IF NOT EXISTS provenance_active_baselines",
+                "CREATE TRIGGER release_window_inputs_",
+            )):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (12, ?)", (MIGRATION_NAMES[11],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -375,7 +404,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -384,6 +413,8 @@ def _validate_database(connection, allow_new=False):
             required.add("audit_events")
         if version >= 11:
             required.update({"release_windows", "provenance_baselines", "staged_candidate_provenance"})
+        if version >= 12:
+            required.add("release_window_inputs")
         missing = required - tables
         if missing:
             raise ValueError(f"state database schema {version} is missing required tables: {', '.join(sorted(missing))}")
