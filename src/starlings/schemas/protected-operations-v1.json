@@ -45,7 +45,7 @@
       "method": "authority.discard",
       "authority": "uid-0",
       "rationale": "Tier A ST-D27 reserves authority discard for uid 0.",
-      "requestSchema": "admin"
+      "requestSchema": "authorityDiscard"
     },
     {
       "method": "authority.import",
@@ -70,13 +70,13 @@
       "method": "authority.publish",
       "authority": "coordinator",
       "rationale": "Publishing is an external protected ref effect and requires the coordinator path and expected-value fence.",
-      "requestSchema": "admin"
+      "requestSchema": "authorityMirror"
     },
     {
       "method": "authority.sync",
       "authority": "coordinator",
       "rationale": "Mirror reconciliation changes authority refs and must be serialized and audited.",
-      "requestSchema": "admin"
+      "requestSchema": "authorityMirror"
     },
     {
       "method": "authority.upgrade",

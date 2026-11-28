@@ -170,7 +170,7 @@ class AuthorityService:
     def __init__(self, context, authority_context: AuthorityContext, authority=None):
         self.context = context
         self.authority_context = authority_context
-        self.authority = Path(authority).resolve(strict=True) if authority is not None else None
+        self.authority = self._bind_authority_path(authority)
         if authority_context.mode.deployment_mode != "cooperative":
             raise ServiceConfigurationError(
                 "direct in-process entry is disabled for an enforced authority"
@@ -181,6 +181,21 @@ class AuthorityService:
             self._admit_operation_dispatch,
             self._cleanup_dispatch_admission,
         )
+
+    @staticmethod
+    def _bind_authority_path(authority):
+        """Resolve trusted startup authority binding, allowing sync first-use."""
+        if authority is None:
+            return None
+        path = Path(authority)
+        if path.exists():
+            return path.resolve(strict=True)
+        if path.is_symlink():
+            raise ServiceConfigurationError("authority path is invalid")
+        parent = path.parent.resolve(strict=True)
+        if path.name in {"", ".", ".."}:
+            raise ServiceConfigurationError("authority path is invalid")
+        return parent / path.name
 
     @property
     def supported_methods(self):
@@ -193,6 +208,7 @@ class AuthorityService:
             "test_weakening.approve", "test_weakening.revoke",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
             "receipt.get", "receipt.check",
+            "authority.fence.get", "authority.sync", "authority.publish", "authority.discard",
         })
 
     def capabilities(self):
@@ -304,6 +320,8 @@ class AuthorityService:
             return self.submit(request)
         if isinstance(request, Request) and request.method in {"approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke"}:
             return self.submit(request)
+        if isinstance(request, Request) and request.method in {"authority.sync", "authority.publish", "authority.discard"}:
+            return self.submit(request)
         if isinstance(request, Request) and request.method == "recovery.reconcile":
             return self._reconcile_abandoned_window(request)
         invalid = self._validate_request(request)
@@ -333,6 +351,12 @@ class AuthorityService:
                 return handlers[request.method](self, request)
             except Exception:
                 return _failure("parked_conflict")
+        if request.method == "authority.fence.get":
+            from . import service_authority
+            try:
+                return service_authority.fence(self, request)
+            except Exception:
+                return _failure("parked_conflict")
         return self._dispatch(request)
 
     def _dispatch(self, request: Request) -> Response:
@@ -342,6 +366,9 @@ class AuthorityService:
             return Response(False, error=denial)
         if request.method == "policy.trust":
             return self._trust(request, authority_result)
+        if request.method in {"authority.sync", "authority.publish", "authority.discard"}:
+            from . import service_authority
+            return service_authority.dispatch(self, request)
         if request.method in {"plan.create", "run.start", "run.cancel"}:
             from . import service_quality
             if request.method == "plan.create":
@@ -595,7 +622,7 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "plan.create", "run.start", "run.cancel"}:
+        if request.method not in {"policy.trust", "provenance.baseline.set", "history.accept_out_of_band", "approval.create", "approval.revoke", "test_weakening.approve", "test_weakening.revoke", "candidate.stage", "release.enqueue", "release.advance", "plan.create", "run.start", "run.cancel", "authority.sync", "authority.publish", "authority.discard"}:
             return _failure("unsupported", f"method {request.method!r} is not implemented")
         authority_result, denial = self._authorize(request.method, request)
         if denial:
@@ -620,6 +647,9 @@ class AuthorityService:
             "plan.create": lambda value, **kwargs: self._validate_quality_request("plan.create", value, **kwargs),
             "run.start": lambda value, **kwargs: self._validate_quality_request("run.start", value, **kwargs),
             "run.cancel": lambda value, **kwargs: self._validate_quality_request("run.cancel", value, **kwargs),
+            "authority.sync": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
+            "authority.publish": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
+            "authority.discard": lambda value, **kwargs: self._validate_authority_request(value, **kwargs),
         }[request.method]
         shape_error = validator(request, check_head=False, require_key=True)
         if shape_error is not None:
@@ -660,6 +690,10 @@ class AuthorityService:
             "run.cancel": service_quality.validate_run_cancel,
         }
         return validators[method](self, request, check_fence=check_head, require_key=require_key)
+
+    def _validate_authority_request(self, request, *, check_head=True, require_key=False):
+        from . import service_authority
+        return service_authority.validate(self, request, check_fence=check_head, require_key=require_key)
 
     def _record_denied(self, method, request=None):
         context = self.authority_context

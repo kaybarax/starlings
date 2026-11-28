@@ -1,0 +1,292 @@
+"""Authority mirror methods behind :mod:`starlings.service`.
+
+The module keeps request validation and public projections separate from the
+existing mirror owner. The owner invokes the supplied fence inside its target
+lease and immediately before protected effects.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+from . import gitops, upstream, verifier
+from .errors import ApiError
+from .service import Response, _failure
+
+
+_MUTATIONS = {"authority.sync", "authority.publish", "authority.discard"}
+_FENCE_KEYS = {
+    "resourceVersion", "policyDigest", "policySource", "releaseRef",
+    "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
+    "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest",
+}
+
+
+def _policy_digest(policy):
+    canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _trusted_version(service, authority, policy):
+    trusted = verifier.current_trust(service.context.store.connection, str(authority))
+    if trusted is not None:
+        return trusted["seq"], trusted["digest"], "trusted"
+    return 0, _policy_digest(policy), "local"
+
+
+def _provenance_digest(service, authority, refs):
+    store = service.context.store
+    connection = store.connection
+    with store._operation_lock:
+        baseline = [dict(row) for row in connection.execute(
+            "SELECT target_ref,record_id,version FROM provenance_active_baselines "
+            "WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref",
+            (str(authority), *refs),
+        )]
+        parks = [dict(row) for row in connection.execute(
+            "SELECT park_id,target_ref,expected_head,observed_head,baseline_record_id,baseline_version,reason,created "
+            "FROM provenance_parks WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref,created,park_id",
+            (str(authority), *refs),
+        )]
+        resolutions = [dict(row) for row in connection.execute(
+            "SELECT record_id,park_id,target_ref,expected_head,observed_head,baseline_record_id,baseline_version,"
+            "predecessor_head,accepted_head,source_direction,review_reason,evidence_refs_json,operation_id,created "
+            "FROM provenance_park_resolutions WHERE authority=? AND target_ref IN (?,?) ORDER BY target_ref,created,record_id",
+            (str(authority), *refs),
+        )]
+    value = json.dumps({"baselines": baseline, "parks": parks, "resolutions": resolutions},
+                       sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def fence(service, request):
+    if request.arguments or request.expected or request.idempotency_key is not None:
+        return _failure("invalid_request")
+    if service.authority is None:
+        return _failure("unsupported")
+    try:
+        authority = service.authority
+        result = {}
+        policy = upstream.governing(service.context, authority, result=result)
+        release, staging = upstream.branches(policy)
+        release_ref, staging_ref = f"refs/heads/{release}", f"refs/heads/{staging}"
+        local_release = gitops.ref_value(authority, release_ref) if authority.exists() else None
+        local_staging = gitops.ref_value(authority, staging_ref) if authority.exists() else None
+        # Git may run from the state root for this read-only remote observation;
+        # an absent first-use authority must not be initialized by a fence read.
+        upstream_release, upstream_staging = upstream.heads(service.context.root, policy)
+        version, digest, source = _trusted_version(service, authority, policy)
+        provenance_digest = _provenance_digest(service, authority, (release_ref, staging_ref))
+        return Response(True, {
+            "resourceVersion": version,
+            "policyDigest": digest,
+            "policySource": source,
+            "releaseRef": release_ref,
+            "expectedLocalReleaseObjectId": local_release,
+            "stagingRef": staging_ref,
+            "expectedLocalStagingObjectId": local_staging,
+            "expectedUpstreamReleaseObjectId": upstream_release,
+            "expectedUpstreamStagingObjectId": upstream_staging,
+            "provenanceDigest": provenance_digest,
+        })
+    except (upstream.Failure, OSError, ValueError):
+        return _failure("parked_conflict")
+
+
+def validate(service, request, *, require_key=False, check_fence=True):
+    if request.method not in _MUTATIONS:
+        return _failure("invalid_request")
+    if require_key and request.idempotency_key is None:
+        return _failure("invalid_request")
+    if service.authority is None:
+        return _failure("unsupported")
+    args, expected = request.arguments, request.expected
+    allowed = {"owner", "leaseSeconds"}
+    if request.method == "authority.discard":
+        allowed.add("force")
+    if set(args) - allowed or set(expected) != _FENCE_KEYS:
+        return _failure("invalid_request")
+    owner = args.get("owner")
+    if "owner" in args and (type(owner) is not str or not owner.strip() or len(owner) > 128):
+        return _failure("invalid_request")
+    seconds = args.get("leaseSeconds", 600)
+    if type(seconds) is not int or not 1 <= seconds <= 86400:
+        return _failure("invalid_request")
+    if request.method == "authority.discard" and "force" in args and type(args["force"]) is not bool:
+        return _failure("invalid_request")
+    if request.method != "authority.discard" and "force" in args:
+        return _failure("invalid_request")
+    version = expected["resourceVersion"]
+    digest, source = expected["policyDigest"], expected["policySource"]
+    if (type(version) is not int or version < 0 or type(source) is not str
+            or source not in {"local", "trusted"}):
+        return _failure("invalid_request")
+    if (type(digest) is not str or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)):
+        return _failure("invalid_request")
+    for key in ("releaseRef", "stagingRef"):
+        value = expected[key]
+        if type(value) is not str or not value.startswith("refs/heads/") or len(value) > 512:
+            return _failure("invalid_request")
+    for key in ("expectedLocalReleaseObjectId", "expectedLocalStagingObjectId",
+                "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId"):
+        value = expected[key]
+        if value is not None and (type(value) is not str or len(value) not in (40, 64)
+                                  or any(ch not in "0123456789abcdef" for ch in value)):
+            return _failure("invalid_request")
+    provenance_digest = expected["provenanceDigest"]
+    if type(provenance_digest) is not str or len(provenance_digest) != 64 or any(
+        ch not in "0123456789abcdef" for ch in provenance_digest
+    ):
+        return _failure("invalid_request")
+    if expected["expectedUpstreamReleaseObjectId"] is None or expected["expectedUpstreamStagingObjectId"] is None:
+        return _failure("invalid_request")
+    if check_fence:
+        response = fence(service, RequestForFence())
+        if not response.ok or response.data != expected:
+            return _failure("stale_candidate")
+    return None
+
+
+class RequestForFence:
+    # ``fence`` intentionally consumes only this small read-only shape; avoid
+    # synthesizing a service Request (and idempotency semantics) internally.
+    arguments = {}
+    expected = {}
+    idempotency_key = None
+
+
+def _failure_from_owner(exc):
+    owner_code = getattr(exc, "code", None)
+    owner_status = getattr(exc, "status", None)
+    code = {
+        "invalid": "invalid_request", "stale": "stale_candidate",
+        "not-mirror": "policy_denied", "untrusted-policy": "policy_denied",
+        "publishable": "policy_denied", "unverified-release": "policy_denied",
+    }.get(owner_code, {"invalid": "invalid_request", "stale": "stale_candidate"}.get(owner_status, "parked_conflict"))
+    details = None
+    if type(getattr(exc, "data", None)) is dict:
+        details = {key: exc.data[key] for key in ("state", "operation", "published", "force")
+                   if key in exc.data and type(exc.data[key]) in (str, bool, type(None))}
+        journal_id = exc.data.get("journal_id")
+        if type(journal_id) is str and len(journal_id) <= 128:
+            details["journalId"] = journal_id
+        journal_ids = exc.data.get("journal_ids")
+        if type(journal_ids) is list:
+            details["journalIds"] = [item for item in journal_ids if type(item) is str and len(item) <= 128][:32]
+        if owner_code == "publish-unconfirmed":
+            details["publicationState"] = "ambiguous"
+    return Response(False, error=ApiError.create(code, details=details,
+                                                  resource_ref=(details or {}).get("journalId")))
+
+
+def _bounded_result(status, result):
+    # Translate the owner’s legacy result into stable public values. Exclude
+    # authority paths, URLs, raw push diagnostics and prose.
+    safe = {"status": status}
+    for source, target in (
+        ("state", "state"), ("first_use", "firstUse"), ("published", "published"),
+        ("recovered", "recovered"), ("promotion_id", "promotionId"),
+        ("plan_id", "planId"), ("receipt_id", "receiptId"), ("commit", "commit"),
+        ("lease_released", "leaseReleased"), ("publication_state", "publicationState"),
+    ):
+        value = result.get(source)
+        if type(value) in (str, bool) or value is None and source in result:
+            safe[target] = value
+    if type(result.get("journal_id")) is str:
+        safe["journalId"] = result["journal_id"]
+    if type(result.get("journal_ids")) is list:
+        safe["journalIds"] = [item for item in result["journal_ids"] if type(item) is str and len(item) <= 128][:32]
+    for source, target in (("authority_heads", "authorityHeads"), ("upstream_heads", "upstreamHeads")):
+        value = result.get(source)
+        if type(value) is dict:
+            projected = {
+                branch: head for branch, head in value.items()
+                if type(branch) is str and re.fullmatch(r"[A-Za-z0-9._/-]{1,256}", branch)
+                and (head is None or type(head) is str and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head))
+            }
+            safe[target] = projected
+    if type(result.get("updated")) is list:
+        safe["updated"] = [
+            {"branch": row["branch"], "oldObjectId": row.get("old"), "newObjectId": row.get("new")}
+            for row in result["updated"][:32] if type(row) is dict and type(row.get("branch")) is str
+        ]
+    if type(result.get("discarded")) is list:
+        safe["discarded"] = [
+            {"branch": row["branch"], "commit": row["commit"], "keptAt": row["kept_at"], "upstreamObjectId": row["now"]}
+            for row in result["discarded"][:32]
+            if type(row) is dict and all(type(row.get(key)) is str for key in ("branch", "commit", "kept_at", "now"))
+        ]
+    unpublished = result.get("unpublished")
+    if type(unpublished) is dict:
+        safe["unpublished"] = {
+            target: unpublished[source]
+            for source, target in (("commit", "commit"), ("promotion_id", "promotionId"),
+                                  ("plan_id", "planId"), ("receipt_id", "receiptId"),
+                                  ("proof_kind", "proofKind"), ("proof_id", "proofId"))
+            if type(unpublished.get(source)) is str
+        }
+    return safe
+
+
+def _callback(service, expected):
+    authority = service.authority
+
+    def check(policy, local_heads, upstream_heads):
+        release, staging = upstream.branches(policy)
+        version, digest, source = _trusted_version(service, authority, policy)
+        provenance_digest = _provenance_digest(service, authority, (f"refs/heads/{release}", f"refs/heads/{staging}"))
+        actual = {
+            "resourceVersion": version, "policyDigest": digest, "policySource": source,
+            "releaseRef": f"refs/heads/{release}",
+            "expectedLocalReleaseObjectId": local_heads[release],
+            "stagingRef": f"refs/heads/{staging}",
+            "expectedLocalStagingObjectId": local_heads[staging],
+            "expectedUpstreamReleaseObjectId": upstream_heads[release],
+            "expectedUpstreamStagingObjectId": upstream_heads[staging],
+            "provenanceDigest": provenance_digest,
+        }
+        local_unchanged = (
+            actual["expectedLocalReleaseObjectId"] in {
+                expected["expectedLocalReleaseObjectId"], expected["expectedUpstreamReleaseObjectId"],
+            }
+            and actual["expectedLocalStagingObjectId"] in {
+                expected["expectedLocalStagingObjectId"], expected["expectedUpstreamStagingObjectId"],
+            }
+        )
+        nonlocal_actual = {key: value for key, value in actual.items()
+                           if key not in {"expectedLocalReleaseObjectId", "expectedLocalStagingObjectId"}}
+        nonlocal_expected = {key: value for key, value in expected.items()
+                             if key not in {"expectedLocalReleaseObjectId", "expectedLocalStagingObjectId"}}
+        if not local_unchanged or nonlocal_actual != nonlocal_expected:
+            raise upstream.Failure("stale", "service-fence", "the accepted authority fence is stale; no protected reference was written")
+
+    return check
+
+
+def dispatch(service, request):
+    expected = request.expected
+    owner = request.arguments.get("owner")
+    seconds = request.arguments.get("leaseSeconds", 600)
+    check = _callback(service, expected)
+    try:
+        function = {
+            "authority.sync": upstream.sync,
+            "authority.publish": upstream.publish,
+            "authority.discard": upstream.discard,
+        }[request.method]
+        status, result = function(
+            service.context, authority=service.authority, owner=owner, seconds=seconds,
+            **({"force": request.arguments.get("force", False)} if request.method == "authority.discard" else {}),
+            _service_fence=check,
+        )
+        return Response(status == "ok", _bounded_result(status, result),
+                        None if status == "ok" else ApiError.create("parked_conflict"))
+    except upstream.Failure as exc:
+        return _failure_from_owner(exc)
+    except Exception:
+        # Do not turn an uncertain publish into a replay or expose exception
+        # text. Durable operation state and the owner's intent journal remain.
+        return _failure("parked_conflict")

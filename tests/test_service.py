@@ -42,7 +42,8 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(
             result.data["supportedMethods"],
             [
-                "approval.create", "approval.revoke", "candidate.stage", "capabilities.get",
+                "approval.create", "approval.revoke", "authority.discard", "authority.fence.get",
+                "authority.publish", "authority.sync", "candidate.stage", "capabilities.get",
                 "history.accept_out_of_band", "plan.create", "plan.get", "policy.trust",
                 "provenance.baseline.set", "quality.fence.get", "receipt.check", "receipt.get",
                 "recovery.reconcile", "release.advance", "release.enqueue", "resource.list",

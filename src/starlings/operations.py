@@ -391,14 +391,32 @@ class OperationManager:
                     references.append({"type": "receipt", "id": receipt_id})
         value = data.get("value") if type(data) is dict else None
         digest = value.get("digest") if type(value) is dict else None
-        if type(digest) is not str or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            return references
-        with self.store._operation_lock:
-            row = self.store.connection.execute(
-                "SELECT 1 FROM trusted_policies WHERE digest = ? LIMIT 1", (digest,)
-            ).fetchone()
-        if row is not None:
-            references.append({"type": "trusted_policy", "digest": digest})
+        if type(digest) is str and len(digest) == 64 and not any(char not in "0123456789abcdef" for char in digest):
+            with self.store._operation_lock:
+                row = self.store.connection.execute(
+                    "SELECT 1 FROM trusted_policies WHERE digest = ? LIMIT 1", (digest,)
+                ).fetchone()
+            if row is not None:
+                references.append({"type": "trusted_policy", "digest": digest})
+        journal_ids = []
+        if type(projection) is dict:
+            journal_id = projection.get("journalId", projection.get("journal_id"))
+            if type(journal_id) is str:
+                journal_ids.append(journal_id)
+            plural = projection.get("journalIds", projection.get("journal_ids"))
+            if type(plural) is list:
+                journal_ids.extend(plural)
+        seen_journals = set()
+        for journal_id in journal_ids:
+            if type(journal_id) is not str or len(journal_id) > 128 or journal_id in seen_journals:
+                continue
+            seen_journals.add(journal_id)
+            with self.store._operation_lock:
+                row = self.store.connection.execute(
+                    "SELECT 1 FROM authority_journal WHERE id = ? LIMIT 1", (journal_id,)
+                ).fetchone()
+            if row is not None:
+                references.append({"type": "authority_journal", "id": journal_id})
         return references
 
     def get(self, operation_id):

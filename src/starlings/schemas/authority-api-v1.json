@@ -2121,14 +2121,21 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/admin"
+              "$ref": "#/$defs/authorityDiscard"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
               "required": [
                 "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
+                "policyDigest",
+                "policySource",
+                "releaseRef",
+                "expectedLocalReleaseObjectId",
+                "stagingRef",
+                "expectedLocalStagingObjectId",
+                "expectedUpstreamReleaseObjectId",
+                "expectedUpstreamStagingObjectId",
+                "provenanceDigest"
               ]
             },
             "delegationToken": {
@@ -2480,14 +2487,21 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/admin"
+              "$ref": "#/$defs/authorityMirror"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
               "required": [
                 "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
+                "policyDigest",
+                "policySource",
+                "releaseRef",
+                "expectedLocalReleaseObjectId",
+                "stagingRef",
+                "expectedLocalStagingObjectId",
+                "expectedUpstreamReleaseObjectId",
+                "expectedUpstreamStagingObjectId",
+                "provenanceDigest"
               ]
             },
             "delegationToken": {
@@ -2543,14 +2557,21 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/admin"
+              "$ref": "#/$defs/authorityMirror"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
               "required": [
                 "resourceVersion",
-                "expectedRef",
-                "expectedObjectId"
+                "policyDigest",
+                "policySource",
+                "releaseRef",
+                "expectedLocalReleaseObjectId",
+                "stagingRef",
+                "expectedLocalStagingObjectId",
+                "expectedUpstreamReleaseObjectId",
+                "expectedUpstreamStagingObjectId",
+                "provenanceDigest"
               ]
             },
             "delegationToken": {
@@ -3450,6 +3471,41 @@
               "minLength": 1
             }
           }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "apiVersion",
+        "method",
+        "params",
+        "schemaId"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "apiVersion": {
+          "const": "1.0"
+        },
+        "method": {
+          "const": "authority.fence.get"
+        },
+        "params": {
+          "$ref": "#/$defs/AuthorityFenceQuery"
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
         }
       }
     }
@@ -6808,6 +6864,24 @@
           "additionalProperties": false,
           "required": [
             "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "authority_journal"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
             "digest"
           ],
           "properties": {
@@ -6821,6 +6895,304 @@
           }
         }
       ]
+    },
+    "authorityMirror": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "authorityDiscard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "force": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ExpectedAuthorityMirrorFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion",
+        "policyDigest",
+        "policySource",
+        "releaseRef",
+        "expectedLocalReleaseObjectId",
+        "stagingRef",
+        "expectedLocalStagingObjectId",
+        "expectedUpstreamReleaseObjectId",
+        "expectedUpstreamStagingObjectId",
+        "provenanceDigest"
+      ],
+      "properties": {
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "policySource": {
+          "enum": [
+            "local",
+            "trusted"
+          ]
+        },
+        "releaseRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedLocalReleaseObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "stagingRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedLocalStagingObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedUpstreamReleaseObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "expectedUpstreamStagingObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "provenanceDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "AuthorityFenceQuery": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "AuthorityMirrorResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "firstUse": {
+          "type": "boolean"
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "publicationState": {
+          "enum": [
+            "pending",
+            "ambiguous",
+            "published"
+          ]
+        },
+        "recovered": {
+          "type": "boolean"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "promotionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "receiptId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "leaseReleased": {
+          "type": "boolean"
+        },
+        "authorityHeads": {
+          "$ref": "#/$defs/AuthorityMirrorHeads"
+        },
+        "upstreamHeads": {
+          "$ref": "#/$defs/AuthorityMirrorHeads"
+        },
+        "updated": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/AuthorityMirrorRefUpdate"
+          }
+        },
+        "discarded": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/AuthorityDiscardedRef"
+          }
+        },
+        "unpublished": {
+          "$ref": "#/$defs/UnpublishedMirrorRelease"
+        },
+        "journalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "journalIds": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "AuthorityMirrorHeads": {
+      "type": "object",
+      "maxProperties": 8,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9._/-]{1,256}$"
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+      }
+    },
+    "AuthorityMirrorRefUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch",
+        "oldObjectId",
+        "newObjectId"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "oldObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "newObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "AuthorityDiscardedRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "branch",
+        "commit",
+        "keptAt",
+        "upstreamObjectId"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "keptAt": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "upstreamObjectId": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "UnpublishedMirrorRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "promotionId",
+        "planId",
+        "receiptId"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "promotionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "receiptId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "proofKind": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "proofId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      }
     }
   },
   "readOnlyMethods": [
@@ -6895,6 +7267,10 @@
     {
       "method": "run.get",
       "paramsSchema": "ResourceQuery"
+    },
+    {
+      "method": "authority.fence.get",
+      "paramsSchema": "AuthorityFenceQuery"
     }
   ]
 }

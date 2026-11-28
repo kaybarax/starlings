@@ -261,6 +261,24 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
         result["lease_released"] = released
 
 
+def _service_fence_check(callback, authority, policy, upstream_heads=None, result=None):
+    """Re-evaluate a ClientPort fence inside the owner-held target lease."""
+    if callback is None:
+        return
+    release, staging = branches(policy)
+    local_heads = {
+        release: gitops.ref_value(authority, f"refs/heads/{release}"),
+        staging: gitops.ref_value(authority, f"refs/heads/{staging}"),
+    }
+    try:
+        remote = upstream_heads if upstream_heads is not None else heads(authority, policy)
+        callback(policy, local_heads, {release: remote[0], staging: remote[1]})
+    except Failure as exc:
+        if exc.data is None and result is not None:
+            exc.data = result
+        raise
+
+
 def move(authority, ref, new, old, message):
     if not gitops.update_ref(authority, ref, new, old or gitops.zero(authority), message):
         raise Failure("stale", "stale", f"{ref} in the authority moved concurrently (expected {old or 'no ref'}); nothing further was written")
@@ -565,7 +583,7 @@ def recover_discard(ctx, authority, policy, upstream_heads):
     return retry
 
 
-def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
+def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     wanted = Path(authority) if authority is not None else ctx.root / "authority.git"
     result = {}
     identity = str(wanted.resolve())
@@ -588,6 +606,7 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
             except provenance.ProvenanceError as exc:
                 raise Failure("blocked", exc.code, str(exc), {"target": f"refs/heads/{branch}", "park": provenance.active_park(ctx.store, str(authority), f"refs/heads/{branch}")}) from exc
         release_head, staging_head = heads(authority, policy)
+        _service_fence_check(_service_fence, authority, policy, (release_head, staging_head))
         fetch(authority, policy, (release_head, staging_head))
         upstream_heads = {release: release_head, staging: staging_head}
         still_held()
@@ -622,7 +641,9 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
             if ours != theirs:
                 journal_id = retry_journals.get(branch)
                 journal_id = journal(ctx, "sync", "intent", {"authority": str(authority), "branch": branch, "old": ours, "new": theirs, "expected_upstream_heads": upstream_heads}, journal_id)
+                result.setdefault("journal_ids", []).append(journal_id)
                 ctx.hook("mirror-before-write", {"operation": "sync", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
+                _service_fence_check(_service_fence, authority, policy, result=result)
                 move(authority, f"refs/heads/{branch}", theirs, ours, "starlings: sync from upstream")
                 ctx.hook("mirror-after-write", {"operation": "sync", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
                 journal(ctx, "sync", "complete", {"authority": str(authority), "branch": branch, "old": ours, "new": theirs, "recovered": journal_id in retry_journals.values()}, journal_id)
@@ -631,7 +652,7 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
     return "ok", result
 
 
-def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None):
+def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     authority = location(ctx, authority)
     result = {}
     initial_trust = current_trust(ctx.store.connection, str(authority))
@@ -653,6 +674,7 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
             except provenance.ProvenanceError as exc:
                 raise Failure("blocked", exc.code, str(exc), {"target": target_ref}) from exc
         release_head, staging_head = heads(authority, policy)
+        _service_fence_check(_service_fence, authority, policy, (release_head, staging_head))
         fetch(authority, policy, (release_head, staging_head))
         result.update(view(policy, authority, release_head, staging_head))
         held = gitops.resolve(authority, f"refs/heads/{release}")
@@ -693,6 +715,7 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
         result["refspecs"] = refspecs
         ctx.hook("before-push", {"authority": str(authority), "commit": held, "refspecs": refspecs})
         still_held()
+        _service_fence_check(_service_fence, authority, policy, result=result)
         leases = [f"--force-with-lease=refs/heads/{release}:{release_head}", f"--force-with-lease=refs/heads/{staging}:{staging_head}"]
         authority_before = {release: gitops.resolve(authority, f"refs/heads/{release}"), staging: gitops.resolve(authority, f"refs/heads/{staging}")}
         staging_enrolled = result["provenance"][staging]["status"] == "verified"
@@ -703,6 +726,8 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
                 result,
             )
         journal_id = journal(ctx, "publish", "intent", {"authority": str(authority), "upstream": redact(url), "commit": held, "expected": {release: release_head, staging: staging_head}, "authority_before": authority_before, "refspecs": refspecs, "publish_staging": with_staging}, retry_journal)
+        result["journal_id"] = journal_id
+        result["publication_state"] = "pending"
         try:
             pushed = run(authority, "push", "--atomic", "--porcelain", *leases, "--", url, *refspecs)
         except OSError as exc:
@@ -725,23 +750,28 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
                 result["push"]["acknowledgement"] = "nonzero, but expected upstream heads are confirmed"
             elif now is None:
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "confirmation_error": read_error}, journal_id)
+                result["publication_state"] = "ambiguous"
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream could not be read back ({read_error}); inspect both branches before retrying", result)
             elif now != (release_head, staging_head):
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now)}, journal_id)
+                result["publication_state"] = "ambiguous"
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream heads are now {now}; the publish outcome is ambiguous. Inspect both branches before retrying.\n{detail}", result)
             else:
                 journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "status": pushed.returncode, "detail": detail[-2000:], "observed_heads": list(now), "observed_precondition": True}, journal_id)
+                result["publication_state"] = "ambiguous"
                 raise Failure("failed", "publish-unconfirmed", f"the push reported failure and the upstream read-back matches the pre-push heads; this cannot rule out an intervening apply-and-revert. The authority still holds release {held}. Inspect both branches and the journal before explicitly retrying.\n{detail}", result)
         ctx.hook("after-push", {"authority": str(authority), "commit": held})
         try:
             confirmed = heads(authority, policy)
         except Failure as exc:
             journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "expected_post": [held, held if with_staging else staging_head], "confirmation_error": exc.message}, journal_id)
+            result["publication_state"] = "ambiguous"
             raise Failure("failed", "publish-unconfirmed", f"the push reported success, but the upstream heads could not be confirmed ({exc.message}); inspect both branches before retrying", result) from exc
         expected = (held, held if with_staging else staging_head)
         if confirmed != expected:
             result["confirmed"] = list(confirmed)
             journal(ctx, "publish", "ambiguous", {"authority": str(authority), "commit": held, "expected_post": list(expected), "confirmed": list(confirmed)}, journal_id)
+            result["publication_state"] = "ambiguous"
             raise Failure("failed", "publish-unconfirmed", f"the push reported success but the upstream heads are {confirmed}, not {expected}", result)
         still_held()
         if with_staging:
@@ -753,12 +783,12 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
             current = gitops.ref_value(authority, f"refs/upstream/{branch}")
             if current != sha:
                 gitops.update_ref(authority, f"refs/upstream/{branch}", sha, current or gitops.zero(authority), "starlings: published")
-        result.update({"published": True, "state": "published", "upstream_heads": {release: confirmed[0], staging: confirmed[1]}})
+        result.update({"published": True, "state": "published", "publication_state": "published", "upstream_heads": {release: confirmed[0], staging: confirmed[1]}})
         journal(ctx, "publish", "complete", {"authority": str(authority), "commit": held, "upstream_heads": list(confirmed)}, journal_id)
     return "ok", result
 
 
-def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _release_permit=None):
+def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     authority = location(ctx, authority)
     result = {"discarded": []}
     initial_trust = current_trust(ctx.store.connection, str(authority))
@@ -779,6 +809,7 @@ def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _relea
             except provenance.ProvenanceError as exc:
                 raise Failure("blocked", exc.code, str(exc), {"target": target_ref}) from exc
         release_head, staging_head = heads(authority, policy)
+        _service_fence_check(_service_fence, authority, policy, (release_head, staging_head))
         fetch(authority, policy, (release_head, staging_head))
         still_held()
         upstream_heads = {release: release_head, staging: staging_head}
@@ -806,7 +837,9 @@ def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _relea
             if gitops.ref_value(authority, kept) != ours:
                 updates.insert(0, (kept, ours, gitops.zero(authority)))
             journal_id = journal(ctx, "discard", "intent", {"authority": str(authority), "branch": branch, "commit": ours, "kept_at": kept, "now": theirs, "expected_upstream_heads": upstream_heads}, retry_journals.get(branch))
+            result.setdefault("journal_ids", []).append(journal_id)
             ctx.hook("mirror-before-write", {"operation": "discard", "authority": str(authority), "branch": branch, "old": ours, "new": theirs, "journal_id": journal_id})
+            _service_fence_check(_service_fence, authority, policy, result=result)
             applied, detail = gitops.ref_transaction(authority, [], updates, "starlings: discard unpublished")
             if not applied:
                 journal(ctx, "discard", "failed", {"authority": str(authority), "branch": branch, "detail": detail or "compare-and-swap failed"}, journal_id)

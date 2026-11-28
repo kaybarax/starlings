@@ -59,6 +59,13 @@ class AuthorityContractTests(unittest.TestCase):
                         "expectedOtherObjectId", "expectedBaselineRecordId",
                         "expectedParkExpectedHead", "expectedParkObservedHead",
                     }.issubset(required))
+                elif row["method"] in {"authority.sync", "authority.publish", "authority.discard"}:
+                    self.assertTrue({
+                        "resourceVersion", "policyDigest", "policySource", "releaseRef",
+                        "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
+                        "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId",
+                        "provenanceDigest",
+                    }.issubset(required))
                 else:
                     self.assertTrue({"resourceVersion", "expectedRef", "expectedObjectId"}.issubset(required))
                 if row["method"] in {"task.handoff", "review.record", "candidate.refresh", "plan.create", "run.start", "approval.create", "approval.revoke", "promotion.promote", "delegation.mint"}:
@@ -105,7 +112,7 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(methods["plan.create"]["properties"]["params"]["properties"]["arguments"]["$ref"], "#/$defs/planCreate")
         self.assertEqual(set(self.api["$defs"]["ExpectedRunCancelFence"]["required"]), {"expectedRunFingerprint"})
         self.assertIn("evidenceRefs", self.api["$defs"]["Operation"]["properties"])
-        self.assertEqual(len(self.api["$defs"]["EvidenceRef"]["oneOf"]), 3)
+        self.assertEqual(len(self.api["$defs"]["EvidenceRef"]["oneOf"]), 4)
         for operation in ("test_weakening.approve", "contract_break.approve"):
             self.assertTrue(self.matrix["distinctApproverRoles"][operation]["audited"])
             self.assertEqual(self.matrix["distinctApproverRoles"][operation]["distinctFrom"], "every_author_principal")
