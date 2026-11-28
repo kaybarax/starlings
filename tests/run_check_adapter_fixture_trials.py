@@ -46,8 +46,7 @@ class ConfiguredPortReceiptTrials(unittest.TestCase):
         self.assertEqual(result.stdout.count(b"\n"), 1, result.stderr.decode("utf-8", "replace"))
         self.assertTrue(result.stdout.endswith(b"\n"))
         if EVIDENCE_ROOT is not None:
-            project_name = parse((fixture.project / "starlings.toml").read_text(encoding="utf-8"))["project"]
-            directory = EVIDENCE_ROOT / project_name
+            directory = EVIDENCE_ROOT / self.current_language / self.current_variant
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(directory, 0o700)
             stem = directory / label
@@ -81,6 +80,8 @@ class ConfiguredPortReceiptTrials(unittest.TestCase):
         return render(data)
 
     def prepare_candidate(self, language, broken):
+        self.current_language = language
+        self.current_variant = "broken" if broken else "passing"
         fixture = Fixture(policy=self.policy(language), files=self.fixture_files(language), parent=self.root)
         self.addCleanup(fixture.close)
         code, response = self.cli(fixture, "policy-trust", "policy", "trust", "--authority", str(fixture.authority), "--commit", fixture.head("dev"), "--review", "review:fixture-policy")
