@@ -16,6 +16,7 @@ from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
 from . import cli_client
+from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
 from .gitops import GitError
@@ -157,14 +158,23 @@ def parser():
     stage.add_argument("--review", help="review reference for --resolution")
     status = commands.add_parser("status", help="show batch, task, lane and candidate state")
     status.add_argument("batch")
+    inspection = commands.add_parser("inspect", help="read a bound operation handle or release-window state")
+    inspections = inspection.add_subparsers(dest="resource_kind", required=True, parser_class=Parser)
+    inspect_operation = inspections.add_parser("operation", help="inspect one exact operation handle")
+    inspect_operation.add_argument("handle", help="operation handle ID")
+    inspect_window = inspections.add_parser("release-window", help="inspect one release window or the active window")
+    window_selector = inspect_window.add_mutually_exclusive_group(required=True)
+    window_selector.add_argument("--id", dest="window_id", help="exact release-window ID")
+    window_selector.add_argument("--active", action="store_true", help="select the active window bound to the configured authority")
+    inspect_window.add_argument("--target", help="limit --active to this exact fully qualified target ref")
     for command in (stage, promote, release_cmd):
         command.add_argument("--allow-unprotected", action="store_true", help="proceed even when a recorded hook-protected authority is missing or has a modified enforcement hook")
     for command in (assemble, resolve, freeze, stage, revoke, promote, recover, policy, diagnose_cmd, protect, sync, publish, discard, release_cmd):
         command.add_argument("--owner", help="lease owner label (default host:pid)")
         command.add_argument("--lease-seconds", type=int, default=600)
-    for command in (prepare, assign, handoff, assemble, resolve, freeze, stage, status, policy, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, check_intent, sync, publish, discard, release_cmd):
+    for command in (prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, policy, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, check_intent, sync, publish, discard, release_cmd):
         command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR; default: ~/.local/state/starlings/projects/<project> for the starlings.toml in --directory)")
-    for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
+    for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
         command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
     return result
 
@@ -317,6 +327,8 @@ def perform(args, json_output=False):
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
     if args.command in ("plan", "run", "cancel", "check"):
         return cli_client.perform(args)
+    if args.command == "inspect":
+        return cli_inspection.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):
         return batch_command(args)
     root = args.directory.resolve(strict=True)

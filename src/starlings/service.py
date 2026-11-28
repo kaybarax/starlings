@@ -208,7 +208,8 @@ class AuthorityService:
             "test_weakening.approve", "test_weakening.revoke",
             "promotion.fence.get", "promotion.promote",
             "plan.create", "quality.fence.get", "plan.get", "run.start", "run.cancel", "run.get",
-            "receipt.get", "receipt.check", "artifact.read",
+            "receipt.get", "receipt.check", "artifact.read", "operation.get",
+            "release_window.get", "release_window.active.get",
             "authority.fence.get", "authority.sync", "authority.publish", "authority.discard",
         })
 
@@ -373,6 +374,27 @@ class AuthorityService:
         if request.method == "resource.list":
             try:
                 return self._list_resources(request)
+            except Exception:
+                return _failure("parked_conflict")
+        if request.method in {"operation.get", "release_window.get", "release_window.active.get"}:
+            from . import service_inspection
+            try:
+                if request.method == "operation.get":
+                    if set(request.arguments) != {"resourceId"} or request.expected:
+                        return _failure("invalid_request")
+                    return service_inspection.inspect_operation(self, request.arguments["resourceId"])
+                if request.method == "release_window.get":
+                    if set(request.arguments) != {"windowId"} or request.expected:
+                        return _failure("invalid_request")
+                    return service_inspection.inspect_window(
+                        self, window_id=request.arguments["windowId"],
+                    )
+                if set(request.arguments) - {"target"} or request.expected:
+                    return _failure("invalid_request")
+                target = request.arguments.get("target")
+                if target is not None and (type(target) is not str or not target.startswith("refs/heads/")):
+                    return _failure("invalid_request")
+                return service_inspection.inspect_window(self, target=target, active=True)
             except Exception:
                 return _failure("parked_conflict")
         if request.method in {"quality.fence.get", "plan.get", "run.get", "receipt.get", "receipt.check"}:
