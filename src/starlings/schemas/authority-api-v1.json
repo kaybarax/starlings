@@ -4914,6 +4914,18 @@
         "reason": {
           "type": "string",
           "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Operational revoke lease label; not an identity assertion."
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "Used by approval.revoke; approval.create uses the service-owned grant lease."
         }
       }
     },
@@ -5752,6 +5764,31 @@
             "minLength": 1
           },
           "uniqueItems": true
+        },
+        "resolution": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Review reference for a reviewed stage resolution; requires resolution."
+        },
+        "allowUnprotected": {
+          "type": "boolean",
+          "description": "Conditional uid-0 authority request; cooperative mode records it without enforcement."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Operational trace label only; the stage admission lease remains server-owned by the durable operation ID."
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "Duration for the server-owned stage admission lease."
         }
       }
     },
@@ -6216,17 +6253,12 @@
       "additionalProperties": false,
       "required": [
         "commitId",
-        "policyDigest",
         "reviewRef"
       ],
       "properties": {
         "commitId": {
           "type": "string",
           "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
-        },
-        "policyDigest": {
-          "type": "string",
-          "minLength": 1
         },
         "reviewRef": {
           "type": "string",
@@ -6235,6 +6267,17 @@
         "supersedes": {
           "type": "string",
           "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Operational lease label; it does not assert caller identity."
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
         }
       }
     },
