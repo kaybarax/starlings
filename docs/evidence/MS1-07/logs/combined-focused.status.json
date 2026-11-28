@@ -1,0 +1,15 @@
+{
+  "commit_tested": "b012c6e2249fb1697b371b037dd9c066444aec02",
+  "combined_focused_tests": {
+    "count": 62,
+    "exit_code": 0,
+    "full_suite_run": false
+  },
+  "offline_wheel": {
+    "exit_code": 0,
+    "wheel_sha256": "a17c18aaa948bbc3adaa8548e6528144c5be3c35e0648eb56200087a1c3a2fa3",
+    "packaged_resource": "starlings/schemas/check-adapter-v1.json",
+    "source_byte_match": true,
+    "resource_bytes": 6082
+  }
+}
