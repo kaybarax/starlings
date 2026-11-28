@@ -8,7 +8,7 @@ import socket
 
 from . import gitops, provenance, release_windows
 from .contracts import Assembly, Candidate
-from .policy import parse
+from .policy import managed_topology, parse
 from .state import prepare as prepare_state
 from .store import LeaseHeld, LeaseLost, RequestConflict, Store
 
@@ -118,7 +118,51 @@ def load_task(c, batch, task):
 
 def batch_summary(row, repeated):
     policy = json.loads(row["policy"])
-    return {"batch": row["name"], "project": row["project"], "authority": row["authority"], "mirror": row["mirror"], "staging": row["staging"], "release": row["release"], "base": row["base"], "release_base": row["release_base"] or None, "base_ref": refs(row["name"])["base"], "policy_digest": row["policy_digest"], "policy_trust": "untrusted", "staging_gate": {"scope": policy["gates"]["staging"]["scope"], "mode": policy["gates"]["staging"]["mode"]}, "excluded": policy.get("assembly", {}).get("excluded", []), "repeated": repeated}
+    managed = managed_topology(policy)
+    common = {"batch": row["name"], "project": row["project"], "authority": row["authority"], "mirror": row["mirror"], "base": row["base"], "base_ref": refs(row["name"])["base"], "policy_digest": row["policy_digest"], "policy_trust": "untrusted", "excluded": policy.get("assembly", {}).get("excluded", []), "repeated": repeated}
+    if managed is not None:
+        return {**common, "topology": managed.topology, "target": managed.target}
+    return {**common, "staging": row["staging"], "release": row["release"], "release_base": row["release_base"] or None, "staging_gate": {"scope": policy["gates"]["staging"]["scope"], "mode": policy["gates"]["staging"]["mode"]}}
+
+
+def _guard_trunk_provenance(ctx, authority, target, head):
+    """Require recorded trunk history and no unresolved landing before refresh."""
+    target_ref = f"refs/heads/{target}"
+    pending = ctx.store.connection.execute(
+        "SELECT id FROM promotions WHERE repository=? AND target=? AND state='intent' ORDER BY created LIMIT 1",
+        (str(authority), target_ref),
+    ).fetchone()
+    if pending is not None:
+        raise Failure("blocked", "promotion-in-flight", f"{target_ref} has unresolved promotion {pending['id']}; refusing to refresh the batch mirror", {"target": target_ref, "promotion_id": pending["id"]})
+    try:
+        provenance.assert_unparked(ctx.store, str(authority), target_ref)
+        return provenance.verify_release_history(
+            ctx, Path(authority), str(authority), target_ref, head, required=True,
+        )
+    except provenance.ProvenanceError as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, str(authority), target_ref)
+        if provenance.active_park(ctx.store, str(authority), target_ref) is None:
+            provenance.park(
+                ctx.store, str(authority), target_ref,
+                expected_head=exc.expected_head or (baseline["record"]["baseline_head"] if baseline and "record" in baseline else None),
+                observed_head=exc.observed_head or head, baseline=baseline, reason=exc.code,
+            )
+        raise Failure("blocked", exc.code, f"{target_ref} is parked before a batch mirror refresh: {exc}", {"target": target_ref, "observed_head": head}) from exc
+    except (ValueError, TypeError) as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, str(authority), target_ref)
+        if provenance.active_park(ctx.store, str(authority), target_ref) is None:
+            provenance.park(ctx.store, str(authority), target_ref,
+                            expected_head=baseline["record"]["baseline_head"] if baseline and "record" in baseline else None,
+                            observed_head=head, baseline=baseline, reason="active provenance state is corrupt")
+        raise Failure("blocked", "provenance-corrupt", f"{target_ref} has corrupt provenance state and is parked before a batch mirror refresh", {"target": target_ref}) from exc
 
 
 def _guard_staging_provenance(ctx, authority, branch, head):
@@ -188,15 +232,31 @@ def prepare(ctx, batch, lanes, authority, source=None):
         source = (ctx.directory / "starlings.toml").read_bytes()
     policy = parse(source.decode("utf-8"))
     digest = hashlib.sha256(source).hexdigest()
-    staging, release = policy["staging"], policy["release"]
+    managed = managed_topology(policy)
+    if managed is None:
+        staging, release = policy["staging"], policy["release"]
+        target = staging
+    else:
+        staging, release = "", managed.target
+        target = managed.target
     mirror = gitops.init_mirror(ctx.root / "mirrors" / (hashlib.sha256(str(authority).encode("utf-8")).hexdigest() + ".git"))
-    _guard_staging_provenance(ctx, authority, staging, gitops.resolve(authority, f"refs/heads/{staging}"))
+    before = gitops.resolve(authority, f"refs/heads/{target}")
+    if managed is None:
+        _guard_staging_provenance(ctx, authority, staging, before)
+    else:
+        _guard_trunk_provenance(ctx, authority, target, before)
     gitops.fetch(mirror, authority, "+refs/heads/*:refs/remotes/authority/*")
-    _guard_staging_provenance(ctx, authority, staging, gitops.resolve(authority, f"refs/heads/{staging}"))
-    base = gitops.resolve(mirror, f"refs/remotes/authority/{staging}")
+    after = gitops.resolve(authority, f"refs/heads/{target}")
+    if managed is None:
+        _guard_staging_provenance(ctx, authority, staging, after)
+    else:
+        _guard_trunk_provenance(ctx, authority, target, after)
+    if before != after:
+        raise Failure("stale", "stale", f"{target!r} moved while the batch mirror refreshed; nothing was written", {"target": target, "before": before, "after": after})
+    base = gitops.resolve(mirror, f"refs/remotes/authority/{target}")
     if base is None:
-        raise invalid(f"authority has no staging branch refs/heads/{staging}")
-    release_base = gitops.resolve(mirror, f"refs/remotes/authority/{release}") or ""
+        raise invalid(f"authority has no configured target branch refs/heads/{target}")
+    release_base = (gitops.resolve(mirror, f"refs/remotes/authority/{release}") or "") if managed is None else base
     now = int(ctx.store.clock())
     with ctx.store.transaction() as c:
         try:
@@ -726,6 +786,8 @@ def record_candidate_provenance(ctx, candidate_id, *, evidence_refs=(), connecti
     ).fetchone()
     if row is None:
         raise ValueError("cannot record provenance for an unknown staging candidate")
+    if managed_topology(json.loads(tx.execute("SELECT policy FROM batches WHERE name = ?", (row["batch"],)).fetchone()["policy"])) is not None:
+        raise ValueError("trunk-only batches record release candidate provenance through the trunk promotion path")
     authority, target_ref = row["authority"], f"refs/heads/{row['staging']}"
     first_parent_history = gitops.git(Path(authority), "rev-list", "--first-parent", target_ref).stdout.splitlines()
     if row["commit_sha"] not in first_parent_history:
@@ -776,6 +838,9 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     c = ctx.store.connection
     b = load_batch(c, batch)
     mirror, authority = Path(b["mirror"]), Path(b["authority"])
+    policy = json.loads(b["policy"])
+    if managed_topology(policy) is not None:
+        raise Failure("blocked", "trunk-promotion-required", "trunk-only batches do not support staging writes; the release promotion path owns the configured trunk target", {"topology": "trunk-only", "target": policy["managed"]["target"], "target_ref": f"refs/heads/{policy['managed']['target']}"})
     if type(lanes) is not list or not lanes or len(set(lanes)) != len(lanes):
         raise invalid("--lanes: expected a nonempty comma-separated list without duplicates")
     if review is not None and resolution is None:
@@ -1011,4 +1076,11 @@ def status(ctx, batch):
     approvals = [{"id": row["id"], "plan_id": row["plan_id"], "by": row["by_identity"], "review": row["review"], "granted_at": row["granted_at"], "expires_at": row["expires_at"], "revoked_at": row["revoked_at"], "live": row["revoked_at"] is None and row["expires_at"] > ctx.store.clock()} for row in c.execute("SELECT a.* FROM approvals a JOIN plans p ON p.id = a.plan_id WHERE p.batch = ? ORDER BY a.granted_at, a.rowid", (batch,)).fetchall()]
     intents = [dict(row) for row in c.execute("SELECT * FROM include_intents WHERE batch = ? ORDER BY lane", (batch,)).fetchall()]
     dispositions = [dict(row) for row in c.execute("SELECT * FROM dispositions WHERE batch = ? ORDER BY kind, name", (batch,)).fetchall()]
-    return "ok", {**batch_summary(b, None), "lanes": lanes, "tasks": tasks, "resolutions": resolutions, "stage_resolutions": stage_resolutions, "candidates": candidates, "task_candidates": task_candidates, "promotions": promotions, "approvals": approvals, "include_intents": intents, "dispositions": dispositions, "authority_heads": {b["staging"]: gitops.resolve(authority, f"refs/heads/{b['staging']}"), b["release"]: gitops.resolve(authority, f"refs/heads/{b['release']}")}}
+    summary = batch_summary(b, None)
+    managed = managed_topology(json.loads(b["policy"]))
+    if managed is not None:
+        authority_heads = {managed.target: gitops.resolve(authority, f"refs/heads/{managed.target}")}
+        summary["target_head"] = authority_heads[managed.target]
+    else:
+        authority_heads = {b["staging"]: gitops.resolve(authority, f"refs/heads/{b['staging']}"), b["release"]: gitops.resolve(authority, f"refs/heads/{b['release']}")}
+    return "ok", {**summary, "lanes": lanes, "tasks": tasks, "resolutions": resolutions, "stage_resolutions": stage_resolutions, "candidates": candidates, "task_candidates": task_candidates, "promotions": promotions, "approvals": approvals, "include_intents": intents, "dispositions": dispositions, "authority_heads": authority_heads}
