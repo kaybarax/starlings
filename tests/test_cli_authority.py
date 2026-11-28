@@ -93,6 +93,59 @@ class CliAuthorityTests(unittest.TestCase):
         self.assertNotIn("uid", events[0])
         self.assertNotEqual(events[0]["principalId"], "uid-0")
 
+    def test_public_baseline_refuses_a_head_that_moves_after_its_service_fence(self):
+        fixture = Fixture()
+        self.addCleanup(fixture.close)
+        with fixture.context():
+            pass
+        _service_config(fixture.state, fixture.authority)
+        original = fixture.head("dev")
+        alternate = git(
+            fixture.authority, "commit-tree", original + "^{tree}", "-p", original,
+            "-m", "ordinary host race fixture",
+        )
+        wrapper_dir = fixture.root / "git-wrapper"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "has_target=0\n"
+            "for arg in \"$@\"; do [ \"$arg\" = refs/heads/dev ] && has_target=1; done\n"
+            "\"$STARLINGS_TEST_REAL_GIT\" \"$@\"\n"
+            "status=$?\n"
+            "[ $status -eq 0 ] || exit $status\n"
+            "if [ $has_target -eq 1 ] && [ ! -e \"$STARLINGS_TEST_RACE_MARKER\" ]; then\n"
+            "  : > \"$STARLINGS_TEST_RACE_MARKER\"\n"
+            "  \"$STARLINGS_TEST_REAL_GIT\" --git-dir=\"$STARLINGS_TEST_AUTHORITY\" update-ref refs/heads/dev \"$STARLINGS_TEST_ALTERNATE\" \"$STARLINGS_TEST_ORIGINAL\"\n"
+            "fi\n"
+            "exit 0\n",
+        )
+        wrapper.chmod(0o700)
+        env = {
+            "PATH": str(wrapper_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "STARLINGS_TEST_REAL_GIT": shutil.which("git"),
+            "STARLINGS_TEST_AUTHORITY": str(fixture.authority),
+            "STARLINGS_TEST_RACE_MARKER": str(fixture.root / "race-applied"),
+            "STARLINGS_TEST_ALTERNATE": alternate,
+            "STARLINGS_TEST_ORIGINAL": original,
+        }
+
+        code, output = self.cli(
+            fixture, "provenance", "baseline", "--target-ref", "refs/heads/dev",
+            "--reason", "review:stale-fence-fixture", env_overrides=env,
+        )
+
+        self.assertEqual(code, 6, output)
+        self.assertEqual(output["status"], "stale")
+        self.assertEqual(fixture.head("dev"), alternate)
+        with fixture.context() as context:
+            self.assertEqual(context.store.connection.execute(
+                "SELECT COUNT(*) FROM provenance_baselines",
+            ).fetchone()[0], 0)
+            self.assertEqual(context.store.connection.execute(
+                "SELECT COUNT(*) FROM operations WHERE method='provenance.baseline.set'",
+            ).fetchone()[0], 0)
+
     def test_public_mirror_sync_initializes_only_after_accepted_owner_and_restores_full_result(self):
         mirror = Mirror()
         self.addCleanup(mirror.close)
