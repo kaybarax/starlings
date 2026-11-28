@@ -19,7 +19,7 @@ import re
 import secrets
 import subprocess
 
-from . import audit, gitops
+from . import audit, gitops, provenance
 from .batches import Failure, default_owner, invalid
 from .policy import PolicyError, parse
 from .store import LeaseHeld, LeaseLost
@@ -198,6 +198,10 @@ def target_leases(ctx, authority, policy, owner, seconds, result):
         with ctx.store.transaction() as tx:
             for lease in held:
                 ctx.store.check(tx, lease)
+    still_held.leases = {
+        f"refs/heads/{branch}": lease
+        for branch, lease in zip(sorted(set(branches(policy))), held)
+    }
     try:
         yield still_held
     except LeaseLost as exc:
@@ -250,6 +254,62 @@ def ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_
     digest = trust["digest"] if trust is not None else None
     if current != policy or digest != initial_trust_digest:
         raise Failure("stale", "policy-changed", "the governing policy or trust record changed before target leases were acquired; retry using the current policy", {"expected_trust_digest": initial_trust_digest, "current_trust_digest": digest})
+
+
+def verify_enrolled_heads(ctx, authority, policy, ours, upstream_heads, result):
+    """Validate all explicitly enrolled mirror heads before any local ref update."""
+    states = {}
+    release, staging = branches(policy)
+    for branch in (release, staging):
+        target_ref = f"refs/heads/{branch}"
+        try:
+            provenance.assert_unparked(ctx.store, str(authority), target_ref)
+            baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target_ref, "park": provenance.active_park(ctx.store, str(authority), target_ref)}) from exc
+        except (ValueError, TypeError) as exc:
+            observed = ours.get(branch)
+            baseline_identity = provenance.active_baseline_identity(ctx.store, str(authority), target_ref)
+            park = provenance.park(
+                ctx.store, str(authority), target_ref,
+                expected_head=None, observed_head=observed, baseline=baseline_identity,
+                reason="active provenance state is corrupt",
+            )
+            raise Failure("blocked", "provenance-corrupt", f"{target_ref} has corrupt provenance state and is parked; no protected ref was updated", {
+                "park": park, "reason": str(exc),
+            }) from exc
+        if baseline is None:
+            states[branch] = {"status": "unsupported", "reason": "baseline-not-configured"}
+            continue
+        verifier = provenance.verify_release_history if branch == release else provenance.verify_staged_history
+        def validate(head):
+            args = (ctx, authority, str(authority), target_ref, head) if branch == release else (ctx.store, authority, str(authority), target_ref, head)
+            return verifier(*args, required=True, **({} if branch == release else {"ctx": ctx}))
+
+        def reject(exc, expected, observed):
+            incident = provenance.park(
+                ctx.store, str(authority), target_ref,
+                expected_head=expected, observed_head=observed,
+                baseline=baseline, reason=exc.code,
+            )
+            raise Failure("blocked", exc.code, f"{target_ref} has unexplained staged-only provenance history and is parked before any ref update: {exc}", {
+                "target": target_ref, "expected_head": expected,
+                "observed_head": observed, "baseline": {
+                    "record_id": baseline["record"]["id"], "version": baseline["version"],
+                }, "park": incident,
+            }) from exc
+
+        try:
+            remote_state = validate(upstream_heads[branch])
+        except provenance.ProvenanceError as exc:
+            reject(exc, ours.get(branch), upstream_heads.get(branch))
+        local_head = ours.get(branch)
+        try:
+            local_state = validate(local_head)
+        except provenance.ProvenanceError as exc:
+            reject(exc, upstream_heads.get(branch), local_head)
+        states[branch] = {"status": "verified", "upstream": remote_state, "authority": local_state}
+    result["provenance"] = states
 
 
 def unresolved_failure(operation, row, details, observed):
@@ -353,11 +413,29 @@ def sync(ctx, authority=None, owner=None, seconds=600):
     release, staging = branches(policy)
     with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest)
+        for branch in branches(policy):
+            try:
+                provenance.assert_unparked(ctx.store, str(authority), f"refs/heads/{branch}")
+            except provenance.ProvenanceError as exc:
+                raise Failure("blocked", exc.code, str(exc), {"target": f"refs/heads/{branch}", "park": provenance.active_park(ctx.store, str(authority), f"refs/heads/{branch}")}) from exc
         release_head, staging_head = heads(authority, policy)
         fetch(authority, policy, (release_head, staging_head))
         upstream_heads = {release: release_head, staging: staging_head}
         still_held()
+        from . import promotion
+        for branch in (release, staging):
+            target_ref = f"refs/heads/{branch}"
+            actions = promotion.reconcile_target(
+                ctx, still_held.leases[target_ref], str(authority), target_ref,
+            )
+            if actions:
+                result.setdefault("promotion_recovery", []).extend(actions)
+            promotion.ensure_unparked(ctx.store.connection, str(authority), target_ref)
         retry_journals = recover_sync(ctx, authority, policy, (release_head, staging_head))
+        ours_release = gitops.resolve(authority, f"refs/heads/{release}")
+        ours_staging = gitops.resolve(authority, f"refs/heads/{staging}")
+        authority_heads = {release: ours_release, staging: ours_staging}
+        verify_enrolled_heads(ctx, authority, policy, authority_heads, upstream_heads, result)
         result.update(view(policy, authority, release_head, staging_head))
         ours_release, ours_staging = gitops.resolve(authority, f"refs/heads/{release}"), gitops.resolve(authority, f"refs/heads/{staging}")
         result["authority_heads"] = {release: ours_release, staging: ours_staging}
@@ -392,12 +470,25 @@ def publish(ctx, authority=None, owner=None, seconds=600):
     release, staging = branches(policy)
     with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_only=True)
+        for branch in (release, staging):
+            target_ref = f"refs/heads/{branch}"
+            try:
+                provenance.assert_unparked(ctx.store, str(authority), target_ref)
+            except provenance.ProvenanceError as exc:
+                raise Failure("blocked", exc.code, str(exc), {"target": target_ref}) from exc
         release_head, staging_head = heads(authority, policy)
+        fetch(authority, policy, (release_head, staging_head))
         result.update(view(policy, authority, release_head, staging_head))
         held = gitops.resolve(authority, f"refs/heads/{release}")
+        ours_staging = gitops.resolve(authority, f"refs/heads/{staging}")
         result["commit"] = held
         if held is None:
             raise Failure("blocked", "nothing-to-publish", f"the authority has no {release} branch; run starlings authority sync first", result)
+        verify_enrolled_heads(
+            ctx, authority, policy,
+            {release: held, staging: ours_staging},
+            {release: release_head, staging: staging_head}, result,
+        )
         still_held()
         retry_journal, recovered = recover_publish(ctx, authority, policy, release_head, staging_head, held)
         if held == release_head or (has_commit(authority, release_head) and gitops.is_ancestor(authority, held, release_head)):
@@ -485,10 +576,21 @@ def discard(ctx, authority=None, force=False, owner=None, seconds=600):
     release, staging = branches(policy)
     with target_leases(ctx, authority, policy, owner, seconds, result) as still_held:
         ensure_policy_current(ctx, authority, policy, initial_trust_digest)
+        for branch in (release, staging):
+            target_ref = f"refs/heads/{branch}"
+            try:
+                provenance.assert_unparked(ctx.store, str(authority), target_ref)
+            except provenance.ProvenanceError as exc:
+                raise Failure("blocked", exc.code, str(exc), {"target": target_ref}) from exc
         release_head, staging_head = heads(authority, policy)
         fetch(authority, policy, (release_head, staging_head))
         still_held()
         upstream_heads = {release: release_head, staging: staging_head}
+        ours_heads = {
+            release: gitops.resolve(authority, f"refs/heads/{release}"),
+            staging: gitops.resolve(authority, f"refs/heads/{staging}"),
+        }
+        verify_enrolled_heads(ctx, authority, policy, ours_heads, upstream_heads, result)
         retry_journals = recover_discard(ctx, authority, policy, (release_head, staging_head))
         result.update(view(policy, authority, release_head, staging_head))
         held = gitops.resolve(authority, f"refs/heads/{release}")

@@ -116,6 +116,51 @@ def batch_summary(row, repeated):
     return {"batch": row["name"], "project": row["project"], "authority": row["authority"], "mirror": row["mirror"], "staging": row["staging"], "release": row["release"], "base": row["base"], "release_base": row["release_base"] or None, "base_ref": refs(row["name"])["base"], "policy_digest": row["policy_digest"], "policy_trust": "untrusted", "staging_gate": {"scope": policy["gates"]["staging"]["scope"], "mode": policy["gates"]["staging"]["mode"]}, "excluded": policy.get("assembly", {}).get("excluded", []), "repeated": repeated}
 
 
+def _guard_staging_provenance(ctx, authority, branch, head):
+    """Check an enrolled integration head before a mirror refresh or protected write."""
+    target_ref = f"refs/heads/{branch}"
+    try:
+        provenance.assert_unparked(ctx.store, str(authority), target_ref)
+        baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        if baseline is None:
+            return {"status": "unsupported", "reason": "baseline-not-configured"}
+        return provenance.verify_staged_history(
+            ctx.store, Path(authority), str(authority), target_ref, head, required=True, ctx=ctx,
+        )
+    except provenance.ProvenanceError as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, str(authority), target_ref)
+        if provenance.active_park(ctx.store, str(authority), target_ref) is None:
+            provenance.park(
+                ctx.store, str(authority), target_ref,
+                expected_head=baseline["record"]["baseline_head"] if baseline and "record" in baseline else None,
+                observed_head=head, baseline=baseline, reason=exc.code,
+            )
+        baseline_info = None if baseline is None else {
+            "record_id": baseline["record"]["id"] if "record" in baseline else baseline.get("record_id"),
+            "version": baseline["version"],
+        }
+        raise Failure("blocked", exc.code, f"{target_ref} is parked before a mirror refresh or protected write: {exc}", {
+            "target": target_ref, "observed_head": head,
+            "baseline": baseline_info,
+        }) from exc
+    except (ValueError, TypeError) as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, str(authority), target_ref)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, str(authority), target_ref)
+        provenance.park(
+            ctx.store, str(authority), target_ref,
+                expected_head=baseline["record"]["baseline_head"] if baseline and "record" in baseline else None,
+            observed_head=head, baseline=baseline, reason="active provenance state is corrupt",
+        )
+        raise Failure("blocked", "provenance-corrupt", f"{target_ref} has corrupt provenance state and is parked before a mirror refresh or protected write", {"target": target_ref}) from exc
+
+
 def prepare(ctx, batch, lanes, authority, source=None):
     check_name(batch, "batch")
     if type(lanes) is not list or not lanes or len(set(lanes)) != len(lanes):
@@ -140,7 +185,9 @@ def prepare(ctx, batch, lanes, authority, source=None):
     digest = hashlib.sha256(source).hexdigest()
     staging, release = policy["staging"], policy["release"]
     mirror = gitops.init_mirror(ctx.root / "mirrors" / (hashlib.sha256(str(authority).encode("utf-8")).hexdigest() + ".git"))
+    _guard_staging_provenance(ctx, authority, staging, gitops.resolve(authority, f"refs/heads/{staging}"))
     gitops.fetch(mirror, authority, "+refs/heads/*:refs/remotes/authority/*")
+    _guard_staging_provenance(ctx, authority, staging, gitops.resolve(authority, f"refs/heads/{staging}"))
     base = gitops.resolve(mirror, f"refs/remotes/authority/{staging}")
     if base is None:
         raise invalid(f"authority has no staging branch refs/heads/{staging}")
@@ -737,9 +784,31 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
         ctx.hook("target-lease", {"batch": batch, "lanes": lanes})
         from . import promotion
         from .adapters import host as adapters_host
+        try:
+            provenance.assert_unparked(ctx.store, str(authority), target)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target}) from exc
         recovery = promotion.reconcile_target(ctx, lease, str(authority), target)
         if recovery:
             result["recovery"] = recovery
+        # A stage ref write can succeed before its immutable provenance row is
+        # appended. Repair only the exact known prepared candidate at the
+        # current head before applying the unexplained-history guard.
+        observed_stage_head = gitops.resolve(authority, target)
+        known_landings = c.execute(
+            "SELECT * FROM candidates WHERE batch=? AND state='prepared' AND commit_sha=? ORDER BY created",
+            (batch, observed_stage_head),
+        ).fetchall() if observed_stage_head is not None else []
+        if len(known_landings) == 1:
+            landed = known_landings[0]
+            record_candidate_provenance(ctx, landed["id"])
+            with ctx.store.transaction() as tx:
+                ctx.store.check(tx, lease)
+                finalize(tx, batch, landed["id"], json.loads(landed["lanes"]))
+            entry = {**candidate_entry(landed), "state": "staged", "reconciled": True}
+            entry["dispositions"] = adapters_host.record_dispositions(ctx, b, json.loads(landed["lanes"]), landed["commit_sha"])
+            result["candidates"].append(entry)
+        _guard_staging_provenance(ctx, authority, b["staging"], gitops.resolve(authority, target))
         promotion.ensure_unparked(c, str(authority), target)
         rows = sorted((load_lane(c, batch, lane) for lane in lanes), key=lambda row: row["position"])
         pending = [row for row in rows if not row["staged_candidate"]]
@@ -752,10 +821,14 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
         for group in rounds:
             names = [row["name"] for row in group]
             tips = [row["frozen"] for row in group]
+            _guard_staging_provenance(ctx, authority, b["staging"], gitops.resolve(authority, target))
             gitops.fetch(mirror, authority, "+refs/heads/*:refs/remotes/authority/*")
             old = gitops.resolve(mirror, f"refs/remotes/authority/{b['staging']}")
             if old is None:
                 raise Failure("stale", "stale", f"authority no longer has {target}")
+            _guard_staging_provenance(ctx, authority, b["staging"], gitops.resolve(authority, target))
+            if old != gitops.resolve(authority, target):
+                raise Failure("stale", "stale", f"{target} moved while the batch mirror refreshed; nothing was written")
             recorded = c.execute("SELECT * FROM candidates WHERE batch = ? AND lanes = ? AND state = 'prepared' ORDER BY created DESC", (batch, json.dumps(names))).fetchall()
             landed = next((row for row in recorded if gitops.is_ancestor(mirror, row["commit_sha"], old)), None)
             if landed is not None:
@@ -811,6 +884,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             ctx.hook("before-write", {"batch": batch, "candidate": candidate.id, "old": old, "commit": commit})
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
+            _guard_staging_provenance(ctx, authority, b["staging"], gitops.resolve(authority, target))
             gitops.fetch(authority, mirror, candidate_ref)
             if not gitops.update_ref(authority, target, commit, old, f"starlings: stage {candidate.id}", hooks=hooks):
                 with ctx.store.transaction() as tx:

@@ -6,7 +6,7 @@ import shutil
 import signal
 import time
 
-from . import enforcement, gitops
+from . import enforcement, gitops, provenance
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, Promotion, Receipt
@@ -112,6 +112,48 @@ def ensure_unparked(c, repository, target):
     if rows:
         ids = [row["id"] for row in rows]
         raise Failure("blocked", "ambiguous-landing", f"{target} has ambiguous promotion outcome(s) {', '.join(ids)}; resolve with starlings recover <batch> --resolve <promotion-id> --as landed|not-applied", {"promotions": ids, "target": target})
+
+
+def guard_protected_history(ctx, repository, authority, target, gate, head, *, required=False):
+    """Check an explicitly enrolled protected target; persist discrepancies before writes."""
+    try:
+        provenance.assert_unparked(ctx.store, authority, target)
+        baseline = provenance.get_active_baseline(ctx.store, authority, target)
+        if baseline is None:
+            if required:
+                raise provenance.ProvenanceError(
+                    "provenance-not-configured", f"{target} has no explicitly selected provenance baseline",
+                    observed_head=head,
+                )
+            return {"status": "unsupported", "reason": "baseline-not-configured"}
+        verifier = provenance.verify_release_history if gate == "release" else provenance.verify_staged_history
+        args = (ctx, repository, authority, target, head) if gate == "release" else (ctx.store, repository, authority, target, head)
+        return verifier(*args, required=True, **({} if gate == "release" else {"ctx": ctx}))
+    except provenance.ProvenanceError as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, authority, target)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, authority, target)
+        if provenance.active_park(ctx.store, authority, target) is None:
+            provenance.park(
+                ctx.store, authority, target,
+                expected_head=baseline["record"]["baseline_head"] if baseline and "record" in baseline else None,
+                observed_head=head, baseline=baseline, reason=exc.code,
+            )
+        raise Failure("blocked", exc.code, f"{target} is parked before a protected write: {exc}", {"target": target, "observed_head": head}) from exc
+    except (ValueError, TypeError) as exc:
+        baseline = None
+        try:
+            baseline = provenance.get_active_baseline(ctx.store, authority, target)
+        except (ValueError, TypeError):
+            baseline = provenance.active_baseline_identity(ctx.store, authority, target)
+        provenance.park(
+            ctx.store, authority, target,
+            expected_head=baseline["record"]["baseline_head"] if baseline and "record" in baseline else None,
+            observed_head=head, baseline=baseline, reason="active provenance state is corrupt",
+        )
+        raise Failure("blocked", "provenance-corrupt", f"{target} has corrupt provenance state and is parked before a protected write", {"target": target}) from exc
 
 
 def landed_problems(repository, target, new, tree, parents):
@@ -264,12 +306,24 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     info = {"plan": plan_id, "receipt": receipt_id, "target": target, "repository": repository, "old": candidate["base"], "new": candidate["commit"]}
     try:
         ctx.hook("target-lease", info)
+        try:
+            provenance.assert_unparked(ctx.store, str(b["authority"]), target)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target}) from exc
         result["recovery"] = reconcile_target(ctx, lease, repository, target)
         landed = landed_for(c, plan_id, receipt_id)
         if landed is not None:
             result.update(landed_view(landed, True))
             return "ok", result
         ensure_unparked(c, repository, target)
+        guard_protected_history(ctx, repository, str(b["authority"]), target, gate, gitops.resolve(Path(repository), target))
+        if gate == "release" and provenance.get_active_baseline(ctx.store, str(b["authority"]), target) is not None:
+            staging_ref = f"refs/heads/{json.loads(plan_row['policy'])['staging']}"
+            guard_protected_history(
+                ctx, repository, str(b["authority"]), staging_ref, "staging",
+                candidate["parents"][1] if len(candidate.get("parents", [])) > 1 else None,
+                required=True,
+            )
         status, checked = assess(ctx, receipt_id)
         result["check"] = {key: checked.get(key) for key in ("status", "outcome", "reasons", "authority_head", "base", "policy_digest", "trusted_digest")}
         if status == "invalid":
@@ -371,8 +425,13 @@ def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
     lease = acquire(ctx, target_resource("release", b, target), owner, seconds)
     result = {"plan_id": plan_id, "receipt_id": receipt_id, "promotion_id": row["id"], "target": target, "old": old, "new": new}
     try:
+        try:
+            provenance.assert_unparked(ctx.store, str(b["authority"]), target)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": target}) from exc
         result["recovery"] = reconcile_target(ctx, lease, repository, target)
         ensure_unparked(c, repository, target)
+        guard_protected_history(ctx, repository, str(b["authority"]), target, "release", gitops.resolve(Path(repository), target))
         if gitops.resolve(Path(repository), target) == new:
             result.update({"restored": False, "repeated": True})
             return "ok", result

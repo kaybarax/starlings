@@ -175,6 +175,16 @@ class SignerTests(VerifierCase):
             self.assertTrue(first["fingerprint"].startswith("SHA256:"))
             signature = signer.sign(ctx.root, b"payload")
             self.assertTrue(signer.verify(ctx.root, b"payload", signature))
+            self.assertTrue(signer.verify_historical(ctx.root, b"payload", signature, first["fingerprint"]))
+            self.assertFalse(signer.verify_historical(ctx.root, b"payloaD", signature, first["fingerprint"]))
+            self.assertFalse(signer.verify_historical(ctx.root, b"payload", signature, "SHA256:" + "A" * 43))
+            alternate = Path(ctx.root) / "alternate-signer"
+            alternate.mkdir(mode=0o700)
+            second = signer.init(alternate)
+            shutil.copyfile(second["allowed_signers"], Path(first["allowed_signers"]))
+            shutil.copyfile(second["public_key"], Path(first["public_key"]))
+            self.assertFalse(signer.verify(ctx.root, b"payload", signature))
+            self.assertTrue(signer.verify_historical(ctx.root, b"payload", signature, first["fingerprint"]))
             self.assertFalse(signer.verify(ctx.root, b"payloaD", signature))
             Path(first["allowed_signers"]).write_text("starlings-verifier ssh-ed25519 AAAA\n")
             with self.assertRaisesRegex(signer.SignerError, "refusing to overwrite"):

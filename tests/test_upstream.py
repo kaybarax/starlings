@@ -1,13 +1,15 @@
 import stat
 import subprocess
+import shutil
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 from fixtures import Mirror, git, mirror_policy
 import test_verifier as tv
-from starlings import batches, promotion, runner, signer, upstream, verifier
-from starlings.policy import PolicyError, parse, preset, validate
+from starlings import batches, promotion, provenance, runner, signer, upstream, verifier
+from starlings.policy import PolicyError, parse, preset, render, validate
 
 
 class MirrorCase(unittest.TestCase):
@@ -49,6 +51,183 @@ class MirrorCase(unittest.TestCase):
 
 
 class SyncTests(MirrorCase):
+    def test_enrolled_sync_parks_unexplained_upstream_head_and_stays_parked_after_rewind(self):
+        m = self.make()
+        self.sync(m)
+        original = m.head("dev", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev", original,
+                expected_version=0, expected_record_id=None,
+            )
+        unexplained = m.commit({"out-of-band.txt": "external\n"}, branch="dev")
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        self.assertEqual(m.head("dev", m.authority), original)
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
+            self.assertEqual((park["expected_head"], park["observed_head"]), (original, unexplained))
+        git(m.upstream, "update-ref", "refs/heads/dev", original, unexplained)
+        repeated = self.sync(m, "blocked")
+        self.assertEqual(repeated.code, "provenance-parked")
+        self.assertEqual(m.head("dev", m.authority), original)
+
+    def test_enrolled_release_sync_parks_unexplained_release_before_branch_update(self):
+        m = self.make()
+        self.sync(m)
+        original = m.head("main", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/main", original,
+                expected_version=0, expected_record_id=None,
+            )
+        unexplained = m.commit({"out-of-band.txt": "external\n"}, branch="main")
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        self.assertEqual(m.head("main", m.authority), original)
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/main")
+            self.assertEqual((park["expected_head"], park["observed_head"]), (original, unexplained))
+
+    def test_enrolled_sync_parks_unexplained_local_head_before_refresh(self):
+        m = self.make()
+        self.sync(m)
+        original = m.head("dev", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev", original,
+                expected_version=0, expected_record_id=None,
+            )
+        unexplained = git(m.authority, "commit-tree", f"{original}^{{tree}}", "-p", original, "-m", "local out-of-band")
+        git(m.authority, "update-ref", "refs/heads/dev", unexplained, original)
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        self.assertEqual(m.head("dev", m.authority), unexplained)
+        with m.context() as ctx:
+            park = provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")
+            self.assertEqual((park["expected_head"], park["observed_head"]), (original, unexplained))
+
+    def test_recorded_release_history_accepts_linked_staging_receipt_and_promotion(self):
+        m = self.make()
+        self.ready(m)
+        initial_release = m.head("main", m.authority)
+        initial_staging = m.head("dev", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/main", initial_release,
+                expected_version=0, expected_record_id=None,
+            )
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev", initial_staging,
+                expected_version=0, expected_record_id=None,
+            )
+        self.call(m, batches.prepare, "stage-one", ["ledger"], str(m.authority))
+        assigned = self.call(m, batches.assign, "stage-one", "change", "ledger", "worker-a", [])
+        worktree = Path(assigned["worktree"])
+        (worktree / "ledger.txt").write_text("total = 1\n")
+        git(worktree, "add", "ledger.txt")
+        git(worktree, "commit", "--quiet", "-m", "stage one")
+        staged_tip = git(worktree, "rev-parse", "HEAD")
+        self.call(m, batches.handoff, "stage-one", "change", staged_tip, "review:stage-one", [])
+        self.call(m, batches.assemble, "stage-one", "ledger")
+        self.call(m, batches.freeze, "stage-one", "ledger")
+        staged = self.call(m, batches.stage, "stage-one", ["ledger"])
+        self.assertEqual(staged["staging_head"], staged["candidates"][0]["commit"])
+        git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        self.sync(m)
+        plan, run, landed = self.land(m)
+        self.assertEqual(landed["promotion"]["new"], plan["candidate"]["commit"])
+        next_policy = parse(m.policy)
+        next_policy["limits"]["timeout_seconds"] += 1
+        next_policy_source = render(next_policy)
+        self.call(m, batches.prepare, "stage-two", ["ledger"], str(m.authority), source=m.policy.encode("utf-8"))
+        assigned = self.call(m, batches.assign, "stage-two", "policy-change", "ledger", "worker-b", [])
+        worktree = Path(assigned["worktree"])
+        (worktree / "starlings.toml").write_text(next_policy_source)
+        git(worktree, "add", "starlings.toml")
+        git(worktree, "commit", "--quiet", "-m", "stage trusted policy update")
+        policy_commit = git(worktree, "rev-parse", "HEAD")
+        self.call(m, batches.handoff, "stage-two", "policy-change", policy_commit, "review:stage-two", [])
+        self.call(m, batches.assemble, "stage-two", "ledger")
+        self.call(m, batches.freeze, "stage-two", "ledger")
+        self.call(m, batches.stage, "stage-two", ["ledger"])
+        git(m.authority, "push", str(m.upstream), "refs/heads/dev:refs/heads/dev")
+        (m.project / "starlings.toml").write_text(next_policy_source)
+        self.call(
+            m, verifier.trust, str(m.authority), policy_commit, "review:policy-rotation",
+            supersedes=plan["policy_digest"],
+        )
+        alternate = m.state / "alternate-signer"
+        alternate.mkdir(mode=0o700)
+        rotated = signer.init(alternate)
+        shutil.copyfile(rotated["allowed_signers"], m.state / "signer-references" / "allowed_signers")
+        shutil.copyfile(rotated["public_key"], m.state / "signer-references" / "verifier.pub")
+        with m.context() as ctx:
+            policy = upstream.governing(ctx, m.authority)
+            remote_release, remote_staging = upstream.heads(m.authority, policy)
+            provenance_status = {}
+            upstream.verify_enrolled_heads(
+                ctx, m.authority, policy,
+                {"main": m.head("main", m.authority), "dev": m.head("dev", m.authority)},
+                {"main": remote_release, "dev": remote_staging}, provenance_status,
+            )
+            self.assertEqual(provenance_status["provenance"]["main"]["status"], "verified")
+            self.assertEqual(provenance_status["provenance"]["dev"]["status"], "verified")
+        blocked = self.sync(m, "blocked")
+        self.assertEqual(blocked.code, "release-ahead")
+        with m.context() as ctx:
+            self.assertIsNone(provenance.active_park(ctx.store, str(m.authority), "refs/heads/main"))
+        self.assertEqual(run["receipt_id"], landed["promotion"]["receipt_id"])
+
+    def test_recorded_publish_staging_is_exact_bridge_from_enrolled_dev_baseline(self):
+        m = self.make()
+        m.commit({"feature.txt": "one\n"})
+        self.ready(m)
+        initial_staging = m.head("dev", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev", initial_staging,
+                expected_version=0, expected_record_id=None,
+            )
+        self.land(m)
+        with m.context() as ctx:
+            self.assertEqual(upstream.publish(ctx, str(m.authority))[0], "ok")
+        published = m.head("dev")
+        self.assertEqual(published, m.head("main"))
+        with m.context() as ctx:
+            result = provenance.verify_staged_history(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev",
+                published, required=True, ctx=ctx,
+            )
+        self.assertEqual(result["status"], "verified")
+
+    def test_release_commit_copied_to_dev_without_publish_staging_is_parked(self):
+        m = self.make(publish_staging=False)
+        m.commit({"feature.txt": "one\n"})
+        self.ready(m)
+        initial_release, initial_staging = m.head("main", m.authority), m.head("dev", m.authority)
+        with m.context() as ctx:
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/main", initial_release,
+                expected_version=0, expected_record_id=None,
+            )
+            provenance.set_active_baseline(
+                ctx.store, m.authority, str(m.authority), "refs/heads/dev", initial_staging,
+                expected_version=0, expected_record_id=None,
+            )
+        self.land(m)
+        with m.context() as ctx:
+            self.assertEqual(upstream.publish(ctx, str(m.authority))[0], "ok")
+        release_commit = m.head("main")
+        git(m.upstream, "update-ref", "refs/heads/dev", release_commit, initial_staging)
+        refused = self.sync(m, "blocked")
+        self.assertEqual(refused.code, "provenance-unexplained")
+        with m.context() as ctx:
+            self.assertEqual(
+                provenance.active_park(ctx.store, str(m.authority), "refs/heads/dev")["observed_head"],
+                release_commit,
+            )
+
     def test_policy_changed_before_target_lease_is_rejected(self):
         m = self.make()
         original = upstream.target_leases

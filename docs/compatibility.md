@@ -1,6 +1,6 @@
 # Compatibility statement
 
-This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The published compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. The current source store is schema 10; the migration framework does not change these other compatibility surfaces.
+This statement describes how the planned API, policy and managed-lane work relates to Starlings 0.2.0. The published compatibility baseline is package 0.2.0 with policy schema 1, state store schema 6, receipt schema 1, plan schema 2, existing local hooks, and the existing CLI. The current source store is schema 13; the migration framework does not change these other compatibility surfaces.
 
 ## Defaults and policy files
 
@@ -12,7 +12,7 @@ Schema 2 introduces the `[port]` binding and managed-lane mode keys. The exact k
 
 ## State and receipts
 
-The Store migrates supported schema versions 1 through 9 to schema 10 in fixed adjacent steps. The schema ledger records each transition actually applied; a fresh schema-10 database records its initialization marker without inventing prior transitions. Schema 8 added durable operation records, schema 9 added idempotency keys, and schema 10 added append-only cooperative audit events. Existing operation and idempotency data remains intact. Before migration writes, the Store creates a recoverable SQLite online backup, including committed WAL data. Backup files and metadata are retained under the private state root. An interrupted or failed migration rolls back to the source schema, and the verified backup remains available. Missing, malformed, non-empty unversioned, or newer schemas are refused before persistent database changes.
+The Store migrates supported schemas through 12 to schema 13 in fixed adjacent steps. The schema ledger records each transition actually applied; a fresh schema-13 database records its initialization marker without inventing prior transitions. Schemas 8 through 10 added durable operation records, idempotency keys and append-only cooperative audit events; schema 11 added release windows and immutable provenance records; schema 12 added immutable release-window inputs and explicit per-target active-baseline pointers; schema 13 adds immutable persistent provenance parks. Existing operation, idempotency and provenance history remains intact. Before migration writes, the Store creates a recoverable SQLite online backup, including committed WAL data. Backup files and metadata are retained under the private state root. An interrupted or failed migration rolls back to the source schema, and the verified backup remains available. Missing, malformed, non-empty unversioned, or newer schemas are refused before persistent database changes.
 
 Audit events record a correlation ID, operation and method IDs, cooperative identity source, mode generation and configuration digest, authority evaluation, sanitized refs/digests, and outcomes. Event rows are append-only through the Store API and SQLite update/delete guards. The cooperative owner controls the database and can alter the schema, so this is not tamper resistance or enforced identity. Direct legacy CLI calls are recorded as the cooperative state owner; they do not claim independent agent roles. No raw arguments, private paths, remote credentials, or raw Git stderr are stored in audit records.
 
@@ -22,7 +22,7 @@ Existing schema-1 receipts and schema-2 plans retain their original content iden
 
 Existing 0.2 hooks continue their documented local-bare behavior in cooperative mode. They are a guard against accidents and unjournaled updates when intact; they do not create credential separation. Enforced service mode applies its own service authorization and hook-integrity checks. An absent, modified, symlinked, unknown-version, or mismatched hook on an authority recorded as protected blocks the protected operation until repaired or an explicitly authorized bypass is used. It must not be interpreted as an unprotected success.
 
-A migration or upgrade does not silently change the protected ref set or accept unexplained remote history. Existing 0.2 mirror sync and discard semantics remain the default for schema-1 policy. Any new mode that changes lane publication or provenance is explicit and versioned.
+A migration or upgrade does not silently change the protected ref set or accept unexplained remote history. Existing 0.2 mirror sync and discard semantics remain the default for schema-1 policy. Schema migration alone does not enroll a provenance baseline. Only an explicit active-baseline selection enables per-target history verification; no selected baseline is reported as unsupported in legacy mode and blocks operations that explicitly require provenance. An unexplained head on an enrolled target is durably parked and remains blocked after the ref or baseline changes. Automatic recovery is not implemented in this release. Any new mode that changes lane publication or provenance is explicit and versioned.
 
 ## CLI and structured output
 
@@ -33,7 +33,7 @@ Human-readable help may gain options. Machine-readable JSON keeps a declared out
 ## Compatibility guarantees and limits
 
 - Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.
-- Supported Store schemas 1 through 9 migrate forward to schema 10; unsupported future versions are not opened for writes.
+- Supported Store schemas through 12 migrate forward to schema 13; unsupported future versions are not opened for writes.
 - Existing receipts are verified under their original schema and are never rewritten to appear current.
 - Existing hooks remain defense in depth in cooperative mode; hook presence is not evidence of a one-Mac security boundary.
 - Existing commands are preserved or receive an explicit migration/error path; no command silently switches authority mode.

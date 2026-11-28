@@ -1,5 +1,9 @@
 import os
+import base64
+import binascii
+import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -100,3 +104,35 @@ def verify(root, payload, signature):
         path.write_text(signature, encoding="ascii")
         result = keygen("-Y", "verify", "-f", str(files["allowed"]), "-I", PRINCIPAL, "-n", NAMESPACE, "-s", str(path), data=payload)
     return result.returncode == 0
+
+
+def verify_historical(root, payload, signature, expected_fingerprint):
+    """Verify SSHSIG integrity against its embedded key for an already accepted landing.
+
+    This is not an authorization check. Callers must first establish the trusted
+    completed-promotion linkage that admitted the receipt at the time.
+    """
+    if type(expected_fingerprint) is not str or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", expected_fingerprint):
+        raise SignerError("recorded verifier fingerprint is malformed")
+    files = paths(root)
+    if not files["directory"].is_dir():
+        raise SignerError("historical signature verification state is unavailable")
+    with tempfile.TemporaryDirectory(prefix="verify-historical-", dir=files["directory"]) as scratch:
+        path = Path(scratch) / "receipt.sig"
+        path.write_text(signature, encoding="ascii")
+        result = keygen(
+            "-Y", "check-novalidate", "-n", NAMESPACE,
+            "-s", str(path), "-O", "print-pubkey", data=payload,
+        )
+        if result.returncode:
+            return False
+        lines = result.stdout.decode("ascii", "strict").splitlines()
+        public = next((line.split() for line in lines if len(line.split()) >= 2 and line.split()[0].startswith("ssh-")), None)
+        if public is None:
+            raise SignerError("installed ssh-keygen cannot expose the historical signature key")
+        try:
+            key_blob = base64.b64decode(public[1], validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise SignerError("historical signature contains a malformed public key") from exc
+        fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key_blob).digest()).decode("ascii").rstrip("=")
+        return fingerprint == expected_fingerprint

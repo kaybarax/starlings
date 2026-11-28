@@ -81,7 +81,10 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(f.call("prepare", "b1", ["ledger", "reports"], str(f.authority))[0], "ok")
         original_anchor = f.head("dev")
         with Store(f.state / "starlings.db") as store:
-            provenance.record_baseline(store, f.authority, str(f.authority), "refs/heads/dev", original_anchor)
+            provenance.set_active_baseline(
+                store, f.authority, str(f.authority), "refs/heads/dev", original_anchor,
+                expected_version=0, expected_record_id=None,
+            )
         tips = {}
         for lane in ("ledger", "reports"):
             name = "change-" + lane
@@ -102,6 +105,56 @@ class ProvenanceTests(unittest.TestCase):
             self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM provenance_baselines").fetchone()[0], 1)
             second_record = provenance.get_staged_candidate(store, str(f.authority), "refs/heads/dev", second["id"])
             self.assertEqual(second_record["candidate"]["base"], first["commit"])
+            verified = provenance.verify_staged_history(
+                store, f.authority, str(f.authority), "refs/heads/dev", f.head("dev"), required=True,
+            )
+            self.assertEqual((verified["status"], verified["transitions"]), ("verified", 2))
+
+    def test_enrolled_unknown_head_parks_before_refresh_and_survives_reopen_and_baseline_change(self):
+        f = self.fixture
+        self.assertEqual(f.call("prepare", "b1", ["ledger"], str(f.authority))[0], "ok")
+        original = f.head("dev")
+        with Store(f.state / "starlings.db") as store:
+            selected = provenance.set_active_baseline(
+                store, f.authority, str(f.authority), "refs/heads/dev", original,
+                expected_version=0, expected_record_id=None,
+            )
+        unexplained = f.external_commit("dev", "ledger.txt", "external change\n")
+        status, failure = f.call("prepare", "b2", ["ledger"], str(f.authority))
+        self.assertEqual(status, "blocked")
+        self.assertEqual(failure.code, "provenance-unexplained")
+        with Store(f.state / "starlings.db") as store:
+            park = provenance.active_park(store, str(f.authority), "refs/heads/dev")
+            self.assertEqual(park["expected_head"], original)
+            self.assertEqual(park["observed_head"], unexplained)
+            self.assertEqual(park["baseline_record_id"], selected["record"]["id"])
+            self.assertEqual(park["baseline_version"], 1)
+            changed = provenance.set_active_baseline(
+                store, f.authority, str(f.authority), "refs/heads/dev", unexplained,
+                expected_version=1, expected_record_id=selected["record"]["id"],
+            )
+            self.assertEqual(changed["version"], 2)
+        with Store(f.state / "starlings.db") as reopened:
+            with self.assertRaises(provenance.ProvenanceError) as parked:
+                provenance.verify_staged_history(
+                    reopened, f.authority, str(f.authority), "refs/heads/dev", unexplained,
+                )
+            self.assertEqual(parked.exception.code, "provenance-parked")
+            self.assertEqual(reopened.connection.execute("SELECT count(*) FROM provenance_parks").fetchone()[0], 1)
+
+    def test_missing_baseline_is_explicitly_unsupported_or_refused_when_required(self):
+        f = self.fixture
+        self.assertEqual(f.call("prepare", "b1", ["ledger"], str(f.authority))[0], "ok")
+        with Store(f.state / "starlings.db") as store:
+            result = provenance.verify_staged_history(
+                store, f.authority, str(f.authority), "refs/heads/dev", f.head("dev"),
+            )
+            self.assertEqual(result["status"], "unsupported")
+            with self.assertRaises(provenance.ProvenanceError) as missing:
+                provenance.verify_staged_history(
+                    store, f.authority, str(f.authority), "refs/heads/dev", f.head("dev"), required=True,
+                )
+            self.assertEqual(missing.exception.code, "provenance-not-configured")
 
     def test_post_write_retry_repairs_missing_provenance_once(self):
         f = self.fixture
@@ -112,6 +165,11 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(f.call("assemble", "b1", "ledger")[0], "ok")
         self.assertEqual(f.call("freeze", "b1", "ledger")[0], "ok")
         before = f.head("dev")
+        with Store(f.state / "starlings.db") as store:
+            provenance.set_active_baseline(
+                store, f.authority, str(f.authority), "refs/heads/dev", before,
+                expected_version=0, expected_record_id=None,
+            )
 
         def interrupt_after_write(point, _info):
             if point == "after-write":
