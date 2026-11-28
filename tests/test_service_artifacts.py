@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +24,7 @@ from starlings.service_artifacts import (
     ArtifactError,
     ArtifactRef,
     ArtifactStore,
+    _validate_managed_stat,
     capture_service_result,
     read_service_result_page,
 )
@@ -92,6 +95,7 @@ class ServiceArtifactTests(unittest.TestCase):
             )
             encoded = base64.b64decode(page.content_base64, validate=True)
             self.assertLessEqual(len(encoded), MAX_PAGE_BYTES)
+            self.assertLessEqual(len(page.content_base64), 4 * ((MAX_PAGE_BYTES + 2) // 3))
             chunks.append(encoded)
             cursor = page.next_cursor
             if cursor is None:
@@ -234,6 +238,7 @@ class ServiceArtifactTests(unittest.TestCase):
             while True:
                 page = store.read_page(ref, authority_scope=authority, resource_id="plan-fixture",
                                        kind="plan.result", mode="cooperative", cursor=cursor)
+                self.assertLessEqual(len(page.content_base64), 4 * ((MAX_PAGE_BYTES + 2) // 3))
                 pieces.append(base64.b64decode(page.content_base64, validate=True))
                 cursor = page.next_cursor
                 if cursor is None:
@@ -308,6 +313,75 @@ class ServiceArtifactTests(unittest.TestCase):
             with self.assertRaises(ArtifactError):
                 store.read_page(ref, authority_scope=authority, resource_id="run-1", kind="run.result",
                                 mode="cooperative")
+
+    def test_private_owner_mode_and_single_link_metadata_are_required(self):
+        authority = "sha256:" + "8" * 64
+
+        def new_store(path):
+            store = ArtifactStore(path, create=True)
+            ref = store.capture(profile="legacy_cooperative", kind="run.result", resource_id="run-meta",
+                                authority_scope=authority, payload={"value": "metadata"})
+            return store, ref
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "blob-mode.artifacts"
+            store, ref = new_store(root)
+            blob = root / "sha256" / ref.digest[:2] / ref.digest
+            blob.chmod(0o644)
+            with self.assertRaises(ArtifactError):
+                ArtifactStore(root, create=False).read_page(
+                    ref, authority_scope=authority, resource_id="run-meta", kind="run.result", mode="cooperative",
+                )
+            self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o644)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "blob-link.artifacts"
+            _, ref = new_store(root)
+            blob = root / "sha256" / ref.digest[:2] / ref.digest
+            os.link(blob, Path(temporary) / "blob-alias")
+            with self.assertRaises(ArtifactError):
+                ArtifactStore(root, create=False).read_page(
+                    ref, authority_scope=authority, resource_id="run-meta", kind="run.result", mode="cooperative",
+                )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "key-mode.artifacts"
+            _, ref = new_store(root)
+            (root / ".cursor-key").chmod(0o644)
+            with self.assertRaises(ArtifactError):
+                ArtifactStore(root, create=False)
+            self.assertEqual(stat.S_IMODE((root / ".cursor-key").stat().st_mode), 0o644)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "key-link.artifacts"
+            _, ref = new_store(root)
+            os.link(root / ".cursor-key", Path(temporary) / "key-alias")
+            with self.assertRaises(ArtifactError):
+                ArtifactStore(root, create=False)
+
+        for directory_name in ("state-root", "root", "sha256", "shard"):
+            with self.subTest(directory=directory_name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "unsafe-dir.artifacts"
+                _, ref = new_store(root)
+                directory = {
+                    "state-root": root.parent,
+                    "root": root,
+                    "sha256": root / "sha256",
+                    "shard": root / "sha256" / ref.digest[:2],
+                }[directory_name]
+                directory.chmod(0o755)
+                with self.assertRaises(ArtifactError):
+                    ArtifactStore(root, create=False).read_page(
+                        ref, authority_scope=authority, resource_id="run-meta", kind="run.result",
+                        mode="cooperative",
+                    )
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+
+    def test_synthetic_owner_mismatch_metadata_is_rejected(self):
+        fake_stat = SimpleNamespace(st_uid=os.geteuid() + 1)
+        with self.assertRaises(ArtifactError) as mismatch:
+            _validate_managed_stat(fake_stat, directory=False)
+        self.assertEqual(mismatch.exception.code, "artifact_unsafe_metadata")
 
     def test_enforced_profile_rejection_precedes_storage_access(self):
         mode = SimpleNamespace(deployment_mode="enforced", generation="g", digest="sha256:" + "f" * 64)

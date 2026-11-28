@@ -29,17 +29,24 @@ is never used as a cache for later checks.
 An artifact is at most 32 MiB. A larger owner result fails explicitly with a
 bounded `parked_conflict` response whose `details.reason` is
 `artifact_too_large`; producer data is never silently truncated. Pages contain
-at most 32 KiB of canonical bytes (less than 44 KiB after base64 encoding), so
-page responses fit below the 64 KiB terminal operation limit with their
-metadata. Terminal results carry only the small typed reference.
+at most 32 KiB of raw canonical bytes (at most 43,692 bytes in the base64
+`contentBase64` field), so page responses fit below the 64 KiB terminal
+operation limit with their metadata. Terminal results carry only the small
+typed reference.
 
 Each read checks the caller's trusted authority scope, exact kind and resource
 identity, profile and mode, the complete reference digest/length, and a
 dedicated HMAC cursor bound to those fields and its byte offset. Reads verify
 the entire artifact digest on every page. Memory use is bounded by the 32 MiB
-artifact limit plus one page; the full-hash-per-page check trades extra local
-I/O for simple per-page integrity. Files are content addressed, create-only,
-opened without following symlinks, and checked as regular files.
+artifact plus its parsed JSON representation; the full-hash-per-page check
+trades extra local I/O for simple per-page integrity. Files are content
+addressed and create-only. The state root, artifact root, algorithm directory,
+and digest shard must be owned by the current service user and private to that
+user. Blob and cursor-key files must be private regular files owned by that
+user with one hard link. The helper checks metadata on opened descriptors and
+managed parent directories before and after reads. Reads never chmod, chown, or
+repair existing state. Managed directories and files are opened without
+following symlinks.
 
 The cursor key is created only by a producer, stored separately from receipt
 signing material with owner-only permissions, and never created by a read.

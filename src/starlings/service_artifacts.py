@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import time
 from collections.abc import Mapping
 
 
@@ -153,30 +154,71 @@ def artifact_root_for_service(service):
     return path.with_name(path.name + ".artifacts")
 
 
-def _mkdir_secure(path):
-    try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.lstat()
-    except OSError as exc:
-        raise ArtifactError("artifact_storage_unavailable") from exc
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
-        raise ArtifactError("artifact_storage_unavailable")
+def _validate_managed_stat(info, *, directory):
+    """Reject metadata that could expose or alias private artifact state."""
+    if info.st_uid != os.geteuid():
+        raise ArtifactError("artifact_unsafe_metadata")
+    mode = stat.S_IMODE(info.st_mode)
+    if directory:
+        if (not stat.S_ISDIR(info.st_mode) or mode & 0o077
+                or mode & 0o500 != 0o500):
+            raise ArtifactError("artifact_unsafe_metadata")
+    elif (not stat.S_ISREG(info.st_mode) or mode & 0o077 or mode & 0o400 != 0o400
+          or info.st_nlink != 1):
+        raise ArtifactError("artifact_unsafe_metadata")
 
 
-def _open_regular(path, flags):
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    cloexec = getattr(os, "O_CLOEXEC", 0)
+def _directory_flags():
+    return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_directory(path, *, dir_fd=None):
+    fd = None
     try:
-        fd = os.open(path, flags | nofollow | cloexec)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            os.close(fd)
-            raise ArtifactError("artifact_corrupt")
+        fd = os.open(path, _directory_flags(), dir_fd=dir_fd)
+        _validate_managed_stat(os.fstat(fd), directory=True)
         return fd
     except ArtifactError:
+        if fd is not None:
+            os.close(fd)
         raise
     except OSError as exc:
+        if fd is not None:
+            os.close(fd)
+        raise ArtifactError("artifact_unsafe_metadata") from exc
+
+
+def _open_regular_at(directory_fd, name, flags):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    fd = None
+    try:
+        fd = os.open(name, flags | nofollow | cloexec, dir_fd=directory_fd)
+        _validate_managed_stat(os.fstat(fd), directory=False)
+        return fd
+    except ArtifactError:
+        if fd is not None:
+            os.close(fd)
+        raise
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)
         raise ArtifactError("artifact_not_found") from exc
+
+
+def _close_managed_directories(*descriptors):
+    failure = None
+    for fd in descriptors:
+        if fd is None:
+            continue
+        try:
+            _validate_managed_stat(os.fstat(fd), directory=True)
+        except ArtifactError as exc:
+            failure = failure or exc
+        finally:
+            os.close(fd)
+    if failure is not None:
+        raise failure
 
 
 class ArtifactStore:
@@ -184,43 +226,101 @@ class ArtifactStore:
 
     def __init__(self, root, *, create=False):
         self.root = Path(root)
-        self.create = create
         if create:
-            _mkdir_secure(self.root)
+            root_fd = self._open_root(create=True)
+            os.close(root_fd)
             self._key = self._load_or_create_key()
         else:
-            self._validate_existing_root()
+            root_fd = self._open_root(create=False)
+            os.close(root_fd)
             self._key = self._load_existing_key()
 
-    def _validate_existing_root(self):
+    def _open_root(self, *, create):
+        parent_fd = _open_directory(self.root.parent)
+        root_fd = None
         try:
-            info = self.root.lstat()
+            if create:
+                try:
+                    os.mkdir(self.root.name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            root_fd = _open_directory(self.root.name, dir_fd=parent_fd)
+            _validate_managed_stat(os.fstat(parent_fd), directory=True)
+            return root_fd
+        except ArtifactError:
+            if root_fd is not None:
+                os.close(root_fd)
+            raise
         except OSError as exc:
-            raise ArtifactError("artifact_not_found") from exc
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise ArtifactError("artifact_corrupt")
+            if root_fd is not None:
+                os.close(root_fd)
+            raise ArtifactError("artifact_storage_unavailable") from exc
+        finally:
+            os.close(parent_fd)
+
+    def _open_blob_directories(self, digest, *, create):
+        root_fd = self._open_root(create=False)
+        sha_fd = shard_fd = None
+        try:
+            if create:
+                try:
+                    os.mkdir("sha256", 0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+            sha_fd = _open_directory("sha256", dir_fd=root_fd)
+            if create:
+                try:
+                    os.mkdir(digest[:2], 0o700, dir_fd=sha_fd)
+                except FileExistsError:
+                    pass
+            shard_fd = _open_directory(digest[:2], dir_fd=sha_fd)
+            for fd in (root_fd, sha_fd, shard_fd):
+                _validate_managed_stat(os.fstat(fd), directory=True)
+            return root_fd, sha_fd, shard_fd
+        except BaseException:
+            if shard_fd is not None:
+                os.close(shard_fd)
+            if sha_fd is not None:
+                os.close(sha_fd)
+            os.close(root_fd)
+            raise
 
     def _load_existing_key(self):
-        key_path = self.root / ".cursor-key"
-        fd = _open_regular(key_path, os.O_RDONLY)
-        try:
-            info = os.fstat(fd)
-            if info.st_size != 32 or info.st_mode & 0o077:
-                raise ArtifactError("artifact_corrupt")
-            key = os.read(fd, 33)
-            if len(key) != 32:
-                raise ArtifactError("artifact_corrupt")
-            return key
-        finally:
-            os.close(fd)
+        for attempt in range(50):
+            root_fd = self._open_root(create=False)
+            fd = None
+            try:
+                fd = _open_regular_at(root_fd, ".cursor-key", os.O_RDONLY)
+                if os.fstat(fd).st_size != 32:
+                    raise ArtifactError("artifact_corrupt")
+                key = os.read(fd, 33)
+                _validate_managed_stat(os.fstat(fd), directory=False)
+                _validate_managed_stat(os.fstat(root_fd), directory=True)
+                if len(key) != 32:
+                    raise ArtifactError("artifact_corrupt")
+                return key
+            except ArtifactError as exc:
+                # A producer publishes a new key with link+unlink. During that
+                # tiny interval the new inode has two links; wait briefly for
+                # the in-tree temporary link to disappear, never accept it.
+                if exc.code != "artifact_unsafe_metadata" or attempt == 49:
+                    raise
+                time.sleep(0.002)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                os.close(root_fd)
 
     def _load_or_create_key(self):
-        key_path = self.root / ".cursor-key"
-        temporary = self.root / (".cursor-key.tmp-" + secrets.token_hex(16))
+        root_fd = self._open_root(create=False)
+        temporary = ".cursor-key.tmp-" + secrets.token_hex(16)
+        fd = None
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600,
+                         dir_fd=root_fd)
         except OSError as exc:
+            os.close(root_fd)
             raise ArtifactError("artifact_storage_unavailable") from exc
         key = secrets.token_bytes(32)
         try:
@@ -228,48 +328,30 @@ class ArtifactStore:
                 stream.write(key)
                 stream.flush()
                 os.fsync(stream.fileno())
+                _validate_managed_stat(os.fstat(stream.fileno()), directory=False)
             try:
-                os.link(temporary, key_path, follow_symlinks=False)
+                os.link(temporary, ".cursor-key", src_dir_fd=root_fd, dst_dir_fd=root_fd,
+                        follow_symlinks=False)
             except FileExistsError:
                 return self._load_existing_key()
+            os.unlink(temporary, dir_fd=root_fd)
+            temporary = None
+            self._load_existing_key()
             return key
         except OSError as exc:
             raise ArtifactError("artifact_storage_unavailable") from exc
         finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+            if temporary is not None:
+                try:
+                    os.unlink(temporary, dir_fd=root_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(root_fd)
 
     def _blob_path(self, digest):
         if type(digest) is not str or not _DIGEST.fullmatch(digest):
             raise ArtifactError("artifact_invalid_reference")
         return self.root / "sha256" / digest[:2] / digest
-
-    def _prepare_blob_parent(self, path, *, create):
-        algorithm_dir = self.root / "sha256"
-        if create:
-            try:
-                algorithm_dir.mkdir(mode=0o700, exist_ok=True)
-            except OSError as exc:
-                raise ArtifactError("artifact_storage_unavailable") from exc
-        try:
-            info = algorithm_dir.lstat()
-        except OSError as exc:
-            raise ArtifactError("artifact_not_found") from exc
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise ArtifactError("artifact_corrupt")
-        if create:
-            try:
-                path.parent.mkdir(mode=0o700, exist_ok=True)
-            except OSError as exc:
-                raise ArtifactError("artifact_storage_unavailable") from exc
-        try:
-            info = path.parent.lstat()
-        except OSError as exc:
-            raise ArtifactError("artifact_not_found") from exc
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise ArtifactError("artifact_corrupt")
 
     def capture(self, *, profile, kind, resource_id, authority_scope, payload):
         if profile != LEGACY_COOPERATIVE:
@@ -290,38 +372,48 @@ class ArtifactStore:
         if len(encoded) > MAX_ARTIFACT_BYTES:
             raise ArtifactError("artifact_too_large")
         digest = hashlib.sha256(encoded).hexdigest()
-        path = self._blob_path(digest)
+        root_fd, sha_fd, shard_fd = self._open_blob_directories(digest, create=True)
+        temporary = ".tmp-" + secrets.token_hex(16)
+        fd = None
         try:
-            self._prepare_blob_parent(path, create=True)
-            temporary = path.parent / (".tmp-" + secrets.token_hex(16))
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                         0o600, dir_fd=shard_fd)
+            try:
+                with os.fdopen(fd, "wb", closefd=True) as stream:
+                    fd = None
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    _validate_managed_stat(os.fstat(stream.fileno()), directory=False)
+                try:
+                    os.link(temporary, digest, src_dir_fd=shard_fd, dst_dir_fd=shard_fd,
+                            follow_symlinks=False)
+                except FileExistsError:
+                    pass
+                os.unlink(temporary, dir_fd=shard_fd)
+                temporary = None
+                self._verify_existing(shard_fd, digest, len(encoded))
+            except OSError as exc:
+                raise ArtifactError("artifact_storage_unavailable") from exc
         except ArtifactError:
             raise
         except OSError as exc:
             raise ArtifactError("artifact_storage_unavailable") from exc
-        else:
-            try:
-                with os.fdopen(fd, "wb", closefd=True) as stream:
-                    stream.write(encoded)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if temporary is not None:
                 try:
-                    os.link(temporary, path, follow_symlinks=False)
-                except FileExistsError:
-                    self._verify_existing(path, digest, len(encoded))
-            except OSError as exc:
-                raise ArtifactError("artifact_storage_unavailable") from exc
-            finally:
-                try:
-                    temporary.unlink()
+                    os.unlink(temporary, dir_fd=shard_fd)
                 except FileNotFoundError:
                     pass
+            _close_managed_directories(shard_fd, sha_fd, root_fd)
         return ArtifactRef(SCHEMA_VERSION, profile, kind, resource_id, authority_scope,
                            digest, len(encoded))
 
-    def _verify_existing(self, path, digest, length):
-        fd = _open_regular(path, os.O_RDONLY)
+    def _verify_existing(self, shard_fd, digest, length):
+        fd = _open_regular_at(shard_fd, digest, os.O_RDONLY)
         try:
             info = os.fstat(fd)
             if info.st_size != length or info.st_size > MAX_ARTIFACT_BYTES:
@@ -335,7 +427,10 @@ class ArtifactStore:
             if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
                 raise ArtifactError("artifact_corrupt")
         finally:
-            os.close(fd)
+            try:
+                _validate_managed_stat(os.fstat(fd), directory=False)
+            finally:
+                os.close(fd)
 
     def _cursor(self, ref, offset):
         payload = {**ref.to_dict(), "offset": offset}
@@ -379,10 +474,10 @@ class ArtifactStore:
                 or kind != ref.kind):
             raise ArtifactError("artifact_authority_mismatch")
         offset = self._cursor_offset(ref, cursor)
-        path = self._blob_path(ref.digest)
-        self._prepare_blob_parent(path, create=False)
-        fd = _open_regular(path, os.O_RDONLY)
+        root_fd, sha_fd, shard_fd = self._open_blob_directories(ref.digest, create=False)
+        fd = None
         try:
+            fd = _open_regular_at(shard_fd, ref.digest, os.O_RDONLY)
             info = os.fstat(fd)
             if info.st_size != ref.byte_length or info.st_size > MAX_ARTIFACT_BYTES:
                 raise ArtifactError("artifact_corrupt")
@@ -394,24 +489,33 @@ class ArtifactStore:
                 data.extend(block)
             if hashlib.sha256(data).hexdigest() != ref.digest:
                 raise ArtifactError("artifact_corrupt")
+            try:
+                envelope = json.loads(data)
+            except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+                raise ArtifactError("artifact_corrupt") from exc
+            expected_envelope = {
+                "schema": ref.schema, "profile": ref.profile, "kind": ref.kind,
+                "resourceId": ref.resource_id, "authorityScope": ref.authority_scope,
+            }
+            try:
+                canonical_envelope = _canonical(envelope)
+            except ArtifactError as exc:
+                raise ArtifactError("artifact_corrupt") from exc
+            if (type(envelope) is not dict or set(envelope) != set(expected_envelope) | {"payload"}
+                    or any(envelope.get(key) != value for key, value in expected_envelope.items())
+                    or canonical_envelope != bytes(data)):
+                raise ArtifactError("artifact_corrupt")
+            page_data = bytes(data[offset:offset + MAX_PAGE_BYTES])
+            next_offset = offset + len(page_data)
+            next_cursor = self._cursor(ref, next_offset) if next_offset < ref.byte_length else None
+            return ArtifactPage(ref, offset, base64.b64encode(page_data).decode("ascii"), next_cursor)
         finally:
-            os.close(fd)
-        try:
-            envelope = json.loads(data)
-        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ArtifactError("artifact_corrupt") from exc
-        expected_envelope = {
-            "schema": ref.schema, "profile": ref.profile, "kind": ref.kind,
-            "resourceId": ref.resource_id, "authorityScope": ref.authority_scope,
-        }
-        if (type(envelope) is not dict or set(envelope) != set(expected_envelope) | {"payload"}
-                or any(envelope.get(key) != value for key, value in expected_envelope.items())
-            or _canonical(envelope) != bytes(data)):
-            raise ArtifactError("artifact_corrupt")
-        page_data = bytes(data[offset:offset + MAX_PAGE_BYTES])
-        next_offset = offset + len(page_data)
-        next_cursor = self._cursor(ref, next_offset) if next_offset < ref.byte_length else None
-        return ArtifactPage(ref, offset, base64.b64encode(page_data).decode("ascii"), next_cursor)
+            if fd is not None:
+                try:
+                    _validate_managed_stat(os.fstat(fd), directory=False)
+                finally:
+                    os.close(fd)
+            _close_managed_directories(shard_fd, sha_fd, root_fd)
 
 
 def capture_service_result(service, *, kind, resource_id, payload, profile=LEGACY_COOPERATIVE):
