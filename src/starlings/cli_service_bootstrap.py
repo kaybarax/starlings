@@ -262,7 +262,7 @@ def local_quality_client(args, command, resource_id):
     state_dir = Path(state_dir).absolute()
     database, schema_version, ledger = _private_state(state_dir)
     startup = _startup_bundle(state_dir, schema_version, ledger)
-    mode, configured_authority = startup.mode, startup.authority
+    configured_authority = startup.authority
     actual_authority = _readonly_resource_authority(database, command, resource_id)
     if configured_authority is not None and configured_authority != actual_authority:
         _fail("startup authority does not match the authority bound to this stored resource")
