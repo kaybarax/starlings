@@ -83,25 +83,27 @@ class CLITests(unittest.TestCase):
 
     def test_offline_preview_doctor_and_write(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch("subprocess.run", side_effect=AssertionError("subprocess")), patch("socket.socket", side_effect=AssertionError("network")):
+            root = Path(tmp).resolve()
+            home = root.parent / "fixture-home"
+            home.mkdir(mode=0o700)
+            with patch.dict("os.environ", {"HOME": str(home)}), patch("subprocess.run", side_effect=AssertionError("subprocess")), patch("socket.socket", side_effect=AssertionError("network")):
                 for name in PRESETS:
-                    code, result = self.call("init", "--directory", tmp, "--preset", name, "--json")
+                    code, result = self.call("init", "--directory", str(root), "--preset", name, "--json")
                     self.assertEqual(code, 0)
                     self.assertFalse(result["data"]["written"])
-                code, result = self.call("doctor", "--directory", tmp, "--json")
+                code, result = self.call("doctor", "--directory", str(root), "--json")
                 self.assertEqual(code, 0)
                 self.assertFalse(result["data"]["enforcement_implemented"])
                 self.assertEqual(list(root.iterdir()), [])
-                code, _ = self.call("init", "--directory", tmp, "--write", "--json")
+                code, _ = self.call("init", "--directory", str(root), "--write", "--json")
                 self.assertEqual(code, 0)
                 original = (root / "starlings.toml").read_bytes()
-                code, error = self.call("init", "--directory", tmp, "--write", "--json")
+                code, error = self.call("init", "--directory", str(root), "--write", "--json")
                 self.assertEqual(code, 3)
                 self.assertEqual(error["error"]["code"], "conflict")
                 self.assertEqual((root / "starlings.toml").read_bytes(), original)
                 self.assertEqual([p.name for p in root.iterdir()], ["starlings.toml"])
-                self.assertEqual(self.call("policy", "validate", "--directory", tmp, "--json")[0], 0)
+                self.assertEqual(self.call("policy", "validate", "--directory", str(root), "--json")[0], 0)
 
     def test_json_errors(self):
         for args in [("nonsense", "--json"), ("init", "--preset", "bad", "--json"), ("init", "--write", "--preview", "--json")]:

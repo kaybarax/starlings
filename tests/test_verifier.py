@@ -520,17 +520,45 @@ class RunTests(VerifierCase):
 
     def test_sigterm_to_cli_runner_cancels(self):
         fixture, pids, plan = self.slow_fixture()
+        service_record = fixture.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(fixture.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "sigterm-cli-runner-fixture-v1",
+            "cooperativeRoles": ["policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
         process = subprocess.Popen([sys.executable, "-m", "starlings", "run", plan["plan_id"], "--state-dir", str(fixture.state), "--directory", str(fixture.project), "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        wait_for(lambda: (pids / "ready").exists())
+        try:
+            wait_for(lambda: (pids / "ready").exists())
+        except AssertionError as exc:
+            out, err = process.communicate(timeout=60)
+            self.fail(f"runner did not reach ready; exit={process.returncode}; stdout={out!r}; stderr={err!r}; {exc}")
         process.terminate()
-        out, _ = process.communicate(timeout=60)
-        self.assertEqual(process.returncode, 7)
-        self.assertEqual(json.loads(out)["error"]["code"], "interrupted")
+        out, err = process.communicate(timeout=60)
+        observed_pids = {path.name: path.read_text().strip() for path in pids.iterdir() if path.is_file()}
+        alive = {}
+        for name in ("leader", "child", "grandchild"):
+            pid = observed_pids.get(name)
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    alive[name] = False
+                else:
+                    alive[name] = True
+        with fixture.context() as ctx:
+            runs = [dict(row) for row in ctx.store.connection.execute("SELECT id,state FROM runs")]
+            receipt_count = ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
         self.assert_tree_gone(pids)
         self.assertEqual(self.slot_leases(fixture), [])
-        with fixture.context() as ctx:
-            self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 0)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["state"], "interrupted")
+        self.assertEqual(receipt_count, 0)
+        self.assertEqual(process.returncode, 7, f"stdout={out!r}; stderr={err!r}; pids={observed_pids!r}; alive={alive!r}; runs={runs!r}; receipts={receipt_count}")
+        self.assertEqual(json.loads(out)["error"]["code"], "interrupted")
 
     def test_same_plan_blocked_and_admission_serialized(self):
         gate = None
@@ -730,17 +758,20 @@ class CLITests(VerifierCase):
 
     def test_cli_exit_codes(self):
         fixture = self.make(standard_policy())
-        code, result = self.cli(fixture, "policy", "trust", "--authority", str(fixture.authority), "--commit", fixture.head("dev"), "--review", "review:1")
-        self.assertEqual(code, 0, result)
+        with fixture.context():
+            pass
         service_configuration = {
-            "schema": 1,
-            "authority": str(fixture.authority),
+            "schema": 2,
+            "authority": str(fixture.authority.resolve()),
             "deploymentMode": "cooperative",
             "modeGeneration": "cli-test-v1",
+            "cooperativeRoles": ["policy_role", "staging"],
         }
         service_record = fixture.state / "starlings-service.json"
         service_record.write_text(json.dumps(service_configuration, sort_keys=True, separators=(",", ":")) + "\n")
         service_record.chmod(0o600)
+        code, result = self.cli(fixture, "policy", "trust", "--authority", str(fixture.authority), "--commit", fixture.head("dev"), "--review", "review:1")
+        self.assertEqual(code, 0, result)
         self.assertEqual(self.cli(fixture, "signer", "init")[0], 0)
         self.stage(fixture, {"journeys/onboarding.txt": "welcome cli\n"})
         code, planned = self.cli(fixture, "plan", "b1", "--gate", "staging")

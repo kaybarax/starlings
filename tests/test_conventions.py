@@ -21,6 +21,27 @@ def cli(*args):
     return code, json.loads(out.getvalue())
 
 
+def configure_cooperative_state(state, project, authority, generation):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if Path.home() in state.parents:
+        for parent in state.parents:
+            if parent == Path.home():
+                break
+            parent.chmod(0o700)
+    from starlings.batches import Context
+    with Context(state, project):
+        pass
+    record = state / "starlings-service.json"
+    record.write_text(json.dumps({
+        "schema": 2,
+        "authority": str(authority.resolve()),
+        "deploymentMode": "cooperative",
+        "modeGeneration": generation,
+        "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+    }, sort_keys=True, separators=(",", ":")) + "\n")
+    record.chmod(0o600)
+
+
 class DefaultPathTests(unittest.TestCase):
     def test_state_and_authority_default_to_the_project_convention(self):
         m = Mirror()
@@ -31,6 +52,7 @@ class DefaultPathTests(unittest.TestCase):
             os.environ.pop("STARLINGS_STATE_DIR", None)
             expected = home / ".local" / "state" / "starlings" / "projects" / "sample-project"
             self.assertEqual(default_state(m.project), expected)
+            configure_cooperative_state(expected, m.project, expected / "authority.git", "conventions-default-path-v1")
             code, reply = cli("authority", "sync", "--directory", str(m.project))
             self.assertEqual(code, 0, reply)
             self.assertEqual(reply["data"]["authority"], str(expected.resolve() / "authority.git"))
@@ -40,6 +62,7 @@ class DefaultPathTests(unittest.TestCase):
             code, reply = cli("status", "absent", "--directory", str(m.project))
             self.assertEqual((code, "unknown batch" in reply["error"]["message"]), (2, True))
             explicit = m.root / "explicit-state"
+            configure_cooperative_state(explicit, m.project, explicit / "authority.git", "conventions-explicit-path-v1")
             code, reply = cli("authority", "sync", "--directory", str(m.project), "--state-dir", str(explicit))
             self.assertEqual((code, reply["data"]["authority"]), (0, str(explicit / "authority.git")))
 

@@ -140,6 +140,15 @@ class MS132ContentionFaultTests(ReleaseCase):
         mirror = self.make()
         mirror.commit({"feature.txt": "publish interruption fixture\n"})
         self.ready(mirror)
+        service_record = mirror.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(mirror.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": "midpublish-sigkill-fixture-v1",
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
         upstream_before = {branch: mirror.head(branch) for branch in ("main", "dev")}
         marker, fifo = mirror.root / "pre-receive-entered", mirror.root / "pre-receive.fifo"
         os.mkfifo(fifo)
