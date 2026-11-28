@@ -1550,9 +1550,8 @@
               "$ref": "#/$defs/policyTrust"
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
+              "$ref": "#/$defs/ExpectedTrustFence",
               "required": [
-                "resourceVersion",
                 "expectedRef",
                 "expectedObjectId"
               ]
@@ -3742,6 +3741,71 @@
           "const": "urn:starlings:authority-api:1"
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "apiVersion", "method", "params", "schemaId"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "apiVersion": {"const": "1.0"},
+        "method": {"const": "release.enqueue.fence.get"},
+        "params": {"$ref": "#/$defs/StageFenceQuery"},
+        "schemaId": {"const": "urn:starlings:authority-api:1"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "apiVersion", "method", "params", "schemaId"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "apiVersion": {"const": "1.0"},
+        "method": {"const": "policy.trust.fence.get"},
+        "params": {"$ref": "#/$defs/TrustFenceQuery"},
+        "schemaId": {"const": "urn:starlings:authority-api:1"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "apiVersion", "method", "params", "schemaId"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "apiVersion": {"const": "1.0"},
+        "method": {"const": "candidate.stage.fence.get"},
+        "params": {"$ref": "#/$defs/StageFenceQuery"},
+        "schemaId": {"const": "urn:starlings:authority-api:1"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "apiVersion", "method", "params", "schemaId"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "apiVersion": {"const": "1.0"},
+        "method": {"const": "approval.create.fence.get"},
+        "params": {"$ref": "#/$defs/ResourceQuery"},
+        "schemaId": {"const": "urn:starlings:authority-api:1"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "apiVersion", "method", "params", "schemaId"],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "apiVersion": {"const": "1.0"},
+        "method": {"const": "approval.revoke.fence.get"},
+        "params": {"$ref": "#/$defs/ResourceQuery"},
+        "schemaId": {"const": "urn:starlings:authority-api:1"}
+      }
     }
   ],
   "$defs": {
@@ -4587,6 +4651,80 @@
           "type": "string",
           "minLength": 1
         }
+      }
+    },
+    "ExpectedTrustFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expectedRef",
+        "expectedObjectId"
+      ],
+      "properties": {
+        "expectedRef": {
+          "type": "string",
+          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+        },
+        "expectedObjectId": {
+          "type": ["string", "null"],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "StageFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batch"],
+      "properties": {
+        "batch": {"type": "string", "minLength": 1}
+      }
+    },
+    "TrustFenceQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commitId"],
+      "properties": {
+        "commitId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+      }
+    },
+    "StageFenceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batch", "targetRef", "expected"],
+      "properties": {
+        "batch": {"type": "string", "minLength": 1},
+        "targetRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expected": {"type": "object", "additionalProperties": false,
+          "required": ["resourceVersion", "expectedRef", "expectedObjectId"],
+          "properties": {
+            "resourceVersion": {"type": "integer", "minimum": 0},
+            "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+            "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+          }
+        }
+      }
+    },
+    "TrustFenceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceId", "expectedRef", "expectedObjectId"],
+      "properties": {
+        "resourceId": {"type": "string", "pattern": "^authority-[0-9a-f]{64}$"},
+        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expectedObjectId": {"type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+      }
+    },
+    "ApprovalFenceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceId", "candidateId", "gate", "expectedRef", "expectedHead"],
+      "properties": {
+        "resourceId": {"type": "string", "minLength": 1},
+        "planId": {"type": "string", "minLength": 1},
+        "candidateId": {"type": "string", "minLength": 1},
+        "gate": {"enum": ["task", "staging", "release"]},
+        "expectedRef": {"type": "string", "minLength": 1},
+        "expectedHead": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
       }
     },
     "ExpectedBaselineFence": {
@@ -5770,6 +5908,15 @@
                 },
                 {
                   "$ref": "#/$defs/ProvenanceFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/StageFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/TrustFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/ApprovalFenceResponse"
                 }
               ]
             }
@@ -8362,6 +8509,8 @@
     }
   },
   "readOnlyMethods": [
+    {"method": "approval.create.fence.get", "paramsSchema": "ResourceQuery", "responseSchema": "ApprovalFenceResponse"},
+    {"method": "approval.revoke.fence.get", "paramsSchema": "ResourceQuery", "responseSchema": "ApprovalFenceResponse"},
     {
       "method": "artifact.read",
       "paramsSchema": "ArtifactReadQuery"
@@ -8378,6 +8527,7 @@
       "method": "authority.fence.get",
       "paramsSchema": "AuthorityFenceQuery"
     },
+    {"method": "candidate.stage.fence.get", "paramsSchema": "StageFenceQuery", "responseSchema": "StageFenceResponse"},
     {
       "method": "authority.status",
       "paramsSchema": "PolicyQuery"
@@ -8439,6 +8589,11 @@
       "paramsSchema": "ResourceQuery"
     },
     {
+      "method": "release.enqueue.fence.get",
+      "paramsSchema": "StageFenceQuery",
+      "responseSchema": "StageFenceResponse"
+    },
+    {
       "method": "release_window.active.get",
       "paramsSchema": "ActiveReleaseWindowQuery"
     },
@@ -8466,6 +8621,11 @@
     {
       "method": "test_weakening.fence.get",
       "paramsSchema": "TestWeakeningFenceQuery"
+    },
+    {
+      "method": "policy.trust.fence.get",
+      "paramsSchema": "TrustFenceQuery",
+      "responseSchema": "TrustFenceResponse"
     }
   ]
 }

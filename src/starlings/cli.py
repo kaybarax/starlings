@@ -15,7 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
-from . import cli_client, cli_queue_window
+from . import cli_client, cli_governance, cli_queue_window
 from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -66,9 +66,9 @@ def parser():
     check = commands.add_parser("check", help="check a signed receipt: valid, invalid, stale or failed")
     check.add_argument("receipt_id")
     check.add_argument("--target", help="expected target branch or ref (default: the plan's target)")
-    approve = commands.add_parser("approve", help="record an expiring approval of a plan by an identity")
+    approve = commands.add_parser("approve", help="record an expiring approval of a plan as the authenticated service principal")
     approve.add_argument("plan_id")
-    approve.add_argument("--by", required=True, help="approving identity")
+    approve.add_argument("--by", required=True, help="legacy identity label; service identity comes from authenticated context")
     approve.add_argument("--expires-in", required=True, type=int, help="seconds until expiry (60..2592000)")
     approve.add_argument("--review", help="review reference for the approval")
     revoke = commands.add_parser("revoke", help="revoke an approval (serialized with promotion through the target lease)")
@@ -337,6 +337,8 @@ def perform(args, json_output=False):
         return enforcement.check_intent(args.state_dir, args.authority, args.refname, args.old, args.new)
     if args.command in ("plan", "run", "cancel", "check"):
         return cli_client.perform(args)
+    if args.command in ("stage", "approve", "revoke") or (args.command == "policy" and args.action == "trust"):
+        return cli_governance.perform(args)
     if args.command in ("promote", "recover"):
         if args.command == "recover" and args.window is not None:
             if args.batch is not None or args.resolve is not None or args.outcome is not None:
