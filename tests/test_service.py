@@ -1,7 +1,8 @@
 import unittest
+from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import batches, verifier
+from starlings import batches, promotion, verifier
 from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext,
@@ -88,6 +89,24 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertTrue(created.ok, created.error)
         self.assertEqual(created.data["by"], "reviewer-1")
         self.assertEqual(created.data["identity_kind"], "trusted-principal")
+        revoke_arguments = {
+            "resourceId": created.data["approval_id"], "candidateId": plan["candidate"]["id"],
+            "gate": "staging",
+        }
+        revoked = service.call(Request(
+            "approval.revoke", revoke_arguments,
+            {"expectedRef": plan["target"], "expectedHead": plan["candidate"]["base"]},
+            "revoke-before-land-key",
+        ))
+        self.assertTrue(revoked.ok, revoked.error)
+        with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
+            promotion.promote(context, plan["plan_id"], None)
+        before = context.store.connection.execute("SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0]
+        with patch.object(context.store, "clock", side_effect=[1000, 1000, 1000, 1600]):
+            with self.assertRaisesRegex(batches.Failure, "no longer owned"):
+                promotion.approve_principal(context, plan["plan_id"], "reviewer-expired", 86400, "review:expired")
+        after = context.store.connection.execute("SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0]
+        self.assertEqual(after, before)
 
     def test_resource_list_reads_current_owner_state(self):
         batches.prepare(self.context, "batch1", ["lane1"], self.fixture.authority)

@@ -84,6 +84,8 @@ def approve(ctx, plan_id, by, expires_in, review=None):
         raise invalid("--expires-in: expected an integer number of seconds between 60 and 2592000")
     with ctx.store.transaction() as c:
         plan_row = load_plan(c, plan_id)
+        if json.loads(plan_row["record"]).get("kind") == "approval-plan":
+            raise Failure("blocked", "trusted-approval-required", "approval-only plans require an authenticated trusted-principal grant; legacy labels are not identity proof")
         now = ctx.store.clock()
         existing = c.execute("SELECT * FROM approvals WHERE plan_id = ? AND by_identity = ? AND identity_kind='legacy-label' AND revoked_at IS NULL AND expires_at > ?", (plan_id, by, now)).fetchone()
         if existing is not None:
@@ -96,36 +98,58 @@ def approve(ctx, plan_id, by, expires_in, review=None):
         return "ok", {**approval_view(row, now, False), "required": required_approvals(plan_row)}
 
 
-def approve_principal(ctx, plan_id, principal_id, expires_in, review=None):
+def approve_principal(ctx, plan_id, principal_id, expires_in, review=None, owner=None, seconds=600):
     """Record a grant whose principal is derived by the trusted service context."""
     check_text(principal_id, "authenticated principal")
     if review is not None:
         check_text(review, "review")
     if type(expires_in) is not int or not 60 <= expires_in <= 2592000:
         raise invalid("expires-in: expected an integer from 60 to 2592000 seconds")
-    with ctx.store.transaction() as c:
-        plan_row = load_plan(c, plan_id)
-        plan_record = json.loads(plan_row["record"])
-        if plan_record.get("kind") != "approval-plan":
-            raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
-        now = ctx.store.clock()
-        existing = c.execute(
-            "SELECT * FROM approvals WHERE plan_id=? AND by_identity=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
-            (plan_id, principal_id, now),
-        ).fetchone()
-        if existing is not None:
-            if existing["review"] != review:
-                raise Failure("conflict", "approval-exists", "this principal already holds a live approval with a different review reference")
-            return "ok", {**approval_view(existing, now, True), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"}
-        record = Approval(plan_id, plan_row["candidate_id"], principal_id, review, now, now + expires_in)
-        c.execute(
-            "INSERT OR IGNORE INTO approvals(id,plan_id,candidate_id,by_identity,review,granted_at,expires_at,revoked_at,record,identity_kind) VALUES (?,?,?,?,?,?,?,NULL,?,'trusted-principal')",
-            (record.id, plan_id, plan_row["candidate_id"], principal_id, review, now, now + expires_in, json.dumps(record.to_dict(), sort_keys=True)),
-        )
-        row = c.execute("SELECT * FROM approvals WHERE id=?", (record.id,)).fetchone()
-        if row["identity_kind"] != "trusted-principal":
-            raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
-        return "ok", {**approval_view(row, now, False), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"}
+    plan_row = load_plan(ctx.store.connection, plan_id)
+    plan_record = json.loads(plan_row["record"])
+    if plan_record.get("kind") != "approval-plan":
+        raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
+    b = load_batch(ctx.store.connection, plan_row["batch"])
+    lease = acquire(ctx, target_resource(plan_row["gate"], b, plan_row["target"]), owner or ("approval:" + secrets.token_hex(12)), seconds)
+    result = {}
+    try:
+        with ctx.store.transaction() as c:
+            ctx.store.check(c, lease)
+            current_plan = load_plan(c, plan_id)
+            if (current_plan["record"], current_plan["candidate"], current_plan["target"]) != (
+                plan_row["record"], plan_row["candidate"], plan_row["target"],
+            ):
+                raise Failure("stale", "candidate-changed", "the approval plan or candidate changed before the grant was recorded")
+            plan_record = json.loads(current_plan["record"])
+            if plan_record.get("kind") != "approval-plan":
+                raise Failure("blocked", "approval-only-required", "trusted-principal grants are accepted only for an approval-only plan")
+            if principal_id in plan_record.get("authors", []):
+                raise Failure("blocked", "self-approval", "a candidate author cannot create an eligible approval for this approval-only plan")
+            now = ctx.store.clock()
+            existing = c.execute(
+                "SELECT * FROM approvals WHERE plan_id=? AND by_identity=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>?",
+                (plan_id, principal_id, now),
+            ).fetchone()
+            if existing is not None:
+                if existing["review"] != review:
+                    raise Failure("conflict", "approval-exists", "this principal already holds a live approval with a different review reference")
+                result.update({**approval_view(existing, now, True), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+            else:
+                record = Approval(plan_id, current_plan["candidate_id"], principal_id, review, now, now + expires_in)
+                c.execute(
+                    "INSERT OR IGNORE INTO approvals(id,plan_id,candidate_id,by_identity,review,granted_at,expires_at,revoked_at,record,identity_kind) VALUES (?,?,?,?,?,?,?,NULL,?,'trusted-principal')",
+                    (record.id, plan_id, current_plan["candidate_id"], principal_id, review, now, now + expires_in, json.dumps(record.to_dict(), sort_keys=True)),
+                )
+                row = c.execute("SELECT * FROM approvals WHERE id=?", (record.id,)).fetchone()
+                if row["identity_kind"] != "trusted-principal":
+                    raise Failure("conflict", "approval-exists", "an approval with this content ID was previously recorded through the legacy label route")
+                result.update({**approval_view(row, now, False), "required": plan_record["required_approvals"], "identity_kind": "trusted-principal"})
+            ctx.store.check(c, lease)
+    except LeaseLost as exc:
+        raise Failure("stale", "lease-lost", str(exc)) from exc
+    finally:
+        release(ctx, lease, result)
+    return "ok", result
 
 
 def revoke(ctx, approval_id, owner=None, seconds=600, *, expected_ref=None, expected_head=None):
@@ -426,6 +450,15 @@ def _promote_approval_only(ctx, plan_row, owner, seconds, allow_unprotected, rel
             current_plan = tx.execute("SELECT record,candidate,target FROM plans WHERE id=?", (plan_row["id"],)).fetchone()
             if current_plan is None or current_plan["record"] != plan_row["record"] or current_plan["candidate"] != plan_row["candidate"] or current_plan["target"] != target:
                 raise Failure("stale", "candidate-changed", "the approval plan or candidate changed; nothing was written", result)
+            if gate == "release":
+                window = release_windows.active_for_authority(ctx.store, str(b["authority"]))
+                if window is not None and window["target"] == target:
+                    frozen = release_windows.frozen_inputs(ctx.store, window["id"])
+                    if frozen is not None and frozen["inputs"].get("plan", {}).get("id") == plan_row["id"]:
+                        frozen_ids = {item["approval_id"] for item in frozen["inputs"].get("approvals", [])}
+                        current_ids = {row["id"] for row in tx.execute("SELECT id FROM approvals WHERE plan_id=?", (plan_row["id"],)).fetchall()}
+                        if current_ids != frozen_ids:
+                            raise Failure("stale", "release-inputs-changed", "the approval IDs differ from the composed release's frozen set; nothing was written", result)
             intent_at = ctx.store.clock()
             selected_live = []
             for row in tx.execute(

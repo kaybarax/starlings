@@ -598,14 +598,23 @@ class AuthorityService:
         if check_head:
             if request.method == "approval.create":
                 plan = self.context.store.connection.execute("SELECT * FROM plans WHERE id=?", (args["resourceId"],)).fetchone()
+                grant = None
             else:
                 grant = self.context.store.connection.execute("SELECT plan_id,candidate_id FROM approvals WHERE id=?", (args["resourceId"],)).fetchone()
                 plan = self.context.store.connection.execute("SELECT * FROM plans WHERE id=?", (grant["plan_id"],)).fetchone() if grant else None
-            if plan is None or plan["candidate_id"] != args["candidateId"] or plan["gate"] != args["gate"] or plan["target"] != expected["expectedRef"]:
+            if (plan is None or plan["candidate_id"] != args["candidateId"]
+                    or (grant is not None and grant["candidate_id"] != args["candidateId"])
+                    or plan["gate"] != args["gate"] or plan["target"] != expected["expectedRef"]):
                 return _failure("stale_candidate")
             candidate = json.loads(plan["candidate"])
-            if candidate.get("commit") != head:
-                return _failure("stale_candidate")
+            if request.method == "approval.create":
+                if candidate.get("commit") != head:
+                    return _failure("stale_candidate")
+            else:
+                batch = batches.load_batch(self.context.store.connection, plan["batch"])
+                repository = promotion.repository_for(batch, plan["gate"])
+                if gitops.resolve(Path(repository), expected["expectedRef"]) != head:
+                    return _failure("stale_candidate")
             if request.method == "approval.create" and json.loads(plan["record"]).get("kind") != "approval-plan":
                 return _failure("policy_denied")
         return None
@@ -623,7 +632,7 @@ class AuthorityService:
             if request.method == "approval.create":
                 status, result = promotion.approve_principal(
                     self.context, args["resourceId"], self.authority_context.principal_id,
-                    args.get("expiresIn", 86400), args.get("reviewRef"),
+                    args.get("expiresIn", 86400), args.get("reviewRef"), owner=operation.operation_id,
                 )
             else:
                 status, result = promotion.revoke(

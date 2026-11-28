@@ -130,8 +130,10 @@ class PromotionCase(tv.VerifierCase):
             target_before = gitops.resolve(f.authority, plan["target"])
             promotion.approve_principal(ctx, plan["plan_id"], "reviewer-expired", 60, "expired-review")
             clock.advance(61)
-            promotion.approve(ctx, plan["plan_id"], "reviewer-label", 86400, "legacy-label")
-            promotion.approve_principal(ctx, plan["plan_id"], "worker-task-one", 86400, "self-review")
+            with self.assertRaisesRegex(batches.Failure, "legacy labels are not identity proof"):
+                promotion.approve(ctx, plan["plan_id"], "reviewer-label", 86400, "legacy-label")
+            with self.assertRaisesRegex(batches.Failure, "candidate author cannot create"):
+                promotion.approve_principal(ctx, plan["plan_id"], "worker-task-one", 86400, "self-review")
             with self.assertRaisesRegex(batches.Failure, "independent recorded approval"):
                 promotion.promote(ctx, plan["plan_id"], None)
             self.assertEqual(gitops.resolve(f.authority, plan["target"]), target_before)
