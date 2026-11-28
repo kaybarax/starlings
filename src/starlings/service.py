@@ -848,6 +848,12 @@ class AuthorityService:
                     or local_head != candidate.get("base")
                     or gitops.ref_value(self.authority, window["target"]) != candidate.get("base")):
                 return None
+            try:
+                provenance.assert_unparked(
+                    self.context.store, str(self.authority), window["target"],
+                )
+            except provenance.ProvenanceError:
+                return None
             branch = window["target"].removeprefix("refs/heads/")
             if policy["authority"]["mode"] == "mirror":
                 if (inputs.get("mode") != "publish"
