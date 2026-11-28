@@ -1,5 +1,7 @@
 import re
 import tomllib
+from dataclasses import dataclass
+from collections.abc import Mapping
 
 PRESETS = ("release-only", "combined-lanes-release", "each-lane-release", "every-task-lane-release")
 
@@ -15,6 +17,15 @@ WORKFLOW = re.compile(r"\.github/workflows/[a-zA-Z0-9][a-zA-Z0-9._-]*\.(yml|yaml
 
 class PolicyError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class ManagedTopology:
+    """Explicit, versioned selector for a managed authority topology."""
+
+    schema: int
+    topology: str
+    target: str
 
 
 def require(condition, path, message):
@@ -34,6 +45,48 @@ def text(value, path):
 
 def choice(value, path, choices):
     require(type(value) is str and value in choices, path, f"expected one of {', '.join(choices)}")
+
+
+def valid_branch_name(value):
+    return (
+        type(value) is str
+        and bool(value.strip())
+        and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+        and not value.startswith(("-", "/", "."))
+        and not value.endswith(("/", "."))
+        and not any(x in value for x in ("..", "@{", "//"))
+        and not re.search(r"[\s~^:?*\[\\]", value)
+        and all(not x.endswith(".lock") and not x.startswith(".") for x in value.split("/"))
+        and value != "@"
+    )
+
+
+def managed_topology(policy: Mapping) -> ManagedTopology | None:
+    """Return the validated managed selector, or None for legacy policy bytes.
+
+    Callers must not infer a topology from branch names or remote layout. The
+    helper deliberately does not treat malformed selectors as legacy policy.
+    """
+    require(isinstance(policy, Mapping), "policy", "expected a table")
+    if "managed" not in policy:
+        return None
+    require(type(policy.get("schema")) is int and policy["schema"] == 2, "managed", "the [managed] selector requires policy schema 2")
+    managed = policy["managed"]
+    table(managed, "managed", ("schema", "topology", "target"))
+    require(type(managed["schema"]) is int and managed["schema"] == 1, "managed.schema", "only integer managed schema version 1 is supported")
+    choice(managed["topology"], "managed.topology", ("trunk-only",))
+    require(valid_branch_name(managed["target"]), "managed.target", "expected a valid Git branch name, for example main")
+    require("staging" not in policy and "release" not in policy, "managed", "trunk-only policy must omit staging and release")
+    return ManagedTopology(managed["schema"], managed["topology"], managed["target"])
+
+
+def effective_targets(policy: Mapping) -> tuple[str, ...]:
+    """Return the configured physical targets without aliasing or deduplication."""
+    managed = managed_topology(policy)
+    if managed is not None:
+        return (managed.target,)
+    require(isinstance(policy, Mapping), "policy", "expected a table")
+    return (policy["release"], policy["staging"])
 
 
 def strings(value, path, nonempty=True):
@@ -64,8 +117,13 @@ def validate_port_binding(data):
 
 
 def validate(data):
-    table(data, "policy", ("schema", "project", "staging", "release", "fully_verified_release", "authority", "gates", "checks", "limits"), ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port", "retry"))
+    is_managed = type(data) is dict and "managed" in data
+    required = ("schema", "project", "fully_verified_release", "authority", "gates", "checks", "limits")
+    if not is_managed:
+        required += ("staging", "release")
+    table(data, "policy", required, ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port", "retry", "managed"))
     require(type(data["schema"]) is int and data["schema"] in (1, 2), "schema", "only integer schema versions 1 and 2 are supported")
+    managed = managed_topology(data)
     require(data["schema"] != 1 or "port" not in data, "port", "the [port] binding requires policy schema 2")
     if "port" in data:
         validate_port_binding(data)
@@ -84,11 +142,12 @@ def validate(data):
         from . import __version__
         need, have = version_tuple(wanted[2:]), version_tuple(__version__)
         require(have >= need, "requires_starlings", f"this policy needs starlings {wanted}, but starlings {__version__} is installed; upgrade starlings")
-    for key in ("staging", "release"):
-        value = data[key]
-        text(value, key)
-        require(not value.startswith(("-", "/", ".")) and not value.endswith(("/", ".")) and not any(x in value for x in ("..", "@{", "//")) and not re.search(r"[\s~^:?*\[\\]", value) and all(not x.endswith(".lock") and not x.startswith(".") for x in value.split("/")) and value != "@", key, "expected a valid Git branch name, for example dev or main")
-    require(data["staging"] != data["release"], "release", "must differ from staging")
+    if managed is None:
+        for key in ("staging", "release"):
+            value = data[key]
+            text(value, key)
+            require(valid_branch_name(value), key, "expected a valid Git branch name, for example dev or main")
+        require(data["staging"] != data["release"], "release", "must differ from staging")
     require(type(data["fully_verified_release"]) is bool, "fully_verified_release", "expected a boolean")
     table(data["authority"], "authority", ("mode",), ("upstream", "publish_staging"))
     choice(data["authority"]["mode"], "authority.mode", ("local-bare", "mirror"))
@@ -245,8 +304,9 @@ def render(data):
     validate(data)
     def value(item):
         return json.dumps(item, ensure_ascii=False).replace("\x7f", "\\u007f")
-    lines = [f"{key} = {value(data[key])}" for key in ("schema", "project", "staging", "release", "fully_verified_release", "requires_starlings") if key in data]
-    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port", "retry") if section in data), ("limits", data["limits"])]:
+    branches = () if "managed" in data else ("staging", "release")
+    lines = [f"{key} = {value(data[key])}" for key in ("schema", "project", *branches, "fully_verified_release", "requires_starlings") if key in data]
+    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port", "retry", "managed") if section in data), ("limits", data["limits"])]:
         lines.extend(["", f"[{section}]"])
         lines.extend(f"{key} = {value(item)}" for key, item in entries.items())
     return "\n".join(lines) + "\n"
