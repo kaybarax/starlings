@@ -369,9 +369,15 @@ class AuthorityService:
             _, denial = self._authorize("recovery.reconcile")
             if denial:
                 return Response(False, error=denial)
-            from . import service_recovery
             try:
-                return service_recovery.fence(self, request)
+                from . import service_inspection
+                with service_inspection.read_snapshot(self.context.store):
+                    if (type(request.arguments) is dict
+                            and request.arguments.get("resourceType") == "release-window"):
+                        from . import service_recovery_window_read
+                        return service_recovery_window_read.fence(self, request)
+                    from . import service_recovery
+                    return service_recovery.fence(self, request)
             except Exception:
                 return _failure("parked_conflict")
         if request.method == "promotion.fence.get":

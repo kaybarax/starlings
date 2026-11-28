@@ -260,6 +260,7 @@ def _command_key(command):
         "plan": "quality.plan", "run": "quality.run", "cancel": "quality.cancel",
         "check": "receipt.check", "promote": "promotion.promote",
         "recover": "recovery.reconcile", "release": "release.execute",
+        "recovery.window.reconcile": "recovery.reconcile",
     }
     return aliases.get(command, command)
 
@@ -285,6 +286,7 @@ def _registered_legacy_authority(connection):
 
 def _resource_authority_row(connection, command, resource_id, *, scoped_authority=None):
     """Resolve only closed public selectors to their stored authority."""
+    selector = command
     command = _command_key(command)
     if command in _AUTHORITY_SCOPED_COMMANDS:
         if scoped_authority is not None:
@@ -296,7 +298,11 @@ def _resource_authority_row(connection, command, resource_id, *, scoped_authorit
         _fail("the requested resource is not registered in this local authority")
 
     row = None
-    if command in {"quality.plan", "candidate.stage", "release.enqueue", "recovery.reconcile", "recovery.resolve"}:
+    if selector == "recovery.window.reconcile":
+        row = connection.execute(
+            "SELECT authority FROM release_windows WHERE id = ?", (resource_id,),
+        ).fetchone()
+    elif command in {"quality.plan", "candidate.stage", "release.enqueue", "recovery.reconcile", "recovery.resolve"}:
         row = connection.execute("SELECT authority FROM batches WHERE name=?", (resource_id,)).fetchone()
     elif command in {"quality.run", "approval.create", "promotion.promote"}:
         row = connection.execute(
@@ -443,7 +449,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
                 if command_key in _AUTHORITY_SCOPED_COMMANDS:
                     actual_authority = startup.authority or _registered_legacy_authority(connection)
                 else:
-                    actual_authority = _resource_authority_row(connection, command_key, resource_id)
+                    actual_authority = _resource_authority_row(connection, command, resource_id)
                     if startup.authority is not None and startup.authority != actual_authority:
                         _fail("startup authority does not match the authority bound to this stored resource")
                 _match_optional_cli_authority(
@@ -475,7 +481,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
             with _readonly_connection(database) as connection:
                 actual_authority = _registered_legacy_authority(connection)
     else:
-        actual_authority = _readonly_resource_authority(database, command_key, resource_id)
+        actual_authority = _readonly_resource_authority(database, command, resource_id)
         if configured_authority is not None and configured_authority != actual_authority:
             _fail("startup authority does not match the authority bound to this stored resource")
     _match_optional_cli_authority(args, actual_authority, allow_missing=first_use)
@@ -484,7 +490,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
             if command_key in _AUTHORITY_SCOPED_COMMANDS:
                 context_authority = configured_authority or _registered_legacy_authority(context.store.connection)
             else:
-                context_authority = _resource_authority(context, command_key, resource_id)
+                context_authority = _resource_authority(context, command, resource_id)
             if context_authority != actual_authority:
                 _fail("startup authority does not match the authority bound to this stored resource")
             if command_key in _ROLE_FREE_EVALUATIONS:
@@ -493,12 +499,12 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
                 startup = replace(startup, roles=frozenset())
             elif startup.mode.source == "legacy_compat_default":
                 startup = activate_legacy_owner_bridge(
-                    state_dir=state_dir, command=command_key, resource_id=resource_id,
+                    state_dir=state_dir, command=command, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                 )
             elif startup.configuration_schema == 2:
                 startup = activate_configured_role_snapshot(
-                    state_dir=state_dir, command=command_key, resource_id=resource_id,
+                    state_dir=state_dir, command=command, resource_id=resource_id,
                     expected_authority=actual_authority, store=context.store,
                     expected_bundle=startup,
                 )

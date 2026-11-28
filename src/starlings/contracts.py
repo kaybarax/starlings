@@ -105,6 +105,22 @@ class ProvenanceFenceQuery:
         return result
 
 
+@dataclass(frozen=True)
+class RecoveryWindowFenceQuery:
+    """Closed recovery selector for one exact release window."""
+
+    window_id: str
+
+    def __post_init__(self):
+        nonempty(self.window_id, "window_id")
+
+    def method(self):
+        return "recovery.fence.get"
+
+    def to_arguments(self):
+        return {"resourceType": "release-window", "windowId": self.window_id}
+
+
 def reference(value, kind):
     if type(value) is not str or not value.startswith(kind + ":"):
         raise ValueError(f"expected a {kind} content ID")

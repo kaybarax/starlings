@@ -9,7 +9,8 @@ import subprocess
 import shutil
 
 from fixtures import Fixture, policy_text
-from starlings import batches, gitops, promotion, runner, service_recovery, verifier
+from starlings import audit, batches, gitops, promotion, release_windows, runner, service_recovery, verifier
+from starlings.contracts import RecoveryWindowFenceQuery
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from test_promotion import PromotionCase, gated_policy
 import test_verifier as tv
@@ -65,6 +66,62 @@ class ServiceRecoveryFenceTests(unittest.TestCase):
             "resourceType": "release-window", "windowId": "window1",
         })
         self.assertFalse(service_recovery.validate(self.service, window_shape).ok)
+
+    def test_exact_window_fence_is_snapshot_bound_and_refuses_live_or_foreign_windows(self):
+        target = "refs/heads/dev"
+        operation_id = "window-fence-owner"
+        with audit.scope(self.context.store, method="release.execute", operation_id=operation_id,
+                         correlation_id="corr-window-fence"):
+            window = release_windows.begin(
+                self.context.store, str(self.fixture.authority), target,
+                operation_id=operation_id, correlation_id="corr-window-fence",
+                request_digest="e" * 64,
+                protected_targets=(f"target:{self.fixture.authority}:{target}",),
+            )
+        query = RecoveryWindowFenceQuery(window["id"])
+        request = Request(query.method(), query.to_arguments())
+        live = self.service.call(request)
+        self.assertFalse(live.ok)
+        self.assertEqual(live.error.code, "parked_conflict")
+
+        self.context.store.connection.execute(
+            "UPDATE leases SET expires=0 WHERE resource=?", ("release-window:" + window["id"],),
+        )
+        before_audit = self.context.store.connection.execute(
+            "SELECT COUNT(*) FROM audit_events",
+        ).fetchone()[0]
+        observed = self.service.call(request)
+        self.assertTrue(observed.ok, observed.error)
+        self.assertEqual(set(observed.data), {
+            "windowId", "requestDigest", "inputDigest", "resourceVersion", "targetRef", "observedObjectId",
+        })
+        self.assertEqual(observed.data["windowId"], window["id"])
+        self.assertEqual(observed.data["requestDigest"], "e" * 64)
+        self.assertIsNone(observed.data["inputDigest"])
+        self.assertEqual(observed.data["resourceVersion"], 1)
+        self.assertEqual(observed.data["targetRef"], target)
+        self.assertEqual(observed.data["observedObjectId"], self.fixture.head("dev"))
+        self.assertEqual(self.context.store.connection.execute(
+            "SELECT COUNT(*) FROM audit_events",
+        ).fetchone()[0], before_audit)
+
+        missing = self.service.call(Request(
+            "recovery.fence.get", {"resourceType": "release-window", "windowId": "window-missing"},
+        ))
+        self.assertFalse(missing.ok)
+        foreign_operation = "window-fence-foreign"
+        with audit.scope(self.context.store, method="release.execute", operation_id=foreign_operation,
+                         correlation_id="corr-window-fence-foreign"):
+            foreign = release_windows.begin(
+                self.context.store, str(self.fixture.root / "foreign-authority.git"), target,
+                operation_id=foreign_operation, correlation_id="corr-window-fence-foreign",
+                request_digest="f" * 64,
+                protected_targets=(f"target:{self.fixture.root / 'foreign-authority.git'}:{target}",),
+            )
+        other_authority = self.service.call(Request(
+            "recovery.fence.get", {"resourceType": "release-window", "windowId": foreign["id"]},
+        ))
+        self.assertFalse(other_authority.ok)
 
     def test_rejects_booleans_as_lease_seconds_and_malformed_record_ids(self):
         invalid_seconds = self.request(seconds=True)

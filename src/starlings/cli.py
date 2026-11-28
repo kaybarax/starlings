@@ -15,7 +15,7 @@ import threading
 from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
-from . import cli_client, cli_governance, cli_release
+from . import cli_client, cli_governance, cli_queue_window, cli_release
 from . import cli_inspection
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -90,10 +90,17 @@ def parser():
     diagnose_cmd.add_argument("--receipt", required=True, help="failed receipt ID issued for the batch's release plan")
     diagnose_cmd.add_argument("--plan", help="release plan ID the receipt must belong to")
     diagnose_cmd.add_argument("--checks", type=lambda value: value.split(","), help="comma-separated plan check IDs to diagnose (default: every check that failed)")
+    enqueue = commands.add_parser("enqueue", help="queue an owned task assignment for an active release window")
+    enqueue.add_argument("batch")
+    enqueue.add_argument("--lane", required=True)
+    enqueue.add_argument("--assignment", required=True)
     recover = commands.add_parser("recover", help="reconcile journalled promotions, include intents and lost runs for a batch")
-    recover.add_argument("batch")
-    recover.add_argument("--resolve", help="ambiguous promotion ID to resolve")
+    recover.add_argument("batch", nargs="?")
+    recovery_kind = recover.add_mutually_exclusive_group()
+    recovery_kind.add_argument("--resolve", help="ambiguous promotion ID to resolve")
+    recovery_kind.add_argument("--window", help="exact abandoned release-window ID to reconcile")
     recover.add_argument("--as", dest="outcome", choices=("landed", "not-applied"), help="operator resolution for --resolve")
+    recover.add_argument("--evidence-ref", help="evidence reference required with --window")
     example = commands.add_parser("examples", help="generate deterministic example projects").add_subparsers(dest="action", required=True, parser_class=Parser)
     example_init = example.add_parser("init", help="write a small pure-Python project with unittest checks and starlings.toml; never overwrites")
     example_init.add_argument("target", type=Path, help="directory to create; must be absent or empty")
@@ -169,12 +176,14 @@ def parser():
     inspect_window.add_argument("--target", help="limit --active to this exact fully qualified target ref")
     for command in (stage, promote, release_cmd):
         command.add_argument("--allow-unprotected", action="store_true", help="proceed even when a recorded hook-protected authority is missing or has a modified enforcement hook")
-    for command in (assemble, resolve, freeze, stage, revoke, promote, recover, policy, diagnose_cmd, protect, sync, publish, discard, release_cmd):
+    for command in (assemble, resolve, freeze, stage, revoke, promote, policy, diagnose_cmd, protect, sync, publish, discard, release_cmd):
         command.add_argument("--owner", help="lease owner label (default host:pid)")
         command.add_argument("--lease-seconds", type=int, default=600)
-    for command in (prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, policy, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, check_intent, sync, publish, discard, release_cmd):
+    recover.add_argument("--owner", help="lease owner label (batch recovery only)")
+    recover.add_argument("--lease-seconds", type=int, help="lease duration in seconds (batch recovery only; default 600)")
+    for command in (prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, policy, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, enqueue, diagnose_cmd, protect, check_intent, sync, publish, discard, release_cmd):
         command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR; default: ~/.local/state/starlings/projects/<project> for the starlings.toml in --directory)")
-    for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
+    for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, enqueue, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
         command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
     return result
 
@@ -252,7 +261,8 @@ def _batch_command(ctx, args):
         if args.command == "promote":
             return promotion.promote(ctx, args.plan_id, args.receipt, args.owner, args.lease_seconds, args.allow_unprotected)
         if args.command == "recover":
-            return promotion.recover(ctx, args.batch, args.resolve, args.outcome, args.owner, args.lease_seconds)
+            return promotion.recover(ctx, args.batch, args.resolve, args.outcome, args.owner,
+                                     600 if args.lease_seconds is None else args.lease_seconds)
         if args.command == "diagnose":
             return diagnose.diagnose(ctx, args.batch, args.gate, args.receipt, args.plan, args.checks, args.owner, args.lease_seconds)
         if args.command == "authority" and args.action == "sync":
@@ -332,8 +342,25 @@ def perform(args, json_output=False):
     if args.command == "release":
         return cli_release.perform(args)
     if args.command in ("promote", "recover"):
+        if args.command == "recover" and args.window is not None:
+            if args.batch is not None or args.resolve is not None or args.outcome is not None:
+                raise UsageError("recover --window cannot be combined with a batch, --resolve or --as")
+            if not args.evidence_ref:
+                raise UsageError("recover --window requires --evidence-ref")
+            if args.owner is not None or args.lease_seconds is not None:
+                raise UsageError("recover --window does not accept batch lease options")
+            return cli_queue_window.recover_window(args)
+        if args.command == "recover":
+            if args.batch is None:
+                raise UsageError("recover requires BATCH unless --window is selected")
+            if args.evidence_ref is not None:
+                raise UsageError("--evidence-ref is supported only with --window")
+            if args.lease_seconds is None:
+                args.lease_seconds = 600
         from . import cli_promotion_recovery
         return cli_promotion_recovery.perform(args)
+    if args.command == "enqueue":
+        return cli_queue_window.enqueue(args)
     if args.command == "inspect":
         return cli_inspection.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):
