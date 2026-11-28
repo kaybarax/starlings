@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
+from starlings import audit
+from starlings.audit import AuditFailure
 from starlings.operations import IdempotencyConflict, OperationManager
 from starlings.service import (
     AuthorityContext,
@@ -128,6 +130,9 @@ class OperationTests(unittest.TestCase):
         self.context.close()
         connection = sqlite3.connect(database)
         connection.execute("DROP INDEX operations_idempotency_key_unique")
+        connection.execute("DROP TRIGGER audit_events_no_update")
+        connection.execute("DROP TRIGGER audit_events_no_delete")
+        connection.execute("DROP TABLE audit_events")
         connection.execute("ALTER TABLE operations DROP COLUMN idempotency_key")
         connection.execute("UPDATE schema_version SET version = 8")
         connection.execute("DELETE FROM schema_migrations")
@@ -145,6 +150,16 @@ class OperationTests(unittest.TestCase):
         self.assertTrue(completed.ok, completed.error)
         self.assertEqual(completed.operation_handle["state"], "succeeded")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+        audit_rows = self.context.store.connection.execute(
+            "SELECT event, record FROM audit_events WHERE operation_id = ? ORDER BY rowid", (operation_id,)
+        ).fetchall()
+        dispatch = next(json.loads(row["record"]) for row in audit_rows if row["event"] == "dispatch-intent")
+        evaluation = dispatch["authorityEvaluations"][0]
+        self.assertEqual(evaluation["requiredAuthority"], "uid-0")
+        self.assertEqual(evaluation["result"], "not_enforced_cooperative")
+        self.assertNotIn("peerUid", evaluation)
+        self.assertEqual(dispatch["expected"], self.request().expected)
+        self.assertEqual(dispatch["requestDigest"], completed.operation_handle["requestDigest"])
 
     def test_key_conflicts_for_principal_method_or_digest_do_not_disclose_handle(self):
         original = self.request()
@@ -187,6 +202,7 @@ class OperationTests(unittest.TestCase):
     def test_mode_generation_change_conflicts_without_dispatching_old_operation(self):
         request = self.request()
         accepted = self.client.accept_operation(request)
+        self.assertTrue(accepted.ok)
         new_mode = ModeConfiguration.bootstrap({
             "deploymentMode": "cooperative",
             "modeGeneration": "new-generation",
@@ -199,6 +215,21 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.error.code, "idempotency_conflict")
         self.assertIsNone(result.data)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_mode_configuration_digest_change_parks_before_owner_dispatch(self):
+        accepted = self.client.accept_operation(self.request())
+        operation_id = accepted.data["operation"]["id"]
+        changed_mode = ModeConfiguration.bootstrap({
+            "deploymentMode": "cooperative",
+            "modeGeneration": "operation-test",
+            "modeConfigurationDigest": "sha256:" + "b" * 64,
+        })
+        service = AuthorityService(self.context, AuthorityContext(changed_mode), self.fixture.authority)
+        response = InProcessClient(service).execute_operation(operation_id)
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "parked_conflict")
+        self.assertEqual(response.operation_handle["state"], "parked")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
         self.assertEqual(accepted.data["operation"]["state"], "accepted")
 
@@ -400,14 +431,14 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(failure.error.code, "parked_conflict")
         self.assertNotIn("terminal write failed", failure.error.message)
         self.assertEqual(failure.operation_handle["id"], operation_id)
-        self.assertEqual(failure.operation_handle["state"], "running")
+        self.assertEqual(failure.operation_handle["state"], "parked")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
         handle = self.client.get_operation(operation_id).data
-        self.assertEqual(handle["state"], "running")
+        self.assertEqual(handle["state"], "parked")
         self.assertTrue(handle["reconciliationRequired"])
         repeated = self.client.execute_operation(operation_id)
-        self.assertTrue(repeated.ok)
-        self.assertEqual(repeated.operation_handle["state"], "running")
+        self.assertFalse(repeated.ok)
+        self.assertEqual(repeated.operation_handle["state"], "parked")
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
 
     def test_public_operation_handle_methods_reject_malformed_ids_without_sql_binding(self):
@@ -431,6 +462,57 @@ class OperationTests(unittest.TestCase):
         self.assertNotIn("sensitive-marker", result.error.message)
         self.assertIsNone(result.operation_handle)
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+    def test_audit_failure_before_owner_prevents_operation_acceptance(self):
+        original = audit.append
+
+        def fail_intent(store, context, event, **kwargs):
+            if event == "intent":
+                raise AuditFailure("injected", context)
+            return original(store, context, event, **kwargs)
+
+        with patch.object(audit, "append", side_effect=fail_intent):
+            result = self.client.accept_operation(self.request())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "parked_conflict")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
+
+    def test_audit_failure_after_owner_effect_parks_and_never_replays(self):
+        accepted = self.client.accept_operation(self.request())
+        operation_id = accepted.data["operation"]["id"]
+        original = audit.append
+
+        def fail_outcome(store, context, event, **kwargs):
+            if event == "outcome":
+                raise AuditFailure("injected", context)
+            return original(store, context, event, **kwargs)
+
+        with patch.object(audit, "append", side_effect=fail_outcome):
+            result = self.client.execute_operation(operation_id)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "parked_conflict")
+        self.assertEqual(result.operation_handle["id"], operation_id)
+        self.assertEqual(result.operation_handle["state"], "parked")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+        retry = self.client.execute_operation(operation_id)
+        self.assertFalse(retry.ok)
+        self.assertEqual(retry.operation_handle["state"], "parked")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 1)
+
+    def test_denied_authority_attempt_is_audited_without_accepting_operation(self):
+        blocked = AuthorityContext(cooperative_context().mode, local_state_owner=False)
+        service = AuthorityService(self.context, blocked, self.fixture.authority)
+        result = InProcessClient(service).accept_operation(self.request())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error.code, "policy_denied")
+        self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+        rows = self.context.store.connection.execute("SELECT event, record FROM audit_events ORDER BY rowid").fetchall()
+        self.assertEqual([row["event"] for row in rows[-2:]], ["intent", "outcome"])
+        denied = json.loads(rows[-1]["record"])
+        self.assertEqual(denied["authorityDecision"], "denied")
+        self.assertEqual(denied["outcome"], "denied")
+        self.assertNotIn("peerUid", denied["authorityEvaluations"][0])
 
     def test_postaccept_read_failure_returns_known_reference_and_exact_retry_recovers_handle(self):
         request = self.request()

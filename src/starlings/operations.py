@@ -14,6 +14,7 @@ import math
 import secrets
 
 from .errors import ApiError, from_stored
+from . import audit
 
 
 MAX_REQUEST_BYTES = 256 * 1024
@@ -84,12 +85,13 @@ def snapshot_request(request):
 class OperationManager:
     """Persist handles and make a single compare-and-set owner dispatch."""
 
-    def __init__(self, store, authority_context, dispatcher):
+    def __init__(self, store, authority_context, dispatcher, audit_evaluator=None):
         self.store = store
         self.authority_context = authority_context
         self.dispatcher = dispatcher
+        self.audit_evaluator = audit_evaluator
 
-    def accept(self, request, validate_new=None):
+    def accept(self, request, validate_new=None, authority_evaluation=None):
         detached, digest, request_json = snapshot_request(request)
         key = detached.idempotency_key
         if type(key) is not str or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
@@ -126,6 +128,15 @@ class OperationManager:
                     "[]", now, now,
                 ),
             )
+            context_value = audit.AuditContext(
+                "corr_" + operation_id[3:], operation_id, detached.method,
+                context.principal_id, context.mode.deployment_mode,
+                context.mode.generation, context.mode.digest,
+                (authority_evaluation,) if authority_evaluation else (),
+            )
+            audit.append(self.store, context_value, "intent", connection=connection,
+                         expected=detached.expected, requestDigest=digest,
+                         authority_evaluations=[authority_evaluation] if authority_evaluation else [])
         return operation_id, None
 
     def execute(self, operation_id):
@@ -140,6 +151,39 @@ class OperationManager:
                     return None
                 if row["state"] != "accepted":
                     return self._resource(row)
+                accepted_record = connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'intent' ORDER BY created LIMIT 1",
+                    (operation_id,),
+                ).fetchone()
+                evaluations = tuple(json.loads(accepted_record["record"]).get("authorityEvaluations", [])) if accepted_record else ()
+                accepted_event = json.loads(accepted_record["record"]) if accepted_record else None
+                if accepted_event and accepted_event.get("modeConfigurationDigest") != self.authority_context.mode.digest:
+                    now = self.store.clock()
+                    progress = json.loads(row["progress_json"])
+                    progress.append({"phase": "reconciliation-required", "reason": "mode_configuration_changed", "at": now})
+                    connection.execute(
+                        "UPDATE operations SET state = 'parked', phase = 'reconciliation-required', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'accepted'",
+                        (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
+                    )
+                    context_value = audit.AuditContext(
+                        "corr_" + operation_id[3:], operation_id, row["method"],
+                        row["principal_id"], row["service_mode"], row["mode_generation"],
+                        accepted_event.get("modeConfigurationDigest"), evaluations,
+                    )
+                    audit.append(self.store, context_value, "outcome", connection=connection, outcome="reconciliation-required")
+                    return self._resource(connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
+                if not evaluations:
+                    if self.audit_evaluator is None:
+                        raise audit.AuditFailure("legacy protected operation has no trusted audit evaluator")
+                    evaluation = self.audit_evaluator(row["method"])
+                    if evaluation is None:
+                        raise audit.AuditFailure("legacy protected operation cannot be evaluated")
+                    evaluations = (evaluation,)
+                context_value = audit.AuditContext(
+                    "corr_" + operation_id[3:], operation_id, row["method"],
+                    row["principal_id"], row["service_mode"], row["mode_generation"],
+                    self.authority_context.mode.digest, evaluations,
+                )
                 now = self.store.clock()
                 progress = json.loads(row["progress_json"])
                 progress.append({"phase": "running", "at": now})
@@ -151,34 +195,41 @@ class OperationManager:
                     current = connection.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
                     return self._resource(current) if current is not None else None
                 request_value = json.loads(row["request_json"])
+                audit.append(self.store, context_value, "dispatch-intent", connection=connection,
+                             expected=request_value["expected"], requestDigest=row["request_digest"])
         # The running CAS is committed before crossing the owner boundary. If
         # the process stops here, get() reports the uncertainty and never replays.
         try:
             from .service import Request
 
-            response = self.dispatcher(Request(
-                request_value["method"], request_value["arguments"], request_value["expected"],
-                row["idempotency_key"],
-            ))
-            outcome = self._response_value(response)
+            with audit.operation_scope(self.store, context_value):
+                response = self.dispatcher(Request(
+                    request_value["method"], request_value["arguments"], request_value["expected"],
+                    row["idempotency_key"],
+                ))
+                outcome = self._response_value(response)
         except Exception:
-            return self._park(operation_id, "owner_outcome_uncertain")
+            return self._park(operation_id, "owner_outcome_uncertain", context_value)
         try:
             outcome, encoded = _canonical(outcome, MAX_TERMINAL_BYTES)
         except InvalidOperation:
-            return self._park(operation_id, "owner_result_unserializable")
+            return self._park(operation_id, "owner_result_unserializable", context_value)
         state = "succeeded" if outcome.get("ok") is True else "failed"
         evidence_refs = self._evidence_refs(outcome)
         now = self.store.clock()
-        with self.store.transaction() as connection:
-            row = connection.execute("SELECT progress_json FROM operations WHERE id = ? AND state = 'running'", (operation_id,)).fetchone()
-            if row is not None:
-                progress = json.loads(row["progress_json"])
-                progress.append({"phase": state, "at": now})
-                connection.execute(
-                    "UPDATE operations SET state = ?, phase = ?, progress_json = ?, terminal_json = ?, evidence_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'running'",
-                    (state, state, json.dumps(progress[-32:], separators=(",", ":")), encoded.decode("ascii"), json.dumps(evidence_refs, separators=(",", ":")), now, operation_id),
-                )
+        try:
+            with self.store.transaction() as connection:
+                row = connection.execute("SELECT progress_json FROM operations WHERE id = ? AND state = 'running'", (operation_id,)).fetchone()
+                if row is not None:
+                    audit.append(self.store, context_value, "outcome", connection=connection, outcome=state)
+                    progress = json.loads(row["progress_json"])
+                    progress.append({"phase": state, "at": now})
+                    connection.execute(
+                        "UPDATE operations SET state = ?, phase = ?, progress_json = ?, terminal_json = ?, evidence_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'running'",
+                        (state, state, json.dumps(progress[-32:], separators=(",", ":")), encoded.decode("ascii"), json.dumps(evidence_refs, separators=(",", ":")), now, operation_id),
+                    )
+        except Exception:
+            return self._park(operation_id, "audit_outcome_unavailable", context_value)
         return self.get(operation_id)
 
     @staticmethod
@@ -225,7 +276,7 @@ class OperationManager:
             and row["mode_generation"] == context.mode.generation
         )
 
-    def _park(self, operation_id, reason):
+    def _park(self, operation_id, reason, audit_context=None):
         now = self.store.clock()
         with self.store.transaction() as connection:
             row = connection.execute(
@@ -239,6 +290,11 @@ class OperationManager:
                     "UPDATE operations SET state = 'parked', phase = 'reconciliation-required', progress_json = ?, updated = ?, version = version + 1 WHERE id = ? AND state = 'running'",
                     (json.dumps(progress[-32:], separators=(",", ":")), now, operation_id),
                 )
+        if audit_context is not None:
+            try:
+                audit.append(self.store, audit_context, "outcome", outcome="reconciliation-required")
+            except audit.AuditFailure:
+                pass
         return self.get(operation_id)
 
     @staticmethod

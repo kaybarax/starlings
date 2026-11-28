@@ -2,6 +2,8 @@ import os
 import re
 import subprocess
 
+from . import audit
+
 MINIMUM = (2, 38)
 NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 CONFIG = NO_HOOKS + ("-c", "commit.gpgSign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always")
@@ -26,7 +28,22 @@ def environment(date=None, identity=None):
 
 def git(repository, *args, ok=(0,), date=None, text=True, input=None, hooks=False, identity=None):
     argv = ["git", *(CONFIG if not hooks else CONFIG[len(NO_HOOKS):]), *(("-C", str(repository)) if repository is not None else ()), *args]
+    command = args[0] if args else "other"
+    mutating = command in {"update-ref", "fetch", "push", "worktree", "init", "commit-tree", "pack-refs", "gc", "prune"}
+    refs = {value for value in args if type(value) is str and re.fullmatch(r"refs/[A-Za-z0-9._/-]+", value)}
+    for value in args:
+        if type(value) is str and value.startswith("+") and ":" in value:
+            target = value.rsplit(":", 1)[-1]
+            if re.fullmatch(r"refs/[A-Za-z0-9._/-]+", target):
+                refs.add(target)
+    digest = next((value for value in args if type(value) is str and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value)), None)
+    if mutating and audit.current() is not None:
+        audit.record_git(operation=command, refs=sorted(refs), digest=digest, status=None)
     result = subprocess.run(argv, capture_output=True, text=text, env=environment(date, identity), input=input, stdin=subprocess.DEVNULL if input is None else None, check=False)
+    # Record command category and validated refs only; argv can contain paths,
+    # remotes, user data, or credentials and is never copied into audit data.
+    if audit.current() is not None:
+        audit.record_git(operation=args[0] if args else "git", refs=sorted(refs), digest=digest, status=result.returncode)
     if result.returncode not in ok:
         raise GitError(list(args), result.returncode, result.stderr if text else result.stderr.decode("utf-8", "replace"))
     return result

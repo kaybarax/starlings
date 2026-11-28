@@ -19,7 +19,7 @@ import re
 import secrets
 import subprocess
 
-from . import gitops
+from . import audit, gitops
 from .batches import Failure, default_owner, invalid
 from .policy import PolicyError, parse
 from .store import LeaseHeld, LeaseLost
@@ -42,7 +42,21 @@ def environment():
 
 
 def run(repository, *args):
-    return subprocess.run(["git", *CONFIG, "-C", str(repository), *args], capture_output=True, text=True, env=environment(), stdin=subprocess.DEVNULL, check=False)
+    command = args[0] if args else "other"
+    refs = {value for value in args if type(value) is str and re.fullmatch(r"refs/[A-Za-z0-9._/-]+", value)}
+    for value in args:
+        if type(value) is str and value.startswith("+") and ":" in value:
+            target = value.rsplit(":", 1)[-1]
+            if re.fullmatch(r"refs/[A-Za-z0-9._/-]+", target):
+                refs.add(target)
+    refs = sorted(refs)
+    if command in {"push", "fetch"} and audit.current() is not None:
+        audit.record_git(operation=command, refs=refs, status=None)
+    result = subprocess.run(["git", *CONFIG, "-C", str(repository), *args], capture_output=True, text=True, env=environment(), stdin=subprocess.DEVNULL, check=False)
+    if audit.current() is not None:
+        # Remote URLs and raw arguments are deliberately excluded.
+        audit.record_git(operation=command, refs=refs, status=result.returncode)
+    return result
 
 
 def git(repository, *args):

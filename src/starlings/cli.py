@@ -1,5 +1,6 @@
 import argparse
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -12,7 +13,7 @@ import tempfile
 import threading
 
 from . import __version__
-from . import batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
+from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
@@ -188,6 +189,21 @@ def batch_command(args):
                 if not parent.exists():
                     parent.mkdir(mode=0o700)
     with batches.Context(state_dir, args.directory, create=create) as ctx:
+        expected = {}
+        for name in ("receipt", "receipt_id", "plan_id", "run_id", "batch", "task", "lane", "authority"):
+            value = getattr(args, name, None)
+            if name == "authority" and type(value) is Path:
+                expected["authorityDigest"] = hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+            elif type(value) is str and value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+                expected[name] = value
+        method = args.command + ("." + args.action if getattr(args, "action", None) else "")
+        with audit.scope(ctx.store, method=method, expected=expected) as audit_context:
+            result = _batch_command(ctx, args)
+            audit.set_outcome(audit_context, "returned:" + result[0] if isinstance(result, tuple) and result else "returned:ok")
+            return result
+
+
+def _batch_command(ctx, args):
         if args.command == "policy":
             for name in ("authority", "commit", "review"):
                 if getattr(args, name) is None:
@@ -402,6 +418,13 @@ def main(argv=None):
         if exc.data is not None:
             error["data"] = exc.data
         return emit(None, json_output, batches.EXIT[exc.status], error, exc.status)
+    except audit.AuditFailure as exc:
+        details = {"code": "parked_conflict", "message": "audit persistence failed; operation may require reconciliation"}
+        if exc.operation_id:
+            details["operationHandle"] = {"id": exc.operation_id, "state": "parked", "reconciliationRequired": True}
+        if exc.correlation_id:
+            details["correlationId"] = exc.correlation_id
+        return emit(None, json_output, batches.EXIT["conflict"], details, "conflict")
     except GitError as exc:
         return emit(None, json_output, batches.EXIT["failed"], {"code": "git", "message": str(exc)}, "failed")
     except sqlite3.Error as exc:

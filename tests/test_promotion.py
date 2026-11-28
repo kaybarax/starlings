@@ -599,9 +599,9 @@ class MigrationTests(unittest.TestCase):
         fixture.state.mkdir(mode=0o700)
         path = fixture.state / "starlings.db"
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
-        added = ("run_processes", "task_candidates", "approvals", "promotions", "include_intents", "authorities", "diagnostic_runs", "authority_journal")
+        added = ("run_processes", "task_candidates", "approvals", "promotions", "include_intents", "authorities", "diagnostic_runs", "authority_journal", "operations", "audit_events")
         verifier_tables = ("trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts")
-        statements = [item.replace("'parked', 'pending', 'included'", "'parked', 'included'") for item in store.SCHEMA.split(";") if item.strip() and not any(f"EXISTS {name}(" in item for name in added)]
+        statements = [item.replace("'parked', 'pending', 'included'", "'parked', 'included'") for item in store._schema_statements(store.SCHEMA) if item.strip() and not item.lstrip().upper().startswith("CREATE TRIGGER") and not any(f"EXISTS {name}(" in item for name in added)]
         if version == 1:
             statements = [item for item in statements if not any(f"EXISTS {name}(" in item for name in verifier_tables)]
         connection = sqlite3.connect(path)
