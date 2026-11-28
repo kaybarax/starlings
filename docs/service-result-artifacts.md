@@ -45,11 +45,19 @@ and digest shard must be owned by the current service user and private to that
 user. Blob and cursor-key files must be private regular files owned by that
 user with one hard link. The helper checks metadata on opened descriptors and
 managed parent directories before and after reads. Reads never chmod, chown, or
-repair existing state. Managed directories and files are opened without
-following symlinks.
+repair existing state. Traversal starts at the filesystem root and opens each
+directory component relative to its parent descriptor without following
+symlinks. On macOS the conventional leading `/tmp` and `/var` spellings are
+mapped to `/private/tmp` and `/private/var` before traversal. No other configured
+path component is resolved through an alias. The private owner and mode checks
+apply starting with the directory that contains the state database.
 
 The cursor key is created only by a producer, stored separately from receipt
-signing material with owner-only permissions, and never created by a read.
+signing material with mode `0600`, and never created by a read. Producers
+publish complete files with atomic exclusive rename on macOS and Linux.
+Concurrent producers validate and reuse the existing key or verified digest.
+An existing destination is never replaced and the published file has one link
+throughout publication. Unsupported filesystems fail closed.
 Artifacts are retained indefinitely: there is no safe deletion rule until
 operation-reference retention and garbage collection are specified. Producers
 may therefore consume additional local disk over time; the per-artifact bound

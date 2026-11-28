@@ -8,13 +8,15 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fixtures import Fixture
-from starlings import batches, signer, verifier
+from starlings import batches, service_artifacts, signer, verifier
 from starlings.policy import preset, render
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from starlings.operations import MAX_TERMINAL_BYTES
@@ -273,6 +275,133 @@ class ServiceArtifactTests(unittest.TestCase):
             key = root / ".cursor-key"
             self.assertEqual(key.stat().st_size, 32)
             self.assertEqual(key.stat().st_mode & 0o077, 0)
+
+    def test_external_key_alias_that_disappears_after_observation_still_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "state.artifacts"
+            ArtifactStore(root, create=True)
+            alias = root.parent / "external-key-link"
+            os.link(root / ".cursor-key", alias)
+
+            def validate(info, *, directory):
+                try:
+                    _validate_managed_stat(info, directory=directory)
+                except ArtifactError:
+                    if not directory and info.st_nlink == 2:
+                        alias.unlink()
+                    raise
+
+            with patch.object(service_artifacts, "_validate_managed_stat", side_effect=validate):
+                with self.assertRaises(ArtifactError) as unsafe:
+                    ArtifactStore(root, create=False)
+            self.assertEqual(unsafe.exception.code, "artifact_unsafe_metadata")
+            self.assertFalse(alias.exists())
+            self.assertEqual((root / ".cursor-key").stat().st_nlink, 1)
+
+    def test_second_producer_can_reuse_files_immediately_after_publication(self):
+        for observe_key in (True, False):
+            with self.subTest(observe_key=observe_key):
+                self._assert_immediate_reuse(observe_key)
+
+    def _assert_immediate_reuse(self, observe_key):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "state.artifacts"
+            authority = "sha256:" + "9" * 64
+            observed = {}
+            exclusive_rename = service_artifacts._rename_without_replacement
+
+            def capture(store):
+                return store.capture(profile="legacy_cooperative", kind="plan.result",
+                                     resource_id="same-plan", authority_scope=authority,
+                                     payload={"value": "x" * MAX_PAGE_BYTES})
+
+            def observe(name):
+                if name == ".cursor-key":
+                    if observe_key:
+                        observed["key"] = ArtifactStore(root, create=True)
+                elif not observe_key:
+                    observed["blob"] = capture(ArtifactStore(root, create=True))
+
+            def rename(directory_fd, source, name):
+                exclusive_rename(directory_fd, source, name)
+                observe(name)
+
+            with patch.object(service_artifacts, "_rename_without_replacement", side_effect=rename):
+                store = ArtifactStore(root, create=True)
+                ref = capture(store)
+            page = store.read_page(ref, authority_scope=authority, resource_id="same-plan",
+                                   kind="plan.result", mode="cooperative")
+            if observe_key:
+                self.assertIsNotNone(page.next_cursor)
+                self.assertEqual(observed["key"].read_page(
+                    ref, authority_scope=authority, resource_id="same-plan", kind="plan.result",
+                    mode="cooperative", cursor=page.next_cursor,
+                ).offset, MAX_PAGE_BYTES)
+            else:
+                self.assertEqual(observed["blob"], ref)
+            self.assertEqual((root / ".cursor-key").stat().st_nlink, 1)
+            self.assertEqual((root / "sha256" / ref.digest[:2] / ref.digest).stat().st_nlink, 1)
+
+    def test_nonfinal_symlink_ancestors_are_rejected_for_reads_and_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            parent = base / "real" / "parent"
+            parent.mkdir(mode=0o700, parents=True)
+            (base / "alias").symlink_to(base / "real", target_is_directory=True)
+            alias = base / "alias" / "parent" / "state.artifacts"
+            root = parent / "state.artifacts"
+
+            with self.assertRaises(ArtifactError) as unsafe:
+                ArtifactStore(alias, create=True)
+            self.assertEqual(unsafe.exception.code, "artifact_unsafe_metadata")
+            self.assertFalse(root.exists())
+            ArtifactStore(root, create=True)
+            with self.assertRaises(ArtifactError) as unsafe:
+                ArtifactStore(alias, create=False)
+            self.assertEqual(unsafe.exception.code, "artifact_unsafe_metadata")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system temp aliases")
+    def test_only_fixed_macos_temp_aliases_are_normalized_at_root(self):
+        for system_alias in (Path("/tmp"), Path("/var")):
+            with self.subTest(alias=system_alias):
+                base = system_alias if system_alias == Path("/tmp") else system_alias / "tmp"
+                with tempfile.TemporaryDirectory(dir=base) as temporary:
+                    root = Path(temporary) / "state.artifacts"
+                    ArtifactStore(root, create=True)
+                    canonical_root = Path("/private") / root.relative_to("/")
+                    self.assertTrue(canonical_root.is_dir())
+                    ArtifactStore(canonical_root, create=False)
+
+    def test_incomplete_key_and_corrupt_blob_are_never_replaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "state.artifacts"
+
+            def capture():
+                return ArtifactStore(root, create=True).capture(
+                    profile="legacy_cooperative", kind="plan.result", resource_id="same-plan",
+                    authority_scope="sha256:" + "9" * 64, payload={"plan": {"schema": 5}},
+                )
+
+            ref = capture()
+            blob = root / "sha256" / ref.digest[:2] / ref.digest
+            key = root / ".cursor-key"
+            key_before = key.read_bytes()
+            blob_inode = blob.stat().st_ino
+            corrupt_blob = blob.read_bytes().replace(b'"schema":5', b'"schema":4')
+            blob.write_bytes(corrupt_blob)
+            with self.assertRaises(ArtifactError) as corrupt:
+                capture()
+            self.assertEqual(corrupt.exception.code, "artifact_corrupt")
+            self.assertEqual((blob.stat().st_ino, blob.read_bytes()), (blob_inode, corrupt_blob))
+            self.assertEqual(key.read_bytes(), key_before)
+
+            key_inode = key.stat().st_ino
+            key.write_bytes(key_before[:-1])
+            for create in (False, True):
+                with self.assertRaises(ArtifactError) as corrupt:
+                    ArtifactStore(root, create=create)
+                self.assertEqual(corrupt.exception.code, "artifact_corrupt")
+                self.assertEqual((key.stat().st_ino, key.read_bytes()), (key_inode, key_before[:-1]))
 
     def test_reference_authority_resource_digest_cursor_and_symlink_fences(self):
         with tempfile.TemporaryDirectory() as temporary:
