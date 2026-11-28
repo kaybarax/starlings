@@ -107,14 +107,19 @@ def governing(ctx, authority, trusted_only=False, result=None):
             local = local_policy(ctx)
         except Failure:
             local = None
-        if result is not None and local is not None and any(local[key] != policy[key] for key in ("authority", "staging", "release")):
-            result["note"] = f"starlings.toml in {ctx.directory} names a different authority table, staging or release branch than the trusted policy {trusted['digest']}; the trusted policy decides where the authority syncs and publishes until a new policy is trusted"
+        if result is not None and local is not None and (
+                local["authority"] != policy["authority"]
+                or effective_targets(local) != effective_targets(policy)
+                or managed_topology(local) != managed_topology(policy)):
+            result["note"] = f"starlings.toml in {ctx.directory} names a different authority, managed topology or target refs than the trusted policy {trusted['digest']}; the trusted policy decides where the authority syncs and publishes until a new policy is trusted"
     if policy["authority"]["mode"] != "mirror":
         raise Failure("blocked", "not-mirror", 'this command needs [authority] mode = "mirror" with an upstream in the policy; a local-bare authority has no upstream')
     return policy
 
 
 def branches(policy):
+    if managed_topology(policy) is not None:
+        raise Failure("blocked", "topology-shape", "managed trunk policy has one target; use target_branches or topology-aware heads")
     return policy["release"], policy["staging"]
 
 
@@ -124,8 +129,27 @@ def target_branches(policy):
 
 
 def heads(authority, policy):
-    """Read the upstream release and staging heads without writing anything."""
+    """Read upstream heads, preserving the policy's physical topology shape.
+
+    Legacy policies return the historical two-item tuple. Managed trunk
+    policies return a one-entry mapping keyed by the configured target.
+    """
     url = policy["authority"]["upstream"]
+    topology = managed_topology(policy)
+    if topology is not None:
+        ref = f"refs/heads/{topology.target}"
+        rows = {}
+        for line in git(authority, "ls-remote", "--", url, ref).splitlines():
+            sha, separator, name = line.partition("\t")
+            if (not separator or name != ref
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                    or name in rows):
+                raise Failure("failed", "upstream-readback", f"the upstream returned an invalid or duplicate read-back for {ref}")
+            rows[name] = sha
+        found = rows.get(ref)
+        if not found:
+            raise Failure("blocked", "upstream-missing-branch", redact(f"the upstream {url} has no branch {topology.target}; nothing was written"))
+        return {topology.target: found}
     release, staging = branches(policy)
     rows = {}
     for line in git(authority, "ls-remote", "--", url, f"refs/heads/{release}", f"refs/heads/{staging}").splitlines():
@@ -141,6 +165,15 @@ def heads(authority, policy):
 def fetch(authority, policy, expected):
     """Bring the upstream heads' objects in under refs/upstream/, which no release reads."""
     url = policy["authority"]["upstream"]
+    topology = managed_topology(policy)
+    if topology is not None:
+        target = topology.target
+        git(authority, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--", url, "+refs/heads/" + target + ":refs/upstream/" + target)
+        fetched = gitops.resolve(authority, f"refs/upstream/{target}")
+        expected_head = expected.get(target) if isinstance(expected, dict) else expected
+        if fetched != expected_head:
+            raise Failure("stale", "upstream-moved", "the upstream moved while it was being read; nothing was written. Start again.", {"read": expected_head, "fetched": fetched})
+        return
     release, staging = branches(policy)
     git(authority, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--", url, f"+refs/heads/{release}:refs/upstream/{release}", f"+refs/heads/{staging}:refs/upstream/{staging}")
     fetched = gitops.resolve(authority, f"refs/upstream/{release}"), gitops.resolve(authority, f"refs/upstream/{staging}")
@@ -221,7 +254,7 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
     owner = owner or default_owner()
     held = []
     try:
-        for branch in sorted(set(branches(policy))):
+        for branch in sorted(set(target_branches(policy))):
             lease = ctx.store.acquire(
                 f"target:{authority}:refs/heads/{branch}", owner, seconds,
                 admission_check=lambda connection: release_windows.require_write_admission(
@@ -249,10 +282,7 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
         with ctx.store.transaction() as tx:
             for lease in held:
                 ctx.store.check(tx, lease)
-    still_held.leases = {
-        f"refs/heads/{branch}": lease
-        for branch, lease in zip(sorted(set(branches(policy))), held)
-    }
+    still_held.leases = {f"refs/heads/{branch}": lease for branch, lease in zip(sorted(set(target_branches(policy))), held)}
     try:
         yield still_held
     except LeaseLost as exc:
@@ -270,6 +300,18 @@ def target_leases(ctx, authority, policy, owner, seconds, result, *, release_per
 def _service_fence_check(callback, authority, policy, upstream_heads=None, result=None):
     """Re-evaluate a ClientPort fence inside the owner-held target lease."""
     if callback is None:
+        return
+    topology = managed_topology(policy)
+    if topology is not None:
+        target = topology.target
+        local_heads = {target: gitops.ref_value(authority, f"refs/heads/{target}")}
+        try:
+            remote = upstream_heads if upstream_heads is not None else heads(authority, policy)
+            callback(policy, local_heads, dict(remote), result=result)
+        except Failure as exc:
+            if exc.data is None and result is not None:
+                exc.data = result
+            raise
         return
     release, staging = branches(policy)
     local_heads = {
@@ -296,6 +338,15 @@ def move(authority, ref, new, old, message):
 
 
 def view(policy, authority, release_head, staging_head):
+    topology = managed_topology(policy)
+    if topology is not None:
+        head = release_head.get(topology.target) if isinstance(release_head, dict) else release_head
+        return {
+            "topology": "trunk-only", "authority": str(authority),
+            "upstream": redact(policy["authority"]["upstream"]),
+            "target": topology.target,
+            "upstream_heads": {topology.target: head},
+        }
     release, staging = branches(policy)
     return {"authority": str(authority), "upstream": redact(policy["authority"]["upstream"]), "release": release, "staging": staging, "upstream_heads": {release: release_head, staging: staging_head}}
 
@@ -1025,6 +1076,354 @@ def recover_discard(ctx, authority, policy, upstream_heads):
     return retry
 
 
+def _trunk_sync(ctx, authority, policy, initial_trust_digest, result, owner, seconds,
+                *, _release_permit=None, _service_fence=None):
+    """Synchronize the one managed target, accepting only recorded release edges."""
+    topology = managed_topology(policy)
+    target = topology.target
+    ref = f"refs/heads/{target}"
+    lease_context = (
+        target_leases(ctx, authority, policy, owner, seconds, result)
+        if _release_permit is None
+        else target_leases(ctx, authority, policy, owner, seconds, result, release_permit=_release_permit)
+    )
+    with lease_context as still_held:
+        ensure_policy_current(ctx, authority, policy, initial_trust_digest)
+        try:
+            provenance.assert_unparked(ctx.store, str(authority), ref)
+        except provenance.ProvenanceError as exc:
+            raise Failure("blocked", exc.code, str(exc), {"target": ref}) from exc
+
+        remote_heads = heads(authority, policy)
+        remote = remote_heads[target]
+        _service_fence_check(_service_fence, authority, policy, remote_heads, result)
+        fetch(authority, policy, remote_heads)
+        still_held()
+
+        local = gitops.ref_value(authority, ref)
+        result.update(view(policy, authority, remote_heads, None))
+        result["authority_heads"] = {target: local}
+        result["target_head"] = {"local": local, "upstream": remote}
+        sync_intents, sync_history, completed_sync_history = _trunk_sync_journal_rows(ctx, authority, ref)
+        # Keep pending provider operations inspectable without letting normal
+        # sync recovery reinterpret them as a completed landing.
+        if local is not None and _trunk_local_phase_pending(ctx, authority, ref, local):
+            result.update({"state": "promotion-in-flight", "updated": [], "in_flight": local, "provider_observed": remote})
+            return "ok", result
+
+        baseline = _trunk_sync_check_baseline(
+            ctx, authority, ref, local, remote, sync_history,
+            allow_bootstrap=result.get("first_use") is True,
+        )
+        _trunk_sync_reconcile_journal(
+            ctx, authority, ref, local, remote, baseline, completed_sync_history,
+            sync_intents, still_held,
+        )
+
+        from . import promotion
+        lease = still_held.leases[ref]
+        actions = promotion.reconcile_target(ctx, lease, str(authority), ref)
+        if actions:
+            result["promotion_recovery"] = actions
+        promotion.ensure_unparked(ctx.store.connection, str(authority), ref)
+
+        local = gitops.ref_value(authority, ref)
+        result.update(view(policy, authority, remote_heads, None))
+        result["authority_heads"] = {target: local}
+        result["target_head"] = {"local": local, "upstream": remote}
+
+        if local is None:
+            old = None
+        else:
+            old = local
+
+        if local == remote:
+            result.update({"state": "synced", "updated": [], "in_flight": None})
+            return "ok", result
+
+        if local is not None and remote != local:
+            if gitops.is_ancestor(authority, remote, local):
+                raise Failure("blocked", "trunk-local-ahead", "the authority trunk is ahead of the provider without a completed provider landing; sync will not rewrite the protected target", result)
+            if not gitops.is_ancestor(authority, local, remote):
+                raise Failure("blocked", "trunk-history-diverged", "the authority and provider trunk histories diverged; sync will not rewrite the protected target", result)
+            try:
+                _verify_trunk_edge_chain(ctx, authority, ref, local, remote)
+            except (ValueError, provenance.ProvenanceError, KeyError, TypeError) as exc:
+                raise Failure("blocked", "trunk-provenance-unexplained", "provider trunk movement is not a recorded landed release edge; the protected target was not changed", result) from exc
+
+        still_held()
+        journal_id = journal(ctx, "sync", "intent", {
+            "authority": str(authority), "topology": "trunk-only", "targetRef": ref,
+            "old": old, "new": remote, "expected_upstream_heads": {target: remote},
+        })
+        if _service_fence is not None:
+            result.setdefault("journal_ids", []).append(journal_id)
+        ctx.hook("mirror-before-write", {"operation": "sync", "authority": str(authority), "branch": target, "old": old, "new": remote, "journal_id": journal_id})
+        _service_fence_check(_service_fence, authority, policy, remote_heads, result)
+        move(authority, ref, remote, old, "starlings: sync managed trunk from upstream")
+        _service_local_write_succeeded(_service_fence, target, old, remote)
+        result["authority_heads"] = {target: gitops.ref_value(authority, ref)}
+        result["updated"] = [{"target": target, "old": old, "new": remote}]
+        ctx.hook("mirror-after-write", {"operation": "sync", "authority": str(authority), "branch": target, "old": old, "new": remote, "journal_id": journal_id})
+        journal(ctx, "sync", "complete", {
+            "authority": str(authority), "topology": "trunk-only", "targetRef": ref,
+            "old": old, "new": remote,
+        }, journal_id)
+        result.update({"state": "synced", "in_flight": None})
+    return "ok", result
+
+
+def _trunk_sync_journal_rows(ctx, authority, ref):
+    """Audit and validate this target's sync journal rows before any fast path."""
+    branch = ref.removeprefix("refs/heads/")
+    rows = ctx.store.connection.execute(
+        "SELECT * FROM authority_journal WHERE operation='sync' ORDER BY created, id",
+    ).fetchall()
+
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate journal detail key")
+            result[key] = value
+        return result
+
+    relevant = []
+    for row in rows:
+        try:
+            if type(row["details"]) is not str or len(row["details"]) > 64 * 1024:
+                raise ValueError("journal details exceed the supported bound")
+            details = json.loads(row["details"], object_pairs_hook=unique_keys)
+        except (ValueError, TypeError) as exc:
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal row is malformed; managed trunk sync is parked for reconciliation") from exc
+        if type(details) is not dict:
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal row has an unknown shape; managed trunk sync is parked for reconciliation")
+        recorded_authority = details.get("authority")
+        if (type(recorded_authority) is not str or not Path(recorded_authority).is_absolute()
+                or str(Path(recorded_authority)) != recorded_authority):
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal row has no classifiable authority; managed trunk sync is parked for reconciliation")
+        if recorded_authority != str(authority):
+            continue
+
+        recorded_ref = details.get("targetRef")
+        if recorded_ref is None:
+            # Legacy rows identify their physical ref with `branch`. Treat a
+            # same-name row as relevant and corrupt; a different valid legacy
+            # branch proves it belongs to another ref.
+            recorded_branch = details.get("branch")
+            if recorded_branch == branch or details.get("topology") == "trunk-only":
+                raise Failure("blocked", "sync-journal-corrupt", "a sync journal for this authority lacks its canonical target ref")
+            if type(recorded_branch) is str and valid_branch_name(recorded_branch):
+                continue
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal for this authority has no classifiable target ref")
+        if (type(recorded_ref) is not str or not recorded_ref.startswith("refs/heads/")):
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal for this authority has a malformed target ref")
+        recorded_branch = recorded_ref.removeprefix("refs/heads/")
+        if (not valid_branch_name(recorded_branch)
+                or recorded_ref != "refs/heads/" + recorded_branch):
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal for this authority has a malformed target ref")
+        if recorded_ref != ref:
+            continue
+
+        expected_fields = {
+            "authority", "topology", "targetRef", "old", "new", "expected_upstream_heads",
+            "operationId", "correlationId", "recovered", "observed",
+        }
+        oid = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+        old, new = details.get("old"), details.get("new")
+        if (set(details) - expected_fields
+                or details.get("topology") != "trunk-only"
+                or (old is not None and (type(old) is not str or not oid.fullmatch(old)))
+                or type(new) is not str or not oid.fullmatch(new)
+                or old == new
+                or details.get("expected_upstream_heads") != {branch: new}
+                or ("operationId" in details and type(details["operationId"]) is not str)
+                or ("correlationId" in details and type(details["correlationId"]) is not str)
+                or ("observed" in details and details["observed"] != {"authority": new, "upstream": new})):
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal for this authority and trunk target has malformed frozen inputs", {"journal_id": row["id"]})
+        if row["state"] not in ("intent", "ambiguous", "complete"):
+            raise Failure("blocked", "sync-journal-unknown", "a sync journal for this authority and trunk target has an unsupported state", {"journal_id": row["id"], "state": row["state"]})
+        if row["state"] == "complete" and "recovered" in details and details["recovered"] is not True:
+            raise Failure("blocked", "sync-journal-corrupt", "a completed sync journal has invalid recovery evidence", {"journal_id": row["id"]})
+        relevant.append((row, details))
+
+    pending = [(row, details) for row, details in relevant if row["state"] in ("intent", "ambiguous")]
+    if len(pending) > 1:
+        raise Failure("blocked", "sync-intent-ambiguous", "multiple unresolved sync intents bind this trunk target; reconciliation is required", {"journal_ids": [row["id"] for row, _ in pending]})
+    return pending, bool(relevant), any(row["state"] == "complete" for row, _ in relevant)
+
+
+def _trunk_sync_check_baseline(ctx, authority, ref, local, remote, sync_history, *, allow_bootstrap):
+    """Require enrolled trunk history even when local and provider heads agree."""
+    try:
+        baseline = provenance.get_active_baseline(ctx.store, str(authority), ref)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Failure("blocked", "trunk-baseline-corrupt", "the enrolled trunk baseline is malformed; sync is parked") from exc
+    if baseline is None:
+        durable_history = _trunk_has_durable_history(ctx, authority, ref)
+        if local is None and (sync_history or durable_history or not allow_bootstrap):
+            raise Failure("blocked", "trunk-rebootstrap", "the managed trunk target is absent outside its approved empty-authority bootstrap; sync will not adopt provider history")
+        if local is not None and not (sync_history or durable_history):
+            raise Failure("blocked", "trunk-baseline-unconfigured", "an existing managed trunk target has no enrolled baseline or prior sync record; sync cannot silently adopt its history")
+        return None
+    if local is None:
+        raise Failure("blocked", "trunk-baseline-missing", "the enrolled trunk target is missing locally; sync will not silently rebootstrap from the provider")
+    try:
+        history = provenance.verify_release_history(
+            ctx, authority, str(authority), ref, remote, required=True,
+        )
+    except (ValueError, provenance.ProvenanceError, KeyError, TypeError) as exc:
+        raise Failure("blocked", getattr(exc, "code", "trunk-provenance-unexplained"), "the provider trunk does not have a verified history from its enrolled baseline; the protected target was not changed") from exc
+    if history.get("status") != "verified":
+        raise Failure("blocked", "trunk-provenance-unexplained", "the provider trunk history is not verified from its enrolled baseline; the protected target was not changed")
+    return baseline
+
+
+def _trunk_has_durable_history(ctx, authority, ref):
+    """Check target-scoped candidate, window, promotion and provider evidence."""
+    c = ctx.store.connection
+    branch = ref.removeprefix("refs/heads/")
+    queries = (
+        ("SELECT 1 FROM promotions WHERE authority=? AND target=? LIMIT 1", (str(authority), ref)),
+        ("SELECT 1 FROM release_windows WHERE authority=? AND target=? LIMIT 1", (str(authority), ref)),
+        ("SELECT 1 FROM trunk_candidate_inputs WHERE authority=? AND target=? LIMIT 1", (str(authority), ref)),
+    )
+    for query, values in queries:
+        rows = c.execute(query, values).fetchall()
+        if not rows:
+            continue
+        return True
+    for row in c.execute("SELECT details FROM authority_journal WHERE operation='trunk-provider'"):
+        try:
+            details = json.loads(row["details"])
+        except (ValueError, TypeError) as exc:
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row is malformed; rebootstrap is refused") from exc
+        if type(details) is not dict:
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has an unknown shape; rebootstrap is refused")
+        recorded_authority = details.get("authority")
+        if (type(recorded_authority) is not str or not Path(recorded_authority).is_absolute()
+                or str(Path(recorded_authority)) != recorded_authority):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has no classifiable authority; rebootstrap is refused")
+        if recorded_authority != str(authority):
+            continue
+        if details.get("authority") == str(authority) and details.get("targetRef") == ref:
+            return True
+    # A legacy sync row that used branch-only addressing is also durable
+    # evidence if its physical branch matches the managed target.
+    for row in c.execute("SELECT details FROM authority_journal WHERE operation='sync'"):
+        try:
+            details = json.loads(row["details"])
+        except (ValueError, TypeError) as exc:
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal row is malformed; rebootstrap is refused") from exc
+        if type(details) is not dict:
+            raise Failure("blocked", "sync-journal-corrupt", "a sync journal row has an unknown shape; rebootstrap is refused")
+        if details.get("authority") == str(authority) and (
+                details.get("targetRef") == ref or details.get("branch") == branch):
+            return True
+    return False
+
+
+def _trunk_sync_reconcile_journal(ctx, authority, ref, local, remote, baseline,
+                                  completed_history, pending, still_held):
+    """Complete only a history-verified exact postcondition; otherwise park it."""
+    if not pending:
+        return
+    row, details = pending[0]
+    if row["state"] != "intent":
+        raise Failure("blocked", "sync-intent-ambiguous", "an ambiguous trunk sync intent remains unresolved; inspect it before retrying", {"journal_id": row["id"]})
+    old, new = details["old"], details["new"]
+    if local != new or remote != new:
+        raise Failure("blocked", "sync-intent-pending", "the trunk sync intent does not have an exact confirmed postcondition; no retry or new write was attempted", {"journal_id": row["id"], "authority_head": local, "provider_head": remote})
+    if old is None:
+        if baseline is not None or completed_history:
+            raise Failure("blocked", "sync-intent-pending", "a bootstrap sync intent conflicts with prior trunk history; manual reconciliation is required", {"journal_id": row["id"]})
+    else:
+        try:
+            _verify_trunk_edge_chain(ctx, authority, ref, old, new)
+        except (ValueError, provenance.ProvenanceError, KeyError, TypeError) as exc:
+            raise Failure("blocked", "sync-intent-pending", "the exact sync postcondition lacks a verified landed edge from its frozen old head", {"journal_id": row["id"]}) from exc
+    still_held()
+    observed = {"authority": local, "upstream": remote}
+    journal(ctx, "sync", "complete", {
+        "authority": str(authority), "topology": "trunk-only", "targetRef": ref,
+        "old": old, "new": new, "recovered": True, "observed": observed,
+    }, row["id"])
+
+
+def _trunk_local_phase_pending(ctx, authority, ref, local_head):
+    """Whether local head is exactly the local phase of an unresolved operation."""
+    rows = ctx.store.connection.execute(
+        "SELECT state, details FROM authority_journal WHERE operation = ? ORDER BY created, id",
+        (_TRUNK_PROVIDER_OPERATION,),
+    ).fetchall()
+
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate provider journal detail key")
+            result[key] = value
+        return result
+
+    for row in rows:
+        try:
+            if type(row["details"]) is not str or len(row["details"]) > 64 * 1024:
+                raise ValueError("provider journal details exceed the supported bound")
+            details = json.loads(row["details"], object_pairs_hook=unique_keys)
+        except (ValueError, TypeError):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row is malformed; sync is parked for reconciliation")
+        if type(details) is not dict:
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has an unknown shape; sync is parked for reconciliation")
+        recorded_authority = details.get("authority")
+        if (type(recorded_authority) is not str or not Path(recorded_authority).is_absolute()
+                or str(Path(recorded_authority)) != recorded_authority):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has no classifiable authority; sync is parked for reconciliation")
+        if recorded_authority != str(authority):
+            continue
+        recorded_ref = details.get("targetRef")
+        if type(recorded_ref) is not str or not recorded_ref.startswith("refs/heads/"):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row for this authority has no classifiable target; sync is parked for reconciliation")
+        recorded_branch = recorded_ref.removeprefix("refs/heads/")
+        if not valid_branch_name(recorded_branch) or recorded_ref != f"refs/heads/{recorded_branch}":
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row for this authority has a malformed target; sync is parked for reconciliation")
+        if recorded_ref != ref:
+            continue
+        if row["state"] not in ("intent", "ambiguous"):
+            if row["state"] == "complete":
+                if not _trunk_provider_validate_journal_detail(details, authority, ref):
+                    raise Failure("blocked", "provider-journal-corrupt", "a completed trunk provider journal row has malformed frozen evidence; sync is parked for reconciliation")
+                continue
+            raise Failure("blocked", "provider-journal-unknown", "a trunk provider journal row has an unsupported state; sync is parked for reconciliation")
+        if not _trunk_provider_validate_journal_detail(details, authority, ref):
+            raise Failure("blocked", "provider-journal-corrupt", "a trunk provider journal row has malformed frozen evidence; sync is parked for reconciliation")
+        if details.get("candidate") == local_head and details.get("localPhase", {}).get("new") == local_head:
+            return True
+    return False
+
+
+def _verify_trunk_edge_chain(ctx, authority, ref, previous, head):
+    """Verify every successive first-parent landing edge across a provider refresh."""
+    chain = []
+    current = head
+    seen = set()
+    while current != previous:
+        if current in seen:
+            raise provenance.ProvenanceError("trunk history contains a first-parent cycle")
+        seen.add(current)
+        parents = gitops.parents_of(authority, current)
+        if not parents:
+            raise provenance.ProvenanceError("provider trunk does not descend from the local trunk by first parent")
+        parent = parents[0]
+        chain.append((parent, current))
+        current = parent
+    for old, commit in reversed(chain):
+        verified_target, _ = provenance.verify_landed_release_edge(
+            ctx, authority, str(authority), ref, old, commit,
+        )
+        if verified_target != ref:
+            raise provenance.ProvenanceError("recorded landing names a different trunk target")
+
+
 def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     wanted = Path(authority) if authority is not None else ctx.root / "authority.git"
     result = {}
@@ -1034,6 +1433,9 @@ def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, 
     policy = governing(ctx, wanted.resolve() if wanted.exists() else wanted, result=result)
     authority = location(ctx, authority, create=True)
     result["first_use"] = not gitops.git(authority, "for-each-ref", "--count=1", "refs/heads").stdout.strip()
+    if managed_topology(policy) is not None:
+        return _trunk_sync(ctx, authority, policy, initial_trust_digest, result, owner, seconds,
+                           _release_permit=_release_permit, _service_fence=_service_fence)
     release, staging = branches(policy)
     lease_context = (
         target_leases(ctx, authority, policy, owner, seconds, result)
@@ -1108,6 +1510,8 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
     initial_trust = current_trust(ctx.store.connection, str(authority))
     initial_trust_digest = initial_trust["digest"] if initial_trust is not None else None
     policy = governing(ctx, authority, trusted_only=True, result=result)
+    if managed_topology(policy) is not None:
+        raise Failure("blocked", "unsupported", "standalone authority publish is unsupported for managed trunk; the release promotion owns the single provider landing phase")
     url, with_staging = policy["authority"]["upstream"], bool(policy["authority"].get("publish_staging", False))
     release, staging = branches(policy)
     lease_context = (
@@ -1286,6 +1690,8 @@ def discard(ctx, authority=None, force=False, owner=None, seconds=600, *, _relea
     initial_trust = current_trust(ctx.store.connection, str(authority))
     initial_trust_digest = initial_trust["digest"] if initial_trust is not None else None
     policy = governing(ctx, authority, result=result)
+    if managed_topology(policy) is not None:
+        raise Failure("blocked", "unsupported", "authority discard is unsupported for managed trunk; it cannot rewrite the protected target or invent a second ref")
     release, staging = branches(policy)
     lease_context = (
         target_leases(ctx, authority, policy, owner, seconds, result)
