@@ -12,6 +12,7 @@ import json
 from . import audit, batches, promotion, release, service_authority, upstream, verifier
 from .errors import ApiError
 from .service import Request, Response, _failure, execution_interrupt
+from .refs import valid_heads_ref
 
 
 METHOD = "release.execute"
@@ -57,9 +58,7 @@ def _valid_expected(expected, *, trunk=False):
             and _digest(expected.get("policyDigest"))
             and expected.get("policySource") == "trusted"
             and expected.get("topology") == "trunk-only"
-            and type(expected.get("targetRef")) is str
-            and expected["targetRef"].startswith("refs/heads/")
-            and len(expected["targetRef"]) <= 512
+            and valid_heads_ref(expected.get("targetRef"))
             and all(_object_id(expected.get(key)) for key in (
                 "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId",
             ))
@@ -71,10 +70,8 @@ def _valid_expected(expected, *, trunk=False):
         and _digest(expected.get("policyDigest"))
         and type(expected.get("policySource")) is str
         and expected["policySource"] in {"local", "trusted"}
-        and type(expected.get("releaseRef")) is str
-        and expected["releaseRef"].startswith("refs/heads/") and len(expected["releaseRef"]) <= 512
-        and type(expected.get("stagingRef")) is str
-        and expected["stagingRef"].startswith("refs/heads/") and len(expected["stagingRef"]) <= 512
+        and valid_heads_ref(expected.get("releaseRef"))
+        and valid_heads_ref(expected.get("stagingRef"))
         and all(_object_id(expected.get(key)) for key in (
             "expectedLocalReleaseObjectId", "expectedLocalStagingObjectId",
             "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId",

@@ -20,6 +20,7 @@ import time
 import tomllib
 
 from . import __version__, gitops
+from .batches import Context
 from .policy import PRESETS
 
 SCHEMA = 1
@@ -728,6 +729,17 @@ def seed_project(driver):
     driver.mark("seed", started)
 
 
+def materialize_tool_owned_state(driver):
+    """Initialize the private local store for this freshly seeded fixture.
+
+    The qualification driver owns the fresh state directory and its explicit
+    service record. Opening the normal Context creates the store/layout that
+    public CLI startup requires before trust can be recorded.
+    """
+    with Context(driver.state, driver.project):
+        pass
+
+
 def ensure_external(root):
     root = Path(root).resolve()
     source = Path(__file__).resolve().parents[2]
@@ -746,6 +758,7 @@ def run_preset(root, preset_name, lanes=LANES, per_lane=8, batch=BATCH):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     started = time.monotonic()
     seed_project(driver)
+    materialize_tool_owned_state(driver)
     driver.trust_and_signer()
     driver.prepare()
     driver.assign_all()

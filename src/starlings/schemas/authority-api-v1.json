@@ -2181,21 +2181,15 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/authorityDiscard"
+              "oneOf": [
+                {"$ref": "#/$defs/authorityDiscard"},
+                {"$ref": "#/$defs/trunkAuthorityDiscard"}
+              ]
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
-              "required": [
-                "resourceVersion",
-                "policyDigest",
-                "policySource",
-                "releaseRef",
-                "expectedLocalReleaseObjectId",
-                "stagingRef",
-                "expectedLocalStagingObjectId",
-                "expectedUpstreamReleaseObjectId",
-                "expectedUpstreamStagingObjectId",
-                "provenanceDigest"
+              "oneOf": [
+                {"$ref": "#/$defs/ExpectedAuthorityMirrorFence", "required": ["resourceVersion", "policyDigest", "policySource", "releaseRef", "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId", "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest"]},
+                {"$ref": "#/$defs/ExpectedTrunkFence"}
               ]
             },
             "delegationToken": {
@@ -2547,28 +2541,38 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/authorityMirror"
+              "oneOf": [
+                {"$ref": "#/$defs/authorityMirror"},
+                {"$ref": "#/$defs/trunkAuthorityMirror"}
+              ]
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
-              "required": [
-                "resourceVersion",
-                "policyDigest",
-                "policySource",
-                "releaseRef",
-                "expectedLocalReleaseObjectId",
-                "stagingRef",
-                "expectedLocalStagingObjectId",
-                "expectedUpstreamReleaseObjectId",
-                "expectedUpstreamStagingObjectId",
-                "provenanceDigest"
+              "oneOf": [
+                {"$ref": "#/$defs/ExpectedAuthorityMirrorFence", "required": ["resourceVersion", "policyDigest", "policySource", "releaseRef", "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId", "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest"]},
+                {"$ref": "#/$defs/ExpectedTrunkFence"}
               ]
             },
             "delegationToken": {
               "type": "string",
               "minLength": 1
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/authorityMirror"},
+                "expected": {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"}
+              },
+              "required": ["arguments", "expected"]
+            },
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/trunkAuthorityMirror"},
+                "expected": {"$ref": "#/$defs/ExpectedTrunkFence"}
+              },
+              "required": ["arguments", "expected"]
+            }
+          ]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -2617,21 +2621,15 @@
               "maxLength": 128
             },
             "arguments": {
-              "$ref": "#/$defs/authorityMirror"
+              "oneOf": [
+                {"$ref": "#/$defs/authorityMirror"},
+                {"$ref": "#/$defs/trunkAuthorityMirror"}
+              ]
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedAuthorityMirrorFence",
-              "required": [
-                "resourceVersion",
-                "policyDigest",
-                "policySource",
-                "releaseRef",
-                "expectedLocalReleaseObjectId",
-                "stagingRef",
-                "expectedLocalStagingObjectId",
-                "expectedUpstreamReleaseObjectId",
-                "expectedUpstreamStagingObjectId",
-                "provenanceDigest"
+              "oneOf": [
+                {"$ref": "#/$defs/ExpectedAuthorityMirrorFence", "required": ["resourceVersion", "policyDigest", "policySource", "releaseRef", "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId", "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest"]},
+                {"$ref": "#/$defs/ExpectedTrunkFence"}
               ]
             },
             "delegationToken": {
@@ -3412,24 +3410,34 @@
               "maxLength": 128
             },
             "expected": {
-              "$ref": "#/$defs/ExpectedFence",
-              "required": [
-                "resourceVersion",
-                "policyDigest",
-                "policySource",
-                "releaseRef",
-                "expectedLocalReleaseObjectId",
-                "stagingRef",
-                "expectedLocalStagingObjectId",
-                "expectedUpstreamReleaseObjectId",
-                "expectedUpstreamStagingObjectId",
-                "provenanceDigest"
+              "oneOf": [
+                {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"},
+                {"$ref": "#/$defs/ExpectedTrunkFence"}
               ]
             },
             "arguments": {
-              "$ref": "#/$defs/release_execute"
+              "oneOf": [
+                {"$ref": "#/$defs/release_execute"},
+                {"$ref": "#/$defs/trunk_release_execute"}
+              ]
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/release_execute"},
+                "expected": {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"}
+              },
+              "required": ["arguments", "expected"]
+            },
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/trunk_release_execute"},
+                "expected": {"$ref": "#/$defs/ExpectedTrunkFence"}
+              },
+              "required": ["arguments", "expected"]
+            }
+          ]
         }
       }
     },
@@ -4579,7 +4587,8 @@
         },
         "targetRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "baselineRecordId": {
           "type": "string",
@@ -4653,6 +4662,24 @@
         }
       }
     },
+    "ExpectedTrunkFence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
+        "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest"
+      ],
+      "properties": {
+        "resourceVersion": {"type": "integer", "minimum": 0},
+        "policyDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "policySource": {"const": "trusted"},
+        "topology": {"const": "trunk-only"},
+        "targetRef": {"type": "string", "maxLength": 512, "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$"},
+        "expectedLocalTargetObjectId": {"type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "expectedUpstreamTargetObjectId": {"type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "provenanceDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "ExpectedTrustFence": {
       "type": "object",
       "additionalProperties": false,
@@ -4663,7 +4690,8 @@
       "properties": {
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": ["string", "null"],
@@ -4693,12 +4721,12 @@
       "required": ["batch", "targetRef", "expected"],
       "properties": {
         "batch": {"type": "string", "minLength": 1},
-        "targetRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "targetRef": {"type": "string", "maxLength": 512, "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$"},
         "expected": {"type": "object", "additionalProperties": false,
           "required": ["resourceVersion", "expectedRef", "expectedObjectId"],
           "properties": {
             "resourceVersion": {"type": "integer", "minimum": 0},
-            "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+            "expectedRef": {"type": "string", "maxLength": 512, "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$"},
             "expectedObjectId": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
           }
         }
@@ -4710,7 +4738,7 @@
       "required": ["resourceId", "expectedRef", "expectedObjectId"],
       "properties": {
         "resourceId": {"type": "string", "pattern": "^authority-[0-9a-f]{64}$"},
-        "expectedRef": {"type": "string", "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"},
+        "expectedRef": {"type": "string", "maxLength": 512, "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$"},
         "expectedObjectId": {"type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
       }
     },
@@ -4743,7 +4771,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": "string",
@@ -5266,7 +5295,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": "string",
@@ -5312,7 +5342,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": "string",
@@ -5604,7 +5635,8 @@
       "properties": {
         "targetRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "reason": {
           "type": "string",
@@ -5664,7 +5696,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedLocalObjectId": {
           "type": "string",
@@ -6753,6 +6786,20 @@
         }
       }
     },
+    "trunk_release_execute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trunkBatch"],
+      "properties": {
+        "releaseMode": {"enum": ["dry-run", "promote", "publish"], "default": "promote"},
+        "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "leaseSeconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 600},
+        "approvalReview": {"type": "string", "minLength": 1, "maxLength": 512},
+        "allowUnprotected": {"type": "boolean", "default": false, "description": "One-operation bypass request; requires uid-0 conditional authority in the protected-operation matrix."},
+        "ownerLabel": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional CLI trace label. It never selects the authenticated principal, lease owner, or release permit."},
+        "trunkBatch": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
     "modeConfiguration": {
       "type": "object",
       "additionalProperties": false,
@@ -6961,7 +7008,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": "string",
@@ -6984,7 +7032,8 @@
         },
         "stagingRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedStagingObjectId": {
           "type": "string",
@@ -7052,7 +7101,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": "string",
@@ -7607,6 +7657,16 @@
         }
       }
     },
+    "trunkAuthorityMirror": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trunkBatch"],
+      "properties": {
+        "owner": {"type": "string", "minLength": 1, "maxLength": 128},
+        "leaseSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "trunkBatch": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
     "authorityDiscard": {
       "type": "object",
       "additionalProperties": false,
@@ -7624,6 +7684,17 @@
         "force": {
           "type": "boolean"
         }
+      }
+    },
+    "trunkAuthorityDiscard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trunkBatch"],
+      "properties": {
+        "owner": {"type": "string", "minLength": 1, "maxLength": 128},
+        "leaseSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "force": {"type": "boolean"},
+        "trunkBatch": {"type": "string", "minLength": 1, "maxLength": 128}
       }
     },
     "ExpectedAuthorityMirrorFence": {
@@ -7658,7 +7729,8 @@
         },
         "releaseRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedLocalReleaseObjectId": {
           "type": [
@@ -7669,7 +7741,8 @@
         },
         "stagingRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedLocalStagingObjectId": {
           "type": [
@@ -7693,8 +7766,17 @@
       }
     },
     "AuthorityFenceQuery": {
-      "type": "object",
-      "additionalProperties": false
+      "oneOf": [
+        {"type": "object", "additionalProperties": false},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trunkBatch"],
+          "properties": {
+            "trunkBatch": {"type": "string", "minLength": 1, "maxLength": 128}
+          }
+        }
+      ]
     },
     "AuthorityMirrorResult": {
       "type": "object",
@@ -8074,7 +8156,8 @@
         },
         "expectedRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]{1,256}$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "expectedObjectId": {
           "type": [
@@ -8171,7 +8254,8 @@
       "properties": {
         "target": {
           "type": "string",
-          "pattern": "^refs/heads/[^\\s]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         }
       }
     },
@@ -8274,7 +8358,8 @@
         },
         "target": {
           "type": "string",
-          "pattern": "^refs/heads/[^\\s]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "operationId": {
           "type": "string",
@@ -8342,7 +8427,8 @@
       "properties": {
         "targetRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "purpose": {
           "const": "baseline"
@@ -8361,7 +8447,8 @@
       "properties": {
         "targetRef": {
           "type": "string",
-          "pattern": "^refs/heads/[A-Za-z0-9._/-]+$"
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
         },
         "purpose": {
           "const": "history"

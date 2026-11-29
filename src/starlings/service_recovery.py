@@ -19,6 +19,7 @@ from . import audit, batches, promotion
 from .errors import ApiError
 from .service_artifacts import ArtifactError, capture_service_result
 from .service import Response, _failure
+from .refs import valid_heads_ref
 
 
 _BATCH_REQUIRED = {"resourceType", "batch"}
@@ -28,7 +29,6 @@ _BATCH_FENCE_FIELDS = {"resourceType", "batch"}
 _RESOLVE_FENCE_FIELDS = {"resourceType", "batch", "promotionId", "outcome"}
 _BATCH_EXPECTED = {"resourceVersion", "policyDigest", "journalDigest", "refDigest"}
 _RESOLVE_EXPECTED = _BATCH_EXPECTED | {"promotionDigest", "expectedRef", "expectedObjectId"}
-_SAFE_REF = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,256}\Z")
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
@@ -91,7 +91,7 @@ def _owned_snapshot(service, batch_row):
                 targets.add((row["target"], row["repository"]))
     refs = []
     for target, repository in sorted(targets):
-        if not _SAFE_REF.fullmatch(target):
+        if not valid_heads_ref(target):
             # Invalid stored refs are included as opaque data in the journal
             # digest but never interpreted or echoed to callers.
             observed = None
@@ -529,7 +529,7 @@ def fence(service, request):
             return _failure("stale_candidate")
         if args["outcome"] not in ("landed", "not-applied"):
             return _failure("invalid_request")
-        if not _SAFE_REF.fullmatch(promotion["target"]):
+        if not valid_heads_ref(promotion["target"]):
             return _failure("stale_candidate")
         try:
             observed = gitops.ref_value(promotion["repository"], promotion["target"])
@@ -576,7 +576,7 @@ def validate(service, request, *, require_key=False, check_fence=True):
             or not _valid_digest(expected.get("refDigest"))):
         return _failure("invalid_request")
     if resolve and (not _valid_digest(expected.get("promotionDigest"))
-                    or not _SAFE_REF.fullmatch(expected.get("expectedRef", ""))
+                    or not valid_heads_ref(expected.get("expectedRef", ""))
                     or (expected.get("expectedObjectId") is not None and
                         (type(expected["expectedObjectId"]) is not str or len(expected["expectedObjectId"]) not in (40, 64)
                          or any(ch not in "0123456789abcdef" for ch in expected["expectedObjectId"])) )):

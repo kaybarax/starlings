@@ -111,6 +111,19 @@ class QualificationSpecTests(unittest.TestCase):
                 qualification.initialize_tool_owned_service(driver)
             self.assertEqual(service_record.read_bytes(), original)
 
+    def test_qualification_materializes_fresh_state_before_public_trust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = qualification.Driver(Path(tmp) / "driver", "release-only", ("work",), {})
+            qualification.seed_project(driver)
+
+            qualification.materialize_tool_owned_state(driver)
+            self.assertTrue((driver.state / "starlings.db").is_file())
+            head = driver.trust_and_signer()
+            authority_head = qualification.git(
+                driver.authority, "rev-parse", "refs/heads/dev",
+            ).stdout.strip()
+            self.assertEqual(head, authority_head)
+
     def test_seed_project_refuses_existing_operator_service_record_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = qualification.Driver(Path(tmp) / "driver", "release-only", ("work",), {})

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import re
 
+from .refs import MAX_PHYSICAL_REF_CODEPOINTS, HEADS_PREFIX, valid_heads_ref
+
 
 SCHEMA = 1
 KIND = "trunk-landing-proof"
@@ -22,7 +24,6 @@ _FIELDS = frozenset({
 })
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_BRANCH_REF = re.compile(r"refs/heads/[A-Za-z0-9._/-]+\Z")
 
 
 def _validate(value):
@@ -36,11 +37,10 @@ def _validate(value):
         if type(value[key]) is not str or not value[key]:
             raise ValueError(f"trunk proof {key} must be a nonempty string")
     target = value["target"]
-    if (not _BRANCH_REF.fullmatch(target) or target.endswith(("/", "."))
-            or any(part.startswith(".") or part.endswith(".lock") for part in target.removeprefix("refs/heads/").split("/"))
-            or any(token in target for token in ("..", "@{", "//"))
-            or re.search(r"[\s~^:?*\[\\\x7f]", target)
-            or target.removeprefix("refs/heads/") in ("", "@")):
+    if not valid_heads_ref(target):
+        if (type(target) is str and target.startswith(HEADS_PREFIX)
+                and len(target) > MAX_PHYSICAL_REF_CODEPOINTS):
+            raise ValueError("trunk proof target exceeds the 512 Unicode code point service ref bound")
         raise ValueError("trunk proof target must be a fully qualified branch ref")
     for key, prefix in (("candidateId", "candidate:"), ("inputId", "trunk-candidate-inputs:"),
                         ("trunkCandidateId", "trunk-candidate:")):
