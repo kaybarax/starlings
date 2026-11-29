@@ -28,7 +28,19 @@ A migration or upgrade does not silently change the protected ref set or accept 
 
 Existing 0.2 commands retain their names and meanings when those meanings remain applicable. In particular, the current `release`, `authority sync`, `authority publish`, and `authority discard` flows keep their mirror semantics under the default policy. New service, API or managed-lane operations are additive and explicitly selected. If an old command cannot safely preserve its semantics in a new mode, it returns a clear compatibility error rather than silently performing a different operation.
 
-Human-readable help may gain options. Machine-readable JSON keeps a declared output schema version. A change to the meaning or required shape of an existing JSON field is a versioned contract change; clients that require an unknown version fail closed. CLI and MCP clients both call the same authority API in enforced mode and must receive equivalent policy decisions.
+Human-readable help may gain options. Machine-readable JSON keeps a declared output schema version. The current release `data` object permits the documented optional additions below while preserving its existing fields. Adding a required field, removing a field, changing a field's type or requiredness, or changing its meaning is a versioned contract change; clients that require an unknown version fail closed. CLI and MCP clients both call the same authority API in enforced mode and must receive equivalent policy decisions.
+
+For the current CLI `--json` schema-1 envelope, the current development
+release result in `data` adds the optional metadata keys
+`release_window: {id: string}` and
+`release_inputs: {digest: string, candidate_id: string, plan_id: string}`.
+These fields describe the durable release window and the digest and identifiers
+of the frozen release inputs. They are optional additions; the published 0.2.0
+release result does not contain them. Their addition preserves the schema-1
+envelope and its existing result fields, but this comparison does not establish
+that every external consumer accepts unknown `data` keys. Removing a field,
+changing its type or meaning, or making an optional field required changes the
+output contract and requires versioning.
 
 ## Compatibility guarantees and limits
 
