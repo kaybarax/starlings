@@ -10,7 +10,7 @@ authority actually registered by trusted-policy or batch rows.
 
 ## Operator startup record
 
-For a new schema-17 authority, place a mode-0600, operator-owned file named
+For a new schema-18 authority, place a mode-0600, operator-owned file named
 `starlings-service.json` in the private state root. The state root must be
 operator-owned and mode 0700 or stricter. The record is UTF-8 JSON with closed
 fields. Schema 1 is:
@@ -65,10 +65,11 @@ use cooperative role assignments.
 When the startup record is absent, a pure read can use the legacy cooperative
 default after read-only validation of a raw schema-6 store or an exact
 resumable migration prefix beginning with the documented 0.2.0 schema-6 to
-schema-7 transition (`7/create-migration-ledger`). A fresh schema-17
-initialization marker, unknown or malformed migration history, missing or
-ambiguous stored authority, and explicit configuration do not qualify. Pure
-reads do not create config, persist a grant, or migrate the store.
+schema-7 transition (`7/create-migration-ledger`). A fresh schema-17 or
+schema-18 initialization marker, unknown or malformed migration history,
+missing or ambiguous stored authority, and explicit configuration do not
+qualify. Pure reads do not create config, persist a grant, or migrate the
+store.
 
 On the first mutating CLI startup only, a positively proven legacy owner may
 receive a one-time schema-2 record containing exactly `policy_role`,
