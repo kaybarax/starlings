@@ -274,8 +274,29 @@ class TrunkRefValidationTests(unittest.TestCase):
             "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
         ])
         methods = {entry["properties"]["method"]["const"]: entry for entry in schema["oneOf"]}
-        self.assertEqual(methods["release.execute"]["properties"]["params"]["properties"]["expected"]["oneOf"][1]["$ref"], "#/$defs/ExpectedTrunkFence")
-        self.assertEqual(methods["authority.sync"]["properties"]["params"]["properties"]["arguments"]["oneOf"][1]["$ref"], "#/$defs/trunkAuthorityMirror")
+        sync_params = methods["authority.sync"]["properties"]["params"]
+        release_params = methods["release.execute"]["properties"]["params"]
+        self.assertEqual(sync_params["properties"]["arguments"]["oneOf"][1]["$ref"], "#/$defs/trunkAuthorityMirror")
+        self.assertEqual(
+            [
+                (pair["properties"]["arguments"]["$ref"], pair["properties"]["expected"]["$ref"])
+                for pair in sync_params["oneOf"]
+            ],
+            [
+                ("#/$defs/authorityMirror", "#/$defs/ExpectedAuthorityMirrorFence"),
+                ("#/$defs/trunkAuthorityMirror", "#/$defs/ExpectedTrunkFence"),
+            ],
+        )
+        self.assertEqual(
+            [
+                (pair["properties"]["arguments"]["$ref"], pair["properties"]["expected"]["$ref"])
+                for pair in release_params["oneOf"]
+            ],
+            [
+                ("#/$defs/release_execute", "#/$defs/ExpectedAuthorityMirrorFence"),
+                ("#/$defs/trunk_release_execute", "#/$defs/ExpectedTrunkFence"),
+            ],
+        )
 
 
 if __name__ == "__main__":

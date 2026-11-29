@@ -2556,7 +2556,23 @@
               "type": "string",
               "minLength": 1
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/authorityMirror"},
+                "expected": {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"}
+              },
+              "required": ["arguments", "expected"]
+            },
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/trunkAuthorityMirror"},
+                "expected": {"$ref": "#/$defs/ExpectedTrunkFence"}
+              },
+              "required": ["arguments", "expected"]
+            }
+          ]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3395,7 +3411,7 @@
             },
             "expected": {
               "oneOf": [
-                {"$ref": "#/$defs/ExpectedFence", "required": ["resourceVersion", "policyDigest", "policySource", "releaseRef", "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId", "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest"]},
+                {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"},
                 {"$ref": "#/$defs/ExpectedTrunkFence"}
               ]
             },
@@ -3405,7 +3421,23 @@
                 {"$ref": "#/$defs/trunk_release_execute"}
               ]
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/release_execute"},
+                "expected": {"$ref": "#/$defs/ExpectedAuthorityMirrorFence"}
+              },
+              "required": ["arguments", "expected"]
+            },
+            {
+              "properties": {
+                "arguments": {"$ref": "#/$defs/trunk_release_execute"},
+                "expected": {"$ref": "#/$defs/ExpectedTrunkFence"}
+              },
+              "required": ["arguments", "expected"]
+            }
+          ]
         }
       }
     },
