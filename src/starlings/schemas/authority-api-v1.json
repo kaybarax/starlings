@@ -3881,7 +3881,8 @@
         "serviceMode",
         "capabilityIds",
         "unsupported",
-        "modeConfigurationDigest"
+        "modeConfigurationDigest",
+        "supportedMethods"
       ],
       "properties": {
         "apiVersion": {
@@ -3900,6 +3901,13 @@
           "items": {
             "type": "string",
             "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "supportedMethods": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MethodId"
           },
           "uniqueItems": true
         },
@@ -8603,6 +8611,87 @@
             }
           }
         }
+      ]
+    },
+    "MethodId": {
+      "type": "string",
+      "enum": [
+        "approval.create",
+        "approval.create.fence.get",
+        "approval.revoke",
+        "approval.revoke.fence.get",
+        "artifact.read",
+        "assignment.create",
+        "assignment.get",
+        "assignment.reassign",
+        "audit.list",
+        "authority.discard",
+        "authority.fence.get",
+        "authority.import",
+        "authority.mode.configure",
+        "authority.protection.configure",
+        "authority.publish",
+        "authority.status",
+        "authority.sync",
+        "authority.upgrade",
+        "bundle.export",
+        "candidate.get",
+        "candidate.refresh",
+        "candidate.stage",
+        "candidate.stage.fence.get",
+        "capabilities.get",
+        "contract_break.approve",
+        "delegation.mint",
+        "delegation.revoke",
+        "deputy.claim.approve",
+        "history.accept_out_of_band",
+        "intake.garbage_collect",
+        "lane.assemble",
+        "lane.freeze",
+        "lane.get",
+        "lane.resolve",
+        "operation.get",
+        "plan.create",
+        "plan.get",
+        "policy.effective.get",
+        "policy.trust",
+        "policy.trust.fence.get",
+        "principal.get",
+        "principal.session.mint",
+        "promotion.fence.get",
+        "promotion.promote",
+        "provenance.baseline.set",
+        "provenance.fence.get",
+        "quality.fence.get",
+        "receipt.check",
+        "receipt.get",
+        "recovery.fence.get",
+        "recovery.reconcile",
+        "recovery.resolve",
+        "release.advance",
+        "release.close",
+        "release.enqueue",
+        "release.enqueue.fence.get",
+        "release.execute",
+        "release.get",
+        "release.open",
+        "release_window.active.get",
+        "release_window.get",
+        "resource.list",
+        "review.get",
+        "review.record",
+        "role.grant",
+        "run.cancel",
+        "run.get",
+        "run.start",
+        "setup.initialize",
+        "signer.initialize",
+        "signer.rotate",
+        "state.restore",
+        "task.handoff",
+        "test_weakening.approve",
+        "test_weakening.fence.get",
+        "test_weakening.revoke"
       ]
     }
   },

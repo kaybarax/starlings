@@ -15,6 +15,46 @@ def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def capabilities_fixture_conforms(api, fixture):
+    """Check only the JSON Schema keywords used by the Capabilities shape."""
+    schema = api["$defs"]["Capabilities"]
+    if not isinstance(fixture, dict):
+        return False
+    if not set(schema["required"]).issubset(fixture):
+        return False
+    if not schema["additionalProperties"] and not set(fixture).issubset(schema["properties"]):
+        return False
+    for name, prop in schema["properties"].items():
+        if name not in fixture:
+            continue
+        value = fixture[name]
+        if "const" in prop and value != prop["const"]:
+            return False
+        if "enum" in prop and value not in prop["enum"]:
+            return False
+        if prop.get("type") == "array":
+            if not isinstance(value, list):
+                return False
+            if prop.get("uniqueItems") and len(value) != len(set(value)):
+                return False
+            item_schema = prop.get("items", {})
+            if "$ref" in item_schema:
+                ref_name = item_schema["$ref"].rsplit("/", 1)[-1]
+                item_enum = api["$defs"][ref_name].get("enum", [])
+                if any(item not in item_enum for item in value):
+                    return False
+            elif item_schema.get("type") == "string" and any(
+                not isinstance(item, str) or len(item) < item_schema.get("minLength", 0)
+                for item in value
+            ):
+                return False
+        elif prop.get("type") == "string" and (
+            not isinstance(value, str) or len(value) < prop.get("minLength", 0)
+        ):
+            return False
+    return True
+
+
 class AuthorityContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -296,6 +336,43 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(self.api["$defs"]["DeploymentModeConfiguration"]["allOf"][0]["then"]["properties"]["deploymentMode"]["const"], "cooperative")
         self.assertIn("configDigest", self.api["$defs"]["DeploymentModeConfiguration"]["required"])
 
+    def test_capabilities_supported_methods_is_required_typed_and_unique(self):
+        capabilities = self.api["$defs"]["Capabilities"]
+        method_schema = self.api["$defs"]["MethodId"]
+        declared_methods = {
+            variant["properties"]["method"]["const"]
+            for variant in self.api["oneOf"]
+            if variant["properties"]["method"]["const"] != "handshake"
+        } | {item["method"] for item in self.api["readOnlyMethods"]}
+        self.assertIn("supportedMethods", capabilities["required"])
+        self.assertEqual(capabilities["properties"]["supportedMethods"], {
+            "type": "array",
+            "items": {"$ref": "#/$defs/MethodId"},
+            "uniqueItems": True,
+        })
+        self.assertEqual(method_schema, {"type": "string", "enum": sorted(declared_methods)})
+
+        available_fixture = {
+            "apiVersion": "1.0",
+            "serviceMode": "cooperative",
+            "capabilityIds": ["authority.operations.v1"],
+            "unsupported": [],
+            "modeConfigurationDigest": "sha256:abc",
+            "supportedMethods": ["capabilities.get", "resource.list"],
+        }
+        self.assertTrue(capabilities_fixture_conforms(self.api, available_fixture))
+        missing_methods = available_fixture.copy()
+        del missing_methods["supportedMethods"]
+        self.assertFalse(capabilities_fixture_conforms(self.api, missing_methods))
+        duplicate_methods = available_fixture | {"supportedMethods": ["resource.list", "resource.list"]}
+        self.assertFalse(capabilities_fixture_conforms(self.api, duplicate_methods))
+        invalid_method = available_fixture | {"supportedMethods": ["method.not.declared"]}
+        self.assertFalse(capabilities_fixture_conforms(self.api, invalid_method))
+
+        # A future declaration remains in the contract vocabulary without being advertised here.
+        self.assertIn("assignment.create", method_schema["enum"])
+        self.assertNotIn("assignment.create", available_fixture["supportedMethods"])
+
     def test_uid_zero_audit_has_distinct_mode_shapes(self):
         evaluation = self.api["$defs"]["AuthorityEvaluation"]
         self.assertTrue({"rule", "mode", "requiredAuthority", "result", "identitySource"}.issubset(evaluation["required"]))
@@ -357,7 +434,7 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertTrue({
             "policy_denied", "stale_candidate", "stale_review", "failed_check",
             "parked_conflict", "missing_dependency", "expired_authority",
-            "ambiguous_publication", "idempotency_conflict",
+            "ambiguous_publication", "idempotency_conflict", "unsupported",
         }.issubset(codes))
         self.assertEqual(set(error["required"]), {"code", "message", "retryable", "remediation", "apiVersion", "schemaId"})
         self.assertEqual(set(error["properties"]["remediation"]["required"]), {"action"})

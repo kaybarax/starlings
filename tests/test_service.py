@@ -1,3 +1,5 @@
+import importlib.resources
+import json
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +41,13 @@ class AuthorityServiceTests(unittest.TestCase):
         result = self.client.call(Request("capabilities.get"))
         self.assertTrue(result.ok)
         self.assertEqual(result.data["serviceMode"], "cooperative")
+        api = json.loads(
+            importlib.resources.files("starlings").joinpath("schemas", "authority-api-v1.json").read_text()
+        )
+        declared_methods = set(api["$defs"]["MethodId"]["enum"])
+        self.assertTrue(set(result.data["supportedMethods"]).issubset(declared_methods))
+        self.assertIn("assignment.create", declared_methods)
+        self.assertNotIn("assignment.create", result.data["supportedMethods"])
         self.assertEqual(
             result.data["supportedMethods"],
             [
@@ -237,7 +246,7 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(self.context.store.connection.execute("SELECT count(*) FROM trusted_policies").fetchone()[0], 0)
 
     def test_unimplemented_protected_operations_fail_closed_before_writes(self):
-        for method in ("authority.mode.configure", "release.open"):
+        for method in ("authority.mode.configure", "release.open", "assignment.create"):
             with self.subTest(method=method):
                 result = self.client.call(Request(method))
                 self.assertFalse(result.ok)
@@ -303,6 +312,7 @@ class AuthorityServiceTests(unittest.TestCase):
         results = (
             self.client.call(Request("method-with-secret-/private/token")),
             self.client.call(Request("capabilities.get", {"secret": "/private/token"})),
+            self.client.call(Request("assignment.create")),
         )
         for result in results:
             self.assertFalse(result.ok)
@@ -316,6 +326,8 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(results[0].error.remediation.action, "inspect_supported_methods")
         self.assertEqual(results[1].error.code, "invalid_request")
         self.assertEqual(results[1].error.remediation.action, "correct_request")
+        self.assertEqual(results[2].error.code, "unsupported")
+        self.assertEqual(results[2].error.remediation.action, "inspect_supported_methods")
 
     def test_bootstrap_requires_explicit_new_mode_and_only_legacy_gets_default(self):
         with self.assertRaises(ServiceConfigurationError):
