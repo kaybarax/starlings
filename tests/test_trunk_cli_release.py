@@ -6,7 +6,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from starlings import batches, cli_authority, cli_release
+from starlings import batches, cli_authority, cli_release, operations
 from starlings.cli import parser
 from starlings.service import Request, Response
 
@@ -105,7 +105,9 @@ class TrunkAuthorityCliTests(unittest.TestCase):
                 self.submitted = request
                 handle = {
                     "id": "op_trunk_authority_sync", "method": "authority.sync",
-                    "idempotencyKey": request.idempotency_key, "state": "accepted",
+                    "idempotencyKey": request.idempotency_key,
+                    "requestDigest": operations.snapshot_request(request)[1],
+                    "state": "accepted",
                 }
                 return Response(True, handle, operation_handle=handle)
 
