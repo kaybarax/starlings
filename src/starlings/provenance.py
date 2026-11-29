@@ -22,9 +22,9 @@ from copy import deepcopy
 from . import gitops
 from .contracts import Assembly, Candidate, Record, digest, nonempty, plan_from_dict, reference
 from . import check_adapter
+from .refs import valid_heads_ref
 
 
-_BRANCH = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _MAX_HISTORY_STEPS = 10_000
 _park_validation = ContextVar("starlings_provenance_park_validation", default=None)
@@ -63,11 +63,7 @@ def _canonical(record):
 
 def _authority_ref(authority, target_ref):
     nonempty(authority, "authority")
-    if (type(target_ref) is not str or not _BRANCH.fullmatch(target_ref)
-            or target_ref.endswith(("/", ".")) or any(part.startswith(".") or part.endswith(".lock") for part in target_ref.removeprefix("refs/heads/").split("/"))
-            or any(value in target_ref for value in ("..", "@{", "//"))
-            or re.search(r"[\s~^:?*\[\\\x7f]", target_ref)
-            or target_ref.removeprefix("refs/heads/") in ("", "@")):
+    if not valid_heads_ref(target_ref):
         raise ValueError("target_ref: expected a fully qualified branch ref")
 
 

@@ -13,6 +13,7 @@ from . import audit, batches, gitops, promotion, verifier
 from .errors import ApiError
 from .service_artifacts import ArtifactError, capture_service_result
 from .service import Response, _failure
+from .refs import valid_heads_ref
 
 
 METHOD = "promotion.promote"
@@ -32,7 +33,7 @@ def _object_id(value):
 
 
 def _ref(value):
-    return type(value) is str and value.startswith("refs/heads/") and 0 < len(value) <= 512
+    return valid_heads_ref(value)
 
 
 def _plan(service, plan_id):

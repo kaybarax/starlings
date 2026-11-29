@@ -10,11 +10,21 @@ from . import gitops, promotion
 from . import weakening
 from .contracts import Candidate, plan_from_dict
 from .service import Response, _failure
+from .refs import HEADS_PREFIX, valid_heads_ref
 
 _COMPARISON_ID = re.compile(r"test-weakening-comparison:[0-9a-f]{64}\Z")
 _CANDIDATE_ID = re.compile(r"candidate:[0-9a-f]{64}\Z")
 _APPROVAL_ID = re.compile(r"test-weakening-approval:[0-9a-f]{64}\Z")
 _MAX_ID = 128
+
+
+def _accepted_target_ref(target):
+    """Validate heads refs strictly while preserving the internal namespace rule."""
+    if type(target) is not str or len(target) > 512:
+        return False
+    if target.startswith(HEADS_PREFIX):
+        return valid_heads_ref(target)
+    return target.startswith("refs/starlings/")
 
 
 def fence(service, request):
@@ -106,8 +116,7 @@ def _validated_comparison(row, comparison_id, candidate_id):
         return None, None
     target = row["target"]
     if (record.comparison.get("status") not in {"compared", "incomplete", "unsupported"}
-            or type(target) is not str or len(target) > 512
-            or not target.startswith(("refs/heads/", "refs/starlings/"))):
+            or not _accepted_target_ref(target)):
         return None, None
     return record, candidate
 

@@ -15,6 +15,7 @@ from . import gitops, upstream, verifier, policy as policy_module
 from .errors import ApiError
 from .service_artifacts import ArtifactError
 from .service import Response, _failure
+from .refs import valid_heads_ref
 
 
 _MUTATIONS = {"authority.sync", "authority.publish", "authority.discard"}
@@ -124,6 +125,8 @@ def _trunk_fence(service, batch_name):
         if managed is None or stored_policy != policy:
             return _failure("policy_denied")
         target_ref = f"refs/heads/{managed.target}"
+        if not valid_heads_ref(target_ref):
+            return _failure("invalid_request", "managed physical branch ref exceeds the 512 Unicode code point service bound")
         local = gitops.ref_value(authority, target_ref) if authority.exists() else None
         if policy["authority"]["mode"] == "mirror":
             observations = upstream.heads(service.context.root, policy)
@@ -191,9 +194,7 @@ def validate(service, request, *, require_key=False, check_fence=True):
                 or expected["topology"] != "trunk-only"
                 or not _valid_hex_digest(digest)
                 or not _valid_hex_digest(expected["provenanceDigest"])
-                or type(expected["targetRef"]) is not str
-                or not expected["targetRef"].startswith("refs/heads/")
-                or len(expected["targetRef"]) > 512
+                or not valid_heads_ref(expected["targetRef"])
                 or not _valid_object_id(expected["expectedLocalTargetObjectId"])
                 or not _valid_object_id(expected["expectedUpstreamTargetObjectId"])):
             return _failure("invalid_request")
@@ -212,7 +213,7 @@ def validate(service, request, *, require_key=False, check_fence=True):
         return _failure("invalid_request")
     for key in ("releaseRef", "stagingRef"):
         value = expected[key]
-        if type(value) is not str or not value.startswith("refs/heads/") or len(value) > 512:
+        if not valid_heads_ref(value):
             return _failure("invalid_request")
     for key in ("expectedLocalReleaseObjectId", "expectedLocalStagingObjectId",
                 "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId"):
