@@ -667,9 +667,9 @@ class AuthorityService:
                 lease=target_lease, principal_id=self.authority_context.principal_id,
             )
             result = promotion.resume_prepared_trunk_provider(self.context, permit, target_lease)
-            return Response(True, {"windowId": window["id"], "state": "open",
+            return Response(True, {**result, "windowId": window["id"], "state": "open",
                                    "outcome": "provider-continued", "version": window["version"],
-                                   "evidenceRef": args["evidenceRef"], **result})
+                                   "evidenceRef": args["evidenceRef"]})
         except (batches.Failure, release_windows.WindowConflict, audit.AuditFailure) as exc:
             return _failure("parked_conflict", details={"reason": getattr(exc, "code", type(exc).__name__)})
         finally:

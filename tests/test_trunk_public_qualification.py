@@ -450,21 +450,66 @@ with batches.Context(state, project, create=False) as context:
             self.assertEqual(len(promotions), 1)
             self.assertIn(promotions[0][0], {"intent", "ambiguous"})
             self.assertNotEqual(local_after, local_before)
-            self.assertEqual(journals[0][0], "intent")
-        else:
+            self.assertEqual(journals[0][0], "dispatching")
+            details = json.loads(journals[0][1])
+            self.assertEqual((details["dispatchVersion"], details["dispatchState"]), (1, "dispatching"))
+        elif stage == "local-only":
             self.assertEqual(recovered["data"]["outcome"], "ambiguous", recovered)
-            self.assertEqual(window_state, ("ambiguous", None))
+            self.assertEqual(recovered["status"], "parked")
             self.assertEqual(provider_after, provider_before)
             self.assertEqual(writes_after, "")
             self.assertEqual(len(promotions), 1)
-            self.assertIn(promotions[0][0], {"intent", "ambiguous"})
+            self.assertEqual(promotions[0][0], "intent")
             self.assertNotEqual(local_after, local_before)
-            self.assertEqual(journals[0][0], "intent")
-        self.assertEqual(writes_after, "x" if provider_applied else "")
+            self.assertEqual(journals[0][0], "prepared")
+            prepared = json.loads(journals[0][1])
+            self.assertEqual((prepared["dispatchVersion"], prepared["dispatchState"]), (1, "prepared"))
+
+            continue_code, continued = self.cli(
+                tag + "-continue-provider", authority, project, state,
+                "--window", barrier_facts["windowId"], "--evidence-ref", evidence_ref,
+                "--continue-provider", subcommand="recover",
+            )
+            self.assertEqual(continue_code, 4, continued)
+            self.assertEqual(continued["status"], "pending")
+            self.assertEqual(continued["data"]["outcome"], "provider-continued")
+            self.assertEqual(git(upstream, "rev-parse", "refs/heads/main"), promotions[0][1])
+            self.assertEqual(write_count.read_text(), "x")
+            with sqlite3.connect(state / "starlings.db") as connection:
+                self.assertEqual(connection.execute("SELECT state FROM promotions").fetchone()[0], "landed")
+                self.assertEqual(connection.execute(
+                    "SELECT state FROM release_windows WHERE id=?", (barrier_facts["windowId"],),
+                ).fetchone()[0], "ambiguous")
+
+            final_code, final_recovery = self.cli(
+                tag + "-continued-recovery", authority, project, state,
+                "--window", barrier_facts["windowId"], "--evidence-ref", evidence_ref,
+                subcommand="recover",
+            )
+            self.assertEqual(final_code, 0, final_recovery)
+            self.assertEqual(final_recovery["data"]["outcome"], "reconciled")
+            self.assertEqual(write_count.read_text(), "x")
+            with sqlite3.connect(state / "starlings.db") as connection:
+                window_state = connection.execute(
+                    "SELECT state,outcome FROM release_windows WHERE id=?", (barrier_facts["windowId"],),
+                ).fetchone()
+                promotions = connection.execute("SELECT state,new FROM promotions ORDER BY created").fetchall()
+                journals = connection.execute(
+                    "SELECT state,details FROM authority_journal WHERE operation='trunk-provider' ORDER BY created",
+                ).fetchall()
+            self.assertEqual(window_state, ("closed", "reconciled"))
+            self.assertEqual(promotions[0][0], "landed")
+            self.assertEqual(journals[0][0], "complete")
+            provider_after = git(upstream, "rev-parse", "refs/heads/main")
+            local_after = git(authority, "rev-parse", "refs/heads/main")
+            writes_after = write_count.read_text()
+        self.assertEqual(writes_after, "x" if provider_applied or stage == "local-only" else "")
         self.assertEqual(len(journals), 1)
         (EVIDENCE / f"{tag}-result.json").write_text(json.dumps({
             "class": "recovery through public CLI against fictional local bare provider",
             "recovery": recovered, "exit": code, "restart": restart,
+            "continuation": continued if stage == "local-only" else None,
+            "finalRecovery": final_recovery if stage == "local-only" else None,
             "window": window_state,
             "localTargetBefore": local_before, "localTargetAfter": local_after,
             "providerHeadBefore": provider_before, "providerHeadAfter": provider_after,
