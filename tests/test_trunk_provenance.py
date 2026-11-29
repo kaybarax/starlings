@@ -9,6 +9,7 @@ from fixtures import Mirror, git
 from starlings import audit, gitops, promotion, provenance, release_windows, runner, signer, trunk_candidates, trunk_proof, verifier
 from starlings.contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Candidate, Promotion
 from starlings.policy import parse, render
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 
 class TrunkProofBytesTests(unittest.TestCase):
@@ -202,15 +203,49 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
             plan_model, candidate_value, _, valid = verifier.validate_stored_plan(plan_row, ctx.store.connection)
             self.assertTrue(valid)
             self.assertEqual(json.loads(plan_row["policy"])["gates"]["release"]["approvals"], 2)
-            # Approval grants and the CI run exercise their real owner gates;
-            # release-window write admission remains bound to its operation lease.
+            # Release-window admission remains bound to its operation lease;
+            # approval grants use the authenticated approval service below.
             ctx.store.release(target_lease)
 
-            first = promotion.approve_principal(
-                ctx, plan_id, "independent:one", 86400, "review:one", owner=operation_id,
-                _release_permit=permit,
-            )[1]
-            approvals = [first["approval_id"]]
+            def approve_as(principal, review, key):
+                mode = ModeConfiguration.bootstrap({
+                    "deploymentMode": "cooperative", "modeGeneration": "trunk-provenance-fixture",
+                    "modeConfigurationDigest": "sha256:" + "f" * 64,
+                })
+                service = AuthorityService(
+                    ctx, AuthorityContext(
+                        mode, principal_id=principal, roles=frozenset({"policy_role"}),
+                        local_state_owner=True,
+                    ), self.mirror.upstream,
+                )
+                request = Request(
+                    "approval.create",
+                    {"resourceId": plan_id, "candidateId": candidate_value["id"],
+                     "gate": "release", "reviewRef": review, "expiresIn": 86400},
+                    {"expectedRef": candidate_value["target"], "expectedHead": candidate_value["commit"]},
+                    key,
+                )
+                evaluation = service._audit_evaluation(request.method, request)
+                with audit.scope(
+                    ctx.store, method=request.method, principal_id=principal,
+                    mode=mode.deployment_mode, generation=mode.generation,
+                    configuration_digest=mode.digest,
+                    operation_id="trunk-ci-" + principal.replace(":", "-") + "-approval",
+                    correlation_id="trunk-ci-" + principal.replace(":", "-") + "-corr",
+                    expected={"requestDigest": key},
+                ) as operation:
+                    operation.authority_evaluations = (evaluation,)
+                    response = service.submit(request)
+                self.assertTrue(response.ok, response.error)
+                row = ctx.store.connection.execute(
+                    "SELECT id,identity_kind,review FROM approvals WHERE plan_id=? AND by_identity=?",
+                    (plan_id, principal),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual((row["identity_kind"], row["review"]), ("trusted-principal", review))
+                return row["id"]
+
+            approvals = [approve_as("independent:one", "review:one", "trunk-ci-approval-key-one")]
             if duplicate_principal:
                 duplicate = Approval(plan_id, candidate_value["id"], "independent:one", "review:forged-second",
                                      now, now + 86400)
@@ -223,11 +258,7 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
                     )
                 approvals.append(duplicate.id)
             else:
-                second = promotion.approve_principal(
-                    ctx, plan_id, "independent:two", 86400, "review:two", owner=operation_id,
-                    _release_permit=permit,
-                )[1]
-                approvals.append(second["approval_id"])
+                approvals.append(approve_as("independent:two", "review:two", "trunk-ci-approval-key-two"))
 
             run_status, run_result = runner.run(ctx, plan_id)
             self.assertEqual(run_status, "ok", getattr(run_result, "message", run_result))
