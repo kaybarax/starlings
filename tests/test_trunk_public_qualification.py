@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import subprocess
 import time
@@ -236,7 +237,7 @@ with batches.Context(state, project, create=False) as context:
             subcommand="recover",
         )
         self.assertEqual(code, 0 if after_proof else 5, recovered)
-        with sqlite3.connect(state / "starlings.db") as connection:
+        with closing(sqlite3.connect(state / "starlings.db")) as connection:
             current = connection.execute(
                 "SELECT state,outcome FROM release_windows WHERE id=?",
                 (barrier_facts["windowId"],),
@@ -417,7 +418,7 @@ with batches.Context(state, project, create=False) as context:
         provider_after = git(upstream, "rev-parse", "refs/heads/main")
         local_after = git(authority, "rev-parse", "refs/heads/main")
         writes_after = write_count.read_text() if write_count.exists() else ""
-        with sqlite3.connect(state / "starlings.db") as connection:
+        with closing(sqlite3.connect(state / "starlings.db")) as connection:
             window_state = connection.execute(
                 "SELECT state,outcome FROM release_windows WHERE id=?",
                 (barrier_facts["windowId"],),
@@ -475,7 +476,7 @@ with batches.Context(state, project, create=False) as context:
             self.assertEqual(continued["data"]["outcome"], "provider-continued")
             self.assertEqual(git(upstream, "rev-parse", "refs/heads/main"), promotions[0][1])
             self.assertEqual(write_count.read_text(), "x")
-            with sqlite3.connect(state / "starlings.db") as connection:
+            with closing(sqlite3.connect(state / "starlings.db")) as connection:
                 self.assertEqual(connection.execute("SELECT state FROM promotions").fetchone()[0], "landed")
                 self.assertEqual(connection.execute(
                     "SELECT state FROM release_windows WHERE id=?", (barrier_facts["windowId"],),
@@ -489,7 +490,7 @@ with batches.Context(state, project, create=False) as context:
             self.assertEqual(final_code, 0, final_recovery)
             self.assertEqual(final_recovery["data"]["outcome"], "reconciled")
             self.assertEqual(write_count.read_text(), "x")
-            with sqlite3.connect(state / "starlings.db") as connection:
+            with closing(sqlite3.connect(state / "starlings.db")) as connection:
                 window_state = connection.execute(
                     "SELECT state,outcome FROM release_windows WHERE id=?", (barrier_facts["windowId"],),
                 ).fetchone()
