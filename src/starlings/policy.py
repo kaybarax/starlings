@@ -3,6 +3,8 @@ import tomllib
 from dataclasses import dataclass
 from collections.abc import Mapping
 
+from .refs import valid_branch_name as _valid_branch_name
+
 PRESETS = ("release-only", "combined-lanes-release", "each-lane-release", "every-task-lane-release")
 
 
@@ -48,17 +50,7 @@ def choice(value, path, choices):
 
 
 def valid_branch_name(value):
-    return (
-        type(value) is str
-        and bool(value.strip())
-        and not any(ord(c) < 32 or ord(c) == 127 for c in value)
-        and not value.startswith(("-", "/", "."))
-        and not value.endswith(("/", "."))
-        and not any(x in value for x in ("..", "@{", "//"))
-        and not re.search(r"[\s~^:?*\[\\]", value)
-        and all(not x.endswith(".lock") and not x.startswith(".") for x in value.split("/"))
-        and value != "@"
-    )
+    return _valid_branch_name(value)
 
 
 def managed_topology(policy: Mapping) -> ManagedTopology | None:

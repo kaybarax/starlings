@@ -15,6 +15,7 @@ from . import audit, batches, gitops, runner, verifier
 from .errors import ApiError
 from .service_artifacts import ArtifactError, ArtifactRef, capture_service_result, read_service_result_page
 from .service import Response, _failure
+from .refs import valid_heads_ref
 
 
 def _digest(value):
@@ -22,7 +23,7 @@ def _digest(value):
 
 
 def _ref(value):
-    return type(value) is str and value.startswith("refs/heads/") and len(value) <= 512
+    return valid_heads_ref(value)
 
 
 def _object_id(value):

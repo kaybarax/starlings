@@ -9,10 +9,10 @@ import re
 
 from . import gitops, release_windows
 from .service import Response, _failure
+from .refs import valid_heads_ref
 
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_SAFE_REF = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,256}\Z")
 
 
 def _digest(value):
@@ -37,7 +37,7 @@ def fence(service, request):
     ).fetchone()
     if row is None or row["state"] not in {"open", "parked", "ambiguous"}:
         return _failure("stale_candidate")
-    if (type(row["target"]) is not str or not _SAFE_REF.fullmatch(row["target"])
+    if (not valid_heads_ref(row["target"])
             or not _digest(row["request_digest"])
             or type(row["version"]) is not int or row["version"] < 1):
         return _failure("parked_conflict")
@@ -68,7 +68,7 @@ def fence(service, request):
     authority_prefix = f"target:{service.authority}:"
     if (type(protected) is not list or not protected or len(set(protected)) != len(protected)
             or any(type(resource) is not str or not resource.startswith(authority_prefix)
-                   or not _SAFE_REF.fullmatch(resource[len(authority_prefix):])
+                   or not valid_heads_ref(resource[len(authority_prefix):])
                    for resource in protected)):
         return _failure("parked_conflict")
     for resource in protected:

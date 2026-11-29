@@ -31,6 +31,7 @@ from .operations import (
     current_release_drain,
     snapshot_request,
 )
+from .refs import valid_heads_ref
 from .store import LeaseLost
 
 
@@ -412,7 +413,7 @@ class AuthorityService:
                     if set(request.arguments) - {"target"} or request.expected:
                         return _failure("invalid_request")
                     target = request.arguments.get("target")
-                    if target is not None and (type(target) is not str or not target.startswith("refs/heads/")):
+                    if target is not None and not valid_heads_ref(target):
                         return _failure("invalid_request")
                     return service_inspection.inspect_window(self, target=target, active=True)
             except Exception:
@@ -1956,7 +1957,8 @@ class AuthorityService:
             return _failure("invalid_request")
         if set(expected) != {"expectedRef", "expectedHead"}:
             return _failure("invalid_request")
-        if type(expected["expectedRef"]) is not str or not expected["expectedRef"].startswith(("refs/heads/", "refs/starlings/")):
+        ref = expected["expectedRef"]
+        if not (valid_heads_ref(ref) or (type(ref) is str and ref.startswith("refs/starlings/"))):
             return _failure("invalid_request")
         if type(expected["expectedHead"]) is not str or len(expected["expectedHead"]) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in expected["expectedHead"]):
             return _failure("invalid_request")
@@ -2045,7 +2047,8 @@ class AuthorityService:
             return _failure("invalid_request")
         if args["gate"] not in ("task", "staging", "release"):
             return _failure("invalid_request")
-        if type(expected["expectedRef"]) is not str or not expected["expectedRef"].startswith(("refs/heads/", "refs/starlings/")):
+        ref = expected["expectedRef"]
+        if not (valid_heads_ref(ref) or (type(ref) is str and ref.startswith("refs/starlings/"))):
             return _failure("invalid_request")
         head = expected["expectedHead"]
         if type(head) is not str or len(head) not in (40, 64) or any(char not in "0123456789abcdef" for char in head):
@@ -2176,7 +2179,7 @@ class AuthorityService:
         if self.authority is None:
             return _failure("unsupported", "policy.trust has no authority bound to this service")
         ref, expected_head = request.expected["expectedRef"], request.expected["expectedObjectId"]
-        if type(ref) is not str or not ref.startswith("refs/heads/"):
+        if not valid_heads_ref(ref):
             return _failure("invalid_request", "expectedRef must name a branch")
         if expected_head is not None and (type(expected_head) is not str or len(expected_head) not in (40, 64)
                                           or any(c not in "0123456789abcdef" for c in expected_head)):
