@@ -72,11 +72,11 @@ class AuthorityContractTests(unittest.TestCase):
                 self.assertFalse(params["additionalProperties"])
                 for name in (legacy_arguments, trunk_arguments, legacy_expected, trunk_expected):
                     self.assertFalse(self.api["$defs"][name]["additionalProperties"], name)
-                self.assertTrue({
+                self.assertEqual(set(self.api["$defs"][legacy_expected]["required"]), {
                     "resourceVersion", "policyDigest", "policySource", "releaseRef",
                     "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
                     "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest",
-                }.issubset(self.api["$defs"][legacy_expected]["required"]))
+                })
                 self.assertEqual(set(self.api["$defs"][trunk_expected]["required"]), {
                     "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
                     "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
