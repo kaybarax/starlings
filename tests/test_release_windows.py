@@ -119,6 +119,7 @@ class ReleaseWindowStateTests(unittest.TestCase):
         opened = self.start()
         self.store.close()
         self.store = store.Store(self.path)
+        self.addCleanup(self.store.close)
         self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["id"], opened["id"])
 
     def test_window_lease_renews_exact_token_and_is_bounded_by_immutable_deadline(self):
@@ -348,6 +349,7 @@ class ReleaseWindowStateTests(unittest.TestCase):
             self.store.connection.execute("DELETE FROM release_window_inputs WHERE window_id = ?", (opened["id"],))
         self.store.close()
         self.store = store.Store(self.path)
+        self.addCleanup(self.store.close)
         pinned = release_windows.frozen_inputs(self.store, opened["id"])
         self.assertEqual((pinned["inputs"], pinned["digest"]), (frozen["inputs"], frozen["digest"]))
         self.assertEqual(release_windows.active(self.store, "authority-A", "refs/heads/main")["state"], "open")
