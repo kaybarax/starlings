@@ -59,6 +59,169 @@ def issue_reconcile_permit(store, principal_id):
     return _ReconcilePermit(_RECONCILE_MINT, store, context, principal_id)
 
 
+_CONTINUATION_MINT = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderContinuationPermit:
+    """Private authority for one explicitly requested prepared-provider continuation."""
+
+    _mint: object
+    store: object
+    window_id: str
+    authority: str
+    target: str
+    original_operation_id: str
+    original_correlation_id: str
+    request_digest: str
+    input_digest: str
+    window_version: int
+    journal_id: str
+    journal_digest: str
+    principal_id: str
+    recovery_operation_id: str
+    audit_context: object
+    lease: dict
+
+
+def _authorized_continuation_context(store, principal_id):
+    event = audit.current()
+    if event is None or event[0] is not store:
+        raise audit.AuditFailure("provider continuation requires the current service audit context")
+    _, context = event
+    if (context.method != "recovery.reconcile" or context.principal_id != principal_id
+            or context.operation_id is None):
+        raise audit.AuditFailure("provider continuation requires the authenticated recovery context")
+    required = {
+        "recovery.reconcile": "coordinator",
+        "release.execute": "staging",
+    }
+    for method, authority in required.items():
+        evaluations = [item for item in context.authority_evaluations if item.get("rule") == method]
+        if (len(evaluations) != 1
+                or evaluations[0].get("requiredAuthority") != authority
+                or evaluations[0].get("result") != "authorized_role"):
+            raise audit.AuditFailure("provider continuation requires current recovery and protected release authorization")
+    return context
+
+
+def issue_provider_continuation_permit(store, *, window_id, authority, target,
+                                       request_digest, input_digest, expected_version,
+                                       journal_id, lease, principal_id):
+    """Mint only for an exact, versioned prepared row and a fresh live target lease."""
+    context = _authorized_continuation_context(store, principal_id)
+    if (type(lease) is not dict or lease.get("resource") != f"target:{authority}:{target}"
+            or lease.get("owner") != context.operation_id):
+        raise audit.AuditFailure("provider continuation requires its newly acquired exact target lease")
+    with store.transaction() as connection:
+        window = connection.execute("SELECT * FROM release_windows WHERE id=?", (window_id,)).fetchone()
+        if (window is None or window["authority"] != authority or window["target"] != target
+                or window["version"] != expected_version
+                or window["state"] not in {"open", "parked", "ambiguous"}
+                or window["request_digest"] != request_digest
+                or window["operation_id"] == context.operation_id):
+            raise WindowConflict("provider continuation window lineage or version changed")
+        binding = _window_binding(store, window)
+        if (binding.get("resource") != "release-window:" + window_id
+                or binding.get("owner") != window["operation_id"]
+                or binding.get("requestDigest") != request_digest
+                or binding.get("target") != target
+                or binding.get("correlationId") != window["correlation_id"]):
+            raise WindowConflict("provider continuation original lease lineage is invalid")
+        current_lease = connection.execute(
+            "SELECT owner,token,expires FROM leases WHERE resource=?", (lease["resource"],),
+        ).fetchone()
+        if (current_lease is None or current_lease["owner"] != context.operation_id
+                or current_lease["token"] != lease.get("token")
+                or current_lease["expires"] <= store.clock()):
+            raise WindowConflict("provider continuation target lease epoch is stale")
+        frozen = frozen_inputs(store, window_id)
+        if frozen is None or frozen.get("digest") != input_digest:
+            raise WindowConflict("provider continuation frozen input digest changed")
+        row = connection.execute(
+            "SELECT * FROM authority_journal WHERE id=? AND operation='trunk-provider'", (journal_id,),
+        ).fetchone()
+        if row is None or row["state"] != "prepared":
+            raise WindowConflict("provider continuation requires its exact prepared journal row")
+        try:
+            details = json.loads(row["details"])
+            actual_input = hashlib.sha256(row["details"].encode("utf-8")).hexdigest()
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise WindowConflict("provider continuation journal is malformed") from exc
+        if (details.get("dispatchVersion") != 1 or details.get("dispatchState") != "prepared"
+                or details.get("operationId") != window["operation_id"]
+                or details.get("correlationId") != window["correlation_id"]
+                or details.get("authority") != authority or details.get("targetRef") != target):
+            raise WindowConflict("provider continuation journal does not bind the original release")
+        return _ProviderContinuationPermit(
+            _CONTINUATION_MINT, store, window_id, authority, target,
+            window["operation_id"], window["correlation_id"], request_digest,
+            input_digest, expected_version, journal_id, actual_input, principal_id,
+            context.operation_id, context, dict(lease),
+        )
+
+
+def check_provider_continuation_permit(store, permit, *, allowed_dispatch_states=("prepared",)):
+    """Revalidate current authorization, exact lineage, lease epoch, and dispatch state."""
+    event = audit.current()
+    context = event[1] if event is not None and event[0] is store else None
+    if (not isinstance(permit, _ProviderContinuationPermit)
+            or permit._mint is not _CONTINUATION_MINT or permit.store is not store
+            or permit.audit_context is not context or context is None
+            or context.operation_id != permit.recovery_operation_id
+            or context.principal_id != permit.principal_id):
+        raise WindowConflict("provider continuation capability is not bound to the active recovery")
+    _authorized_continuation_context(store, permit.principal_id)
+    with store.transaction() as connection:
+        window = connection.execute("SELECT * FROM release_windows WHERE id=?", (permit.window_id,)).fetchone()
+        if (window is None or window["authority"] != permit.authority
+                or window["target"] != permit.target or window["version"] != permit.window_version
+                or window["state"] not in {"open", "parked", "ambiguous"}
+                or window["operation_id"] != permit.original_operation_id
+                or window["correlation_id"] != permit.original_correlation_id
+                or window["request_digest"] != permit.request_digest):
+            raise WindowConflict("provider continuation window changed")
+        frozen = frozen_inputs(store, permit.window_id)
+        if frozen is None or frozen.get("digest") != permit.input_digest:
+            raise WindowConflict("provider continuation frozen inputs changed")
+        row = connection.execute(
+            "SELECT state,details FROM authority_journal WHERE id=? AND operation='trunk-provider'",
+            (permit.journal_id,),
+        ).fetchone()
+        if row is None or row["state"] not in allowed_dispatch_states:
+            raise WindowConflict("provider continuation dispatch state changed")
+        if hashlib.sha256(row["details"].encode("utf-8")).hexdigest() != permit.journal_digest:
+            # Only the deliberate prepared->dispatching transition may change
+            # the journal bytes after capability issuance.
+            try:
+                details = json.loads(row["details"])
+            except (TypeError, ValueError):
+                raise WindowConflict("provider continuation journal is malformed")
+            progressed = (
+                row["state"] == "dispatching"
+                and "dispatching" in allowed_dispatch_states
+                and details.get("dispatchState") == "dispatching"
+                and details.get("continuedBy") == permit.recovery_operation_id
+            ) or (
+                row["state"] == "complete" and "complete" in allowed_dispatch_states
+                and details.get("providerState") == "landed"
+                and details.get("providerObserved") == details.get("candidate")
+                and details.get("providerReadback") == "exact-candidate"
+                and details.get("continuedBy") == permit.recovery_operation_id
+            )
+            if not progressed:
+                raise WindowConflict("provider continuation journal lineage changed")
+        lease = permit.lease
+        current = connection.execute(
+            "SELECT owner,token,expires FROM leases WHERE resource=?", (lease["resource"],),
+        ).fetchone()
+        if (current is None or current["owner"] != permit.recovery_operation_id
+                or current["token"] != lease.get("token")
+                or current["expires"] <= store.clock()):
+            raise WindowConflict("provider continuation target lease epoch was replaced or expired")
+    return context
+
+
 def _check_reconcile_permit(store, permit):
     event = audit.current()
     context = event[1] if event is not None and event[0] is store else None

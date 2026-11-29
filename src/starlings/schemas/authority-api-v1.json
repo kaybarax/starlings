@@ -5456,6 +5456,11 @@
             "evidenceRef": {
               "type": "string",
               "minLength": 1
+            },
+            "continueProvider": {
+              "type": "boolean",
+              "default": false,
+              "description": "Explicitly request continuation of an exact versioned prepared mirror trunk provider phase; all other phases remain observation-only."
             }
           }
         },

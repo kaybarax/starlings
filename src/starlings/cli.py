@@ -102,6 +102,8 @@ def parser():
     recovery_kind.add_argument("--window", help="exact abandoned release-window ID to reconcile")
     recover.add_argument("--as", dest="outcome", choices=("landed", "not-applied"), help="operator resolution for --resolve")
     recover.add_argument("--evidence-ref", help="evidence reference required with --window")
+    recover.add_argument("--continue-provider", action="store_true",
+                         help="explicitly continue a mirror trunk provider phase only when its durable journal proves no dispatch began")
     example = commands.add_parser("examples", help="generate deterministic example projects").add_subparsers(dest="action", required=True, parser_class=Parser)
     example_init = example.add_parser("init", help="write a small pure-Python project with unittest checks and starlings.toml; never overwrites")
     example_init.add_argument("target", type=Path, help="directory to create; must be absent or empty")
@@ -381,6 +383,8 @@ def perform(args, json_output=False):
             if args.owner is not None or args.lease_seconds is not None:
                 raise UsageError("recover --window does not accept batch lease options")
             return cli_queue_window.recover_window(args)
+        if args.command == "recover" and args.continue_provider:
+            raise UsageError("--continue-provider requires --window")
         if args.command == "recover":
             if args.batch is None:
                 raise UsageError("recover requires BATCH unless --window is selected")

@@ -572,7 +572,20 @@ def _trunk_provider_check_journal_scope(ctx, authority, ref, operation_id):
             continue
         if not _trunk_provider_validate_journal_detail(details, authority, ref):
             raise Failure("blocked", "provider-journal-corrupt", "a journal for this authority and target has malformed frozen evidence; provider writes are parked for reconciliation", {"journal_id": row["id"]})
-        if row["state"] in ("intent", "ambiguous"):
+        marker_present = "dispatchVersion" in details or "dispatchState" in details
+        if marker_present:
+            expected_dispatch = {
+                "prepared": {"prepared"},
+                "dispatching": {"dispatching"},
+                "ambiguous": {"dispatching"},
+                "complete": {"prepared", "dispatching"},
+            }.get(row["state"], set())
+            if (details.get("dispatchVersion") != 1
+                    or details.get("dispatchState") not in expected_dispatch):
+                raise Failure("blocked", "provider-journal-unknown", "a versioned provider dispatch marker does not match its journal state; writes are parked", {"journal_id": row["id"]})
+        elif row["state"] in {"prepared", "dispatching"}:
+            raise Failure("blocked", "provider-journal-unknown", "a provider dispatch state has no supported versioned marker; writes are parked", {"journal_id": row["id"]})
+        if row["state"] in ("intent", "prepared", "dispatching", "ambiguous"):
             if details.get("operationId") == operation_id:
                 # Same-operation retries are handled below by exact frozen
                 # input comparison and current provider read-back.
@@ -704,7 +717,11 @@ def land_trunk_provider(ctx, *, target_ref, old, candidate, proof,
             "providerPhase": {"store": redact(url), "targetRef": ref,
                               "old": old, "candidate": candidate},
         }
-        journal_id = journal(ctx, _TRUNK_PROVIDER_OPERATION, "intent", journal_details)
+        # `prepared` is a durable proof that this operation has not entered
+        # the provider command. Historical `intent` rows remain unknown.
+        journal_id = journal(ctx, _TRUNK_PROVIDER_OPERATION, "prepared", {
+            **journal_details, "dispatchVersion": 1, "dispatchState": "prepared",
+        })
     except Exception as exc:
         raise Failure("failed", "provider-journal", "provider intent could not be durably journaled; no provider push was dispatched") from exc
 
@@ -745,6 +762,13 @@ def land_trunk_provider(ctx, *, target_ref, old, candidate, proof,
     except Exception:
         # No provider command has been entered yet; the durable intent remains
         # unresolved so an owner must reconcile before any retry.
+        raise
+    # Persist the command-entry boundary only after every owner, lease, trust,
+    # and provider-head check has passed. A `dispatching` row is never replayed
+    # from the old-head observation because the command may have run.
+    try:
+        _trunk_provider_mark_dispatching(ctx, journal_id)
+    except Exception:
         raise
     try:
         pushed = run(
@@ -792,6 +816,179 @@ def land_trunk_provider(ctx, *, target_ref, old, candidate, proof,
     }, journal_id)
     result.update({"providerObserved": observed, "provider_state": "ambiguous"})
     return "ambiguous", result
+
+
+def _trunk_provider_mark_dispatching(ctx, journal_id):
+    """Atomically cross the durable no-replay boundary before provider exec."""
+    with ctx.store.transaction() as connection:
+        row = connection.execute(
+            "SELECT state,details FROM authority_journal WHERE id=? AND operation=?",
+            (journal_id, _TRUNK_PROVIDER_OPERATION),
+        ).fetchone()
+        if row is None or row["state"] != "prepared":
+            raise Failure("stale", "provider-dispatch-state", "provider dispatch requires the exact prepared journal row")
+        details = json.loads(row["details"])
+        if details.get("dispatchVersion") != 1 or details.get("dispatchState") != "prepared":
+            raise Failure("blocked", "provider-dispatch-state", "provider dispatch marker is unknown; provider writes are parked")
+        details["dispatchState"] = "dispatching"
+        updated = connection.execute(
+            "UPDATE authority_journal SET state='dispatching',details=?,updated=? "
+            "WHERE id=? AND state='prepared'",
+            (json.dumps(details, sort_keys=True), ctx.store.clock(), journal_id),
+        ).rowcount
+        if updated != 1:
+            raise Failure("stale", "provider-dispatch-state", "provider dispatch marker changed concurrently")
+
+
+def continue_prepared_trunk_provider(ctx, *, continuation_permit, target_lease, owner_fence):
+    """Dispatch one exact versioned prepared row under a fresh recovery capability."""
+    from . import release_windows
+
+    if not callable(owner_fence):
+        raise Failure("blocked", "owner-fence-required", "provider continuation requires promotion-owner reauthorization")
+    try:
+        release_windows.check_provider_continuation_permit(ctx.store, continuation_permit)
+    except release_windows.WindowConflict as exc:
+        raise Failure("stale", "provider-continuation-fence", str(exc)) from exc
+    authority = Path(continuation_permit.authority)
+    ref = continuation_permit.target
+    row = ctx.store.connection.execute(
+        "SELECT * FROM authority_journal WHERE id=? AND operation=?",
+        (continuation_permit.journal_id, _TRUNK_PROVIDER_OPERATION),
+    ).fetchone()
+    if row is None or row["state"] != "prepared":
+        raise Failure("stale", "provider-dispatch-state", "provider continuation requires the exact prepared row")
+    try:
+        details = json.loads(row["details"])
+    except (ValueError, TypeError) as exc:
+        raise Failure("blocked", "provider-journal-corrupt", "prepared provider journal is malformed") from exc
+    if (not _trunk_provider_validate_journal_detail(details, authority, ref)
+            or details.get("dispatchVersion") != 1
+            or details.get("dispatchState") != "prepared"
+            or details.get("operationId") != continuation_permit.original_operation_id
+            or details.get("correlationId") != continuation_permit.original_correlation_id):
+        raise Failure("blocked", "provider-dispatch-state", "provider journal does not prove this exact operation was not dispatched")
+    old, candidate = details["expectedProviderOld"], details["candidate"]
+    proof = bytes.fromhex(details["proofBytes"])
+    current_trust_row = current_trust(ctx.store.connection, str(authority))
+    if current_trust_row is None:
+        raise Failure("stale", "provider-policy", "the provider continuation has no current trusted policy")
+    policy = trusted_policy(ctx, current_trust_row["digest"])
+    topology = managed_topology(policy)
+    if (topology is None or policy["authority"]["mode"] != "mirror"
+            or f"refs/heads/{topology.target}" != ref
+            or redact(policy["authority"]["upstream"]) != details.get("providerUrl")):
+        raise Failure("stale", "provider-policy", "the current trusted mirror target differs from the prepared operation")
+    if gitops.ref_value(authority, ref) != candidate:
+        raise Failure("stale", "local-landing-unconfirmed", "local target no longer confirms the exact frozen candidate")
+    _trunk_provider_check_journal_scope(ctx, authority, ref, continuation_permit.original_operation_id)
+    remote = _trunk_provider_readback(authority, policy["authority"]["upstream"], ref)
+    if remote not in (old, candidate):
+        raise Failure("stale", "provider-head-moved", "provider target no longer matches the prepared old head or exact candidate", {
+            "targetRef": ref, "providerObserved": remote,
+        })
+    _trunk_provider_continuation_lease_check(ctx, continuation_permit, target_lease)
+    if owner_fence("continuation-admission", authority=str(authority), target_ref=ref,
+                   old=old, candidate=candidate, operation_id=continuation_permit.original_operation_id,
+                   proof=proof, provider_head=remote, continuation_permit=continuation_permit,
+                   target_lease=target_lease) is not True:
+        raise Failure("blocked", "provider-continuation-fence", "promotion owner refused the exact prepared continuation")
+    if remote == candidate:
+        journal(ctx, _TRUNK_PROVIDER_OPERATION, "complete", {
+            "dispatchState": "not-dispatched", "providerState": "landed",
+            "providerObserved": candidate, "providerReadback": "exact-candidate",
+            "continuedBy": continuation_permit.recovery_operation_id,
+        }, continuation_permit.journal_id)
+        return "landed", {"journal_id": continuation_permit.journal_id,
+                           "targetRef": ref, "expectedProviderOld": old,
+                           "candidate": candidate, "providerObserved": candidate,
+                           "provider_state": "landed", "reattached": True}
+    try:
+        _trunk_provider_mark_continuation_dispatching(ctx, continuation_permit)
+        release_windows.check_provider_continuation_permit(
+            ctx.store, continuation_permit, allowed_dispatch_states=("dispatching",),
+        )
+        if owner_fence("continuation-dispatching", authority=str(authority), target_ref=ref,
+                       old=old, candidate=candidate, operation_id=continuation_permit.original_operation_id,
+                       proof=proof, provider_head=old, continuation_permit=continuation_permit,
+                       target_lease=target_lease) is not True:
+            raise Failure("blocked", "provider-continuation-fence", "promotion owner refused the dispatch boundary")
+    except release_windows.WindowConflict as exc:
+        raise Failure("stale", "provider-continuation-fence", str(exc)) from exc
+    result = {"journal_id": continuation_permit.journal_id, "targetRef": ref,
+              "expectedProviderOld": old, "candidate": candidate,
+              "providerObserved": old, "provider_state": "ambiguous",
+              "continuedBy": continuation_permit.recovery_operation_id}
+    try:
+        pushed = run(
+            authority, "push", "--atomic", "--porcelain",
+            f"--force-with-lease={ref}:{old}", "--", policy["authority"]["upstream"],
+            f"{candidate}:{ref}",
+        )
+        result["push"] = {"status": pushed.returncode,
+                          "detail": redact((pushed.stderr.strip() + "\n" + pushed.stdout.strip()).strip())[-2000:]}
+    except Exception as exc:
+        result["dispatch_error"] = redact(str(exc))[-1000:]
+    try:
+        observed = _trunk_provider_readback(authority, policy["authority"]["upstream"], ref)
+    except Failure as exc:
+        journal(ctx, _TRUNK_PROVIDER_OPERATION, "ambiguous", {
+            "providerState": "ambiguous", "providerReadback": "unreadable",
+            "confirmationError": exc.message[:1000],
+            "continuedBy": continuation_permit.recovery_operation_id,
+        }, continuation_permit.journal_id)
+        result.update({"providerObserved": None, "provider_state": "ambiguous"})
+        return "ambiguous", result
+    if observed == candidate:
+        journal(ctx, _TRUNK_PROVIDER_OPERATION, "complete", {
+            "providerState": "landed", "providerObserved": observed,
+            "providerReadback": "exact-candidate",
+            "continuedBy": continuation_permit.recovery_operation_id,
+        }, continuation_permit.journal_id)
+        result.update({"providerObserved": observed, "provider_state": "landed"})
+        return "landed", result
+    journal(ctx, _TRUNK_PROVIDER_OPERATION, "ambiguous", {
+        "providerState": "ambiguous", "providerObserved": observed,
+        "providerReadback": "not-candidate; apply-revert-not-excluded" if observed == old else "unrelated-or-absent",
+        "continuedBy": continuation_permit.recovery_operation_id,
+    }, continuation_permit.journal_id)
+    result.update({"providerObserved": observed, "provider_state": "ambiguous"})
+    return "ambiguous", result
+
+
+def _trunk_provider_mark_continuation_dispatching(ctx, permit):
+    from . import release_windows
+
+    release_windows.check_provider_continuation_permit(ctx.store, permit)
+    with ctx.store.transaction() as connection:
+        row = connection.execute(
+            "SELECT state,details FROM authority_journal WHERE id=? AND operation=?",
+            (permit.journal_id, _TRUNK_PROVIDER_OPERATION),
+        ).fetchone()
+        if row is None or row["state"] != "prepared":
+            raise Failure("stale", "provider-dispatch-state", "provider continuation requires the exact prepared journal row")
+        details = json.loads(row["details"])
+        if details.get("dispatchVersion") != 1 or details.get("dispatchState") != "prepared":
+            raise Failure("blocked", "provider-dispatch-state", "provider dispatch marker is unknown; provider writes are parked")
+        details["dispatchState"] = "dispatching"
+        details["continuedBy"] = permit.recovery_operation_id
+        if connection.execute(
+                "UPDATE authority_journal SET state='dispatching',details=?,updated=? "
+                "WHERE id=? AND state='prepared'",
+                (json.dumps(details, sort_keys=True), ctx.store.clock(), permit.journal_id),
+        ).rowcount != 1:
+            raise Failure("stale", "provider-dispatch-state", "provider dispatch marker changed concurrently")
+
+
+def _trunk_provider_continuation_lease_check(ctx, permit, lease):
+    from . import release_windows
+
+    if lease != permit.lease:
+        raise Failure("blocked", "target-lease", "provider continuation requires its issuer-bound fresh target lease")
+    try:
+        release_windows.check_provider_continuation_permit(ctx.store, permit)
+    except release_windows.WindowConflict as exc:
+        raise Failure("stale", "target-lease", str(exc)) from exc
 
 
 def ensure_policy_current(ctx, authority, policy, initial_trust_digest, trusted_only=False):

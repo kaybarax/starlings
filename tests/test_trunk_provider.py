@@ -393,9 +393,11 @@ class TrunkProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "injected completion journal failure"):
                 self._call(owner1, self.old, candidate1)
         pending = self.context.store.connection.execute(
-            "SELECT id,state FROM authority_journal WHERE operation='trunk-provider'",
+            "SELECT id,state,details FROM authority_journal WHERE operation='trunk-provider'",
         ).fetchone()
-        self.assertEqual(pending["state"], "intent")
+        self.assertEqual(pending["state"], "dispatching")
+        details = json.loads(pending["details"])
+        self.assertEqual((details["dispatchVersion"], details["dispatchState"]), (1, "dispatching"))
         self.assertEqual(git(self.provider, "rev-parse", "refs/heads/main"), candidate1)
         self._finish_operation()
 
@@ -411,7 +413,7 @@ class TrunkProviderTests(unittest.TestCase):
         self.assertEqual(len(pushes), 1)
         self.assertEqual(self.context.store.connection.execute(
             "SELECT state FROM authority_journal WHERE id=?", (pending["id"],),
-        ).fetchone()[0], "intent")
+        ).fetchone()[0], "dispatching")
 
     def test_ambiguous_prior_operation_blocks_new_write_same_target(self):
         candidate1 = self._candidate("ambiguous first candidate")

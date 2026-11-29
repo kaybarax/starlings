@@ -506,8 +506,12 @@ class AuthorityService:
         invalid = self._validate_request(request)
         if invalid:
             return _failure("invalid_request", invalid)
-        if (set(request.arguments) != {"resourceType", "windowId", "requestDigest", "inputDigest", "evidenceRef"}
+        request_fields = {"resourceType", "windowId", "requestDigest", "inputDigest", "evidenceRef"}
+        continue_provider = request.arguments.get("continueProvider", False) if type(request.arguments) is dict else False
+        if (set(request.arguments) - request_fields - {"continueProvider"}
+                or not request_fields <= set(request.arguments)
                 or request.arguments.get("resourceType") != "release-window"
+                or type(continue_provider) is not bool
                 or set(request.expected) != {"resourceVersion", "expectedRef", "expectedObjectId"}):
             return _failure("invalid_request")
         args, expected = request.arguments, request.expected
@@ -531,27 +535,147 @@ class AuthorityService:
             return Response(False, error=ServiceError.create(denial.code, resource_ref=operation_id))
         if self.authority is None:
             return _failure("unsupported")
+        release_authority_result = None
+        if continue_provider:
+            release_authority_result, release_denial = self._authorize("release.execute")
+            if release_denial:
+                try:
+                    operation_id = self._record_denied("release.execute")
+                except audit.AuditFailure as exc:
+                    return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
+                return Response(False, error=ServiceError.create(release_denial.code, resource_ref=operation_id))
         operation_id = "reconcile_" + secrets.token_hex(16)
-        evaluation = self._audit_evaluation("recovery.reconcile")
+        evaluations = [self._audit_evaluation("recovery.reconcile")]
+        if continue_provider:
+            evaluations.append(self._audit_evaluation("release.execute"))
         audit_context = audit.AuditContext(
             "corr_" + operation_id[10:], operation_id, "recovery.reconcile",
             self.authority_context.principal_id, self.authority_context.mode.deployment_mode,
             self.authority_context.mode.generation, self.authority_context.mode.digest,
-            (evaluation,), authority_decision=authority_result,
+            tuple(evaluations), authority_decision=authority_result,
         )
         try:
             audit.append(self.context.store, audit_context, "intent", expected={
                 "windowId": args["windowId"], "resourceVersion": expected["resourceVersion"],
                 "requestDigest": args["requestDigest"], "inputDigest": args["inputDigest"],
                 "target": expected["expectedRef"], "evidenceRef": args["evidenceRef"],
+                "continueProvider": continue_provider,
+                "releaseAuthorityDecision": release_authority_result,
             })
             with audit.operation_scope(self.context.store, audit_context):
-                response = self._reconcile_window_from_observed_state(args, expected, audit_context)
+                if continue_provider:
+                    response = self._continue_prepared_provider(args, expected, audit_context)
+                else:
+                    response = self._reconcile_window_from_observed_state(args, expected, audit_context)
             outcome = response.data.get("outcome", "reconciliation-required") if response.ok and type(response.data) is dict else "reconciliation-required"
             audit.append(self.context.store, audit_context, "outcome", outcome=outcome)
             return response
         except Exception:
             return _failure("parked_conflict")
+
+    def _continue_prepared_provider(self, args, expected, audit_context):
+        """Run the explicitly requested continuation for one proven prepared phase."""
+        store = self.context.store
+        window = release_windows.get(store, args["windowId"])
+        if (window is None or window["authority"] != str(self.authority)
+                or window["version"] != expected["resourceVersion"]
+                or window["target"] != expected["expectedRef"]
+                or window["request_digest"] != args["requestDigest"]
+                or window["state"] not in {"open", "parked", "ambiguous"}):
+            return _failure("stale_candidate")
+        if gitops.ref_value(self.authority, window["target"]) != expected["expectedObjectId"]:
+            return _failure("stale_candidate")
+        binding = release_windows._window_binding(store, store.connection.execute(
+            "SELECT * FROM release_windows WHERE id=?", (window["id"],),
+        ).fetchone())
+        owner_lease = store.connection.execute(
+            "SELECT owner,token,expires FROM leases WHERE resource=?", ("release-window:" + window["id"],),
+        ).fetchone()
+        if (binding.get("owner") != window["operation_id"]
+                or binding.get("requestDigest") != window["request_digest"]
+                or binding.get("target") != window["target"]
+                or binding.get("correlationId") != window["correlation_id"]
+                or (owner_lease is not None and (
+                    owner_lease["owner"] != window["operation_id"]
+                    or hashlib.sha256(owner_lease["token"].encode("ascii")).hexdigest() != binding.get("tokenDigest")
+                    or owner_lease["expires"] > store.clock()))):
+            return _failure("parked_conflict")
+        frozen = release_windows.frozen_inputs(store, window["id"])
+        if (frozen is None or frozen["digest"] != args["inputDigest"]
+                or hashlib.sha256(json.dumps(frozen["inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest() != frozen["digest"]):
+            return _failure("stale_candidate")
+        inputs = frozen["inputs"]
+        if (inputs.get("mode") != "publish" or inputs.get("target") != window["target"]
+                or inputs.get("authority") != str(self.authority)
+                or type(inputs.get("policy", {}).get("canonical")) is not dict
+                or "managed" not in inputs["policy"]["canonical"]):
+            return _failure("parked_conflict")
+        current_trust = verifier.current_trust(store.connection, str(self.authority))
+        if (current_trust is None
+                or current_trust["digest"] != inputs.get("policy", {}).get("digest")):
+            return _failure("stale_candidate")
+        try:
+            provider_url = inputs["policy"]["canonical"]["authority"]["upstream"]
+            candidate = inputs["candidate"]["commit"]
+            old = inputs["candidate"]["base"]
+        except (KeyError, TypeError):
+            return _failure("parked_conflict")
+        journals = store.connection.execute(
+            "SELECT * FROM authority_journal WHERE operation='trunk-provider' ORDER BY created,id",
+        ).fetchall()
+        relevant = []
+        for row in journals:
+            try:
+                details = json.loads(row["details"])
+            except (TypeError, ValueError):
+                return _failure("parked_conflict")
+            if (type(details) is dict and details.get("authority") == str(self.authority)
+                    and details.get("targetRef") == window["target"]
+                    and details.get("operationId") == window["operation_id"]):
+                relevant.append((row, details))
+        if len(relevant) != 1:
+            return _failure("parked_conflict")
+        journal_row, details = relevant[0]
+        if (journal_row["state"] == "complete"
+                and details.get("providerState") == "landed"
+                and details.get("providerObserved") == details.get("candidate")
+                and details.get("providerReadback") == "exact-candidate"):
+            # A repeated explicit request observes and reconciles the already
+            # confirmed result; it does not acquire a lease or dispatch again.
+            return self._reconcile_window_from_observed_state(args, expected, audit.current()[1])
+        if (journal_row["state"] != "prepared" or details.get("dispatchVersion") != 1
+                or details.get("dispatchState") != "prepared"
+                or details.get("expectedProviderOld") != old
+                or details.get("candidate") != candidate
+                or details.get("providerUrl") != upstream.redact(provider_url)
+                or details.get("correlationId") != window["correlation_id"]):
+            return _failure("parked_conflict")
+        if (gitops.ref_value(self.authority, window["target"]) != candidate
+                or upstream._trunk_provider_readback(Path(str(self.authority)), provider_url, window["target"]) != old):
+            return _failure("stale_candidate")
+        target_resource = f"target:{self.authority}:{window['target']}"
+        try:
+            target_lease = store.acquire(target_resource, audit_context.operation_id, 600)
+        except Exception:
+            return _failure("parked_conflict")
+        try:
+            permit = release_windows.issue_provider_continuation_permit(
+                store, window_id=window["id"], authority=str(self.authority), target=window["target"],
+                request_digest=window["request_digest"], input_digest=frozen["digest"],
+                expected_version=window["version"], journal_id=journal_row["id"],
+                lease=target_lease, principal_id=self.authority_context.principal_id,
+            )
+            result = promotion.resume_prepared_trunk_provider(self.context, permit, target_lease)
+            return Response(True, {"windowId": window["id"], "state": "open",
+                                   "outcome": "provider-continued", "version": window["version"],
+                                   "evidenceRef": args["evidenceRef"], **result})
+        except (batches.Failure, release_windows.WindowConflict, audit.AuditFailure) as exc:
+            return _failure("parked_conflict", details={"reason": getattr(exc, "code", type(exc).__name__)})
+        finally:
+            try:
+                store.release(target_lease)
+            except Exception:
+                pass
 
     def _reconcile_window_from_observed_state(self, args, expected, audit_context):
         store = self.context.store

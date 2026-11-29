@@ -7,7 +7,7 @@ import shutil
 import signal
 import time
 
-from . import audit, enforcement, gitops, provenance, release_windows
+from . import audit, enforcement, gitops, provenance, release_windows, signer
 from .adapters import host as adapters_host
 from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
@@ -426,6 +426,12 @@ def _trunk_current_binding(ctx, plan_row, candidate, permit, *, require_publish=
 
     if permit is None or getattr(permit, "store", None) is not ctx.store:
         raise Failure("blocked", "release-permit", "trunk landing requires the current composed release permit")
+    continuation = isinstance(permit, release_windows._ProviderContinuationPermit)
+    if continuation:
+        try:
+            release_windows.check_provider_continuation_permit(ctx.store, permit)
+        except release_windows.WindowConflict as exc:
+            raise Failure("stale", "provider-continuation-fence", str(exc)) from exc
     try:
         model, stored_candidate, policy, _ = verifier.validate_stored_plan(plan_row, ctx.store.connection)
         binding = trunk_candidates.validate_plan_binding(ctx.store.connection, plan_row, model, stored_candidate)
@@ -463,15 +469,33 @@ def _trunk_current_binding(ctx, plan_row, candidate, permit, *, require_publish=
         raise Failure("blocked", "publish-mode-required", "mirror trunk promotion requires frozen release mode 'publish'")
     active = audit.current()
     context = active[1] if active is not None and active[0] is ctx.store else None
-    if (context is None or context is not permit.audit_context or context.method != "release.execute"
-            or context.operation_id != permit.operation_id or permit.authority != plan_row["authority"]):
+    if continuation:
+        if (context is None or context is not permit.audit_context or context.method != "recovery.reconcile"
+                or context.operation_id != permit.recovery_operation_id
+                or permit.authority != plan_row["authority"]):
+            raise Failure("blocked", "provider-continuation-fence", "trunk continuation requires its current recovery audit context")
+        window = ctx.store.connection.execute(
+            "SELECT * FROM release_windows WHERE id=?", (permit.window_id,),
+        ).fetchone()
+        if (window is None or window["state"] not in {"open", "parked", "ambiguous"}
+                or window["version"] != permit.window_version or window["target"] != plan_row["target"]):
+            raise Failure("stale", "release-window", "the exact original release window changed")
+    elif (context is None or context is not permit.audit_context or context.method != "release.execute"
+          or context.operation_id != permit.operation_id or permit.authority != plan_row["authority"]):
         raise Failure("blocked", "release-permit", "trunk landing requires its current release operation audit context")
     try:
+        if continuation:
+            release_windows.check_provider_continuation_permit(ctx.store, permit)
         with ctx.store.transaction() as tx:
-            release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
+            if not continuation:
+                release_windows.require_write_admission(ctx.store, str(plan_row["authority"]), permit, connection=tx)
+            else:
+                ctx.store.check(tx, permit.lease)
             window = tx.execute("SELECT * FROM release_windows WHERE id=?", (permit.window_id,)).fetchone()
-            if (window is None or window["state"] != "open" or window["version"] != permit.window_version
-                    or window["target"] != plan_row["target"] or window["operation_id"] != permit.operation_id):
+            expected_operation_id = permit.original_operation_id if continuation else permit.operation_id
+            eligible_states = {"open", "parked", "ambiguous"} if continuation else {"open"}
+            if (window is None or window["state"] not in eligible_states or window["version"] != permit.window_version
+                    or window["target"] != plan_row["target"] or window["operation_id"] != expected_operation_id):
                 raise Failure("stale", "release-window", "the bound release window is no longer open for this exact trunk target")
             tx.execute("SELECT 1")
     except release_windows.WindowConflict as exc:
@@ -604,9 +628,12 @@ def _trunk_owner_fence(ctx, plan_row, expected_candidate, permit, lease, expecte
             row, details = journal
             provider = upstream.redact(policy["authority"]["upstream"])
             return (
-                row["state"] == "intent" and intent["created"] <= row["created"] == row["updated"] <= ctx.store.clock()
+                row["state"] == "prepared" and intent["created"] <= row["created"] == row["updated"] <= ctx.store.clock()
+                and details.get("dispatchVersion") == 1
+                and details.get("dispatchState") == "prepared"
                 and details == {
                     **upstream._trunk_provider_intent(authority, target, old, new, permit.operation_id, expected),
+                    "dispatchVersion": 1, "dispatchState": "prepared",
                     "correlationId": permit.audit_context.correlation_id,
                     "providerUrl": provider,
                     "refspec": f"{new}:{target}",
@@ -888,6 +915,255 @@ def _promote_trunk(ctx, plan_row, receipt_id, owner, seconds, allow_unprotected,
         return "ok", result
     except LeaseLost as exc:
         raise Failure("stale", "lease-lost", f"{exc}; trunk promotion stopped", result) from exc
+
+
+def resume_prepared_trunk_provider(ctx, continuation_permit, target_lease):
+    """Resume only the proven pre-dispatch phase, retaining the original proof."""
+    from . import upstream
+
+    try:
+        release_windows.check_provider_continuation_permit(ctx.store, continuation_permit)
+    except release_windows.WindowConflict as exc:
+        raise Failure("stale", "provider-continuation-fence", str(exc)) from exc
+    frozen = release_windows.frozen_inputs(ctx.store, continuation_permit.window_id)
+    if frozen is None or frozen.get("digest") != continuation_permit.input_digest:
+        raise Failure("stale", "release-inputs-changed", "the original frozen release inputs changed")
+    values = frozen["inputs"]
+    plan_id = values.get("plan", {}).get("id")
+    if type(plan_id) is not str:
+        raise Failure("blocked", "provider-continuation-lineage", "frozen release inputs do not identify an exact plan")
+    plan_row = load_plan(ctx.store.connection, plan_id)
+    if plan_row is None:
+        raise Failure("stale", "provider-continuation-lineage", "the original release plan is unavailable")
+    candidate = json.loads(plan_row["candidate"])
+    inputs, output, model, policy = _trunk_current_binding(
+        ctx, plan_row, candidate, continuation_permit, require_publish=True,
+    )
+    if (policy["authority"]["mode"] != "mirror"
+            or str(plan_row["authority"]) != continuation_permit.authority
+            or plan_row["target"] != continuation_permit.target
+            or inputs.window_id != continuation_permit.window_id
+            or values.get("mode") != "publish"):
+        raise Failure("stale", "provider-continuation-lineage", "the frozen plan no longer selects this exact mirror provider target")
+    local_path = Path(plan_row["authority"])
+    if (gitops.resolve(local_path, plan_row["target"]) != candidate["commit"]
+            or gitops.resolve(local_path, candidate["commit"]) != candidate["commit"]
+            or gitops.tree_of(local_path, candidate["commit"]) != candidate["tree"]
+            or tuple(gitops.parents_of(local_path, candidate["commit"])) != tuple(candidate["parents"])):
+        raise Failure("stale", "local-landing-unconfirmed", "the original local target no longer confirms the exact candidate")
+    promotions = ctx.store.connection.execute(
+        "SELECT * FROM promotions WHERE plan_id=? AND target=? ORDER BY created,id",
+        (plan_id, plan_row["target"]),
+    ).fetchall()
+    if len(promotions) != 1:
+        raise Failure("blocked", "provider-continuation-lineage", "the original plan does not have exactly one promotion intent")
+    promotion_row = promotions[0]
+    if (promotion_row["state"] != "intent"
+        or promotion_row["id"] != _provider_promotion_id(continuation_permit, ctx)
+            or promotion_row["plan_id"] != plan_row["id"]
+            or promotion_row["candidate_id"] != candidate["id"]
+            or promotion_row["authority"] != str(plan_row["authority"])
+            or promotion_row["repository"] != str(plan_row["authority"])
+            or promotion_row["target"] != plan_row["target"]
+            or promotion_row["old"] != candidate["base"]
+            or promotion_row["new"] != candidate["commit"]
+            or promotion_row["tree"] != candidate["tree"]
+            or json.loads(promotion_row["parents"]) != candidate["parents"]):
+        raise Failure("blocked", "provider-continuation-lineage", "the original promotion intent differs from its frozen candidate")
+    proof = _trunk_proof_bytes(
+        plan_row=plan_row, candidate=candidate, inputs=inputs, output=output,
+        promotion_id=promotion_row["id"], operation_id=continuation_permit.original_operation_id,
+        proof_kind=promotion_row["proof_kind"], proof_id=promotion_row["proof_id"],
+    )
+
+    def validate_current_authorization():
+        current = current_trust(ctx.store.connection, str(plan_row["authority"]))
+        if current is None or current["digest"] != json.loads(plan_row["record"])["policy_digest"]:
+            raise Failure("stale", "policy-changed", "the original policy is no longer currently trusted")
+        now = ctx.store.clock()
+        expected_approvals = json.loads(promotion_row["approvals"])
+        if promotion_row["proof_kind"] == "ci-receipt":
+            status, checked = assess(ctx, promotion_row["receipt_id"], historical=True)
+            if status != "evidence-valid":
+                raise Failure("stale", "stale-receipt", "the original CI receipt evidence is no longer valid", {"status": status})
+            receipt_row = ctx.store.connection.execute(
+                "SELECT record,signature FROM receipts WHERE id=? AND plan_id=?",
+                (promotion_row["receipt_id"], plan_id),
+            ).fetchone()
+            if receipt_row is None:
+                raise Failure("stale", "stale-receipt", "the original CI receipt is unavailable")
+            receipt = Receipt.from_dict(json.loads(receipt_row["record"]))
+            try:
+                fingerprint = signer.fingerprint(ctx.root)
+                signature_valid = (
+                    receipt.verifier["fingerprint"] == fingerprint
+                    and signer.verify(ctx.root, receipt.payload(), receipt_row["signature"])
+                )
+            except signer.SignerError:
+                signature_valid = False
+            if not signature_valid or receipt.outcome != "passed":
+                raise Failure("stale", "stale-receipt", "the original CI receipt is not currently signed by the trusted verifier")
+            consumed = consumed_approvals(ctx, receipt)
+            if dead_approvals(ctx.store.connection, plan_id, consumed, now):
+                raise Failure("stale", "stale-approval", "an approval consumed by the original receipt is revoked or expired")
+            selected = _trunk_ci_approval_rows(ctx.store.connection, plan_row, required_approvals(plan_row), now)
+            if [row["id"] for row in selected] != expected_approvals:
+                raise Failure("stale", "approval-changed", "the current live approval set differs from the original promotion")
+        elif promotion_row["proof_kind"] == "approval-authorization":
+            auth = ctx.store.connection.execute(
+                "SELECT * FROM approval_authorizations WHERE id=?", (promotion_row["proof_id"],),
+            ).fetchone()
+            if (auth is None or auth["plan_id"] != plan_id
+                    or auth["candidate_id"] != candidate["id"]
+                    or auth["target"] != plan_row["target"]
+                    or auth["base"] != candidate["base"]
+                    or auth["commit_sha"] != candidate["commit"]
+                    or auth["policy_digest"] != json.loads(plan_row["record"])["policy_digest"]
+                    or json.loads(auth["approvals"]) != expected_approvals):
+                raise Failure("stale", "approval-changed", "the original approval authorization is unavailable or changed")
+            live = _trunk_live_approval_rows(
+                ctx.store.connection, plan_row, candidate, model.required_approvals,
+                set(model.authors), now,
+            )
+            if [row["id"] for row in live] != expected_approvals:
+                raise Failure("stale", "approval-changed", "the original independent approvals are no longer current")
+        else:
+            raise Failure("blocked", "provider-continuation-proof", "the original promotion proof kind is unsupported")
+
+    def owner_fence(phase, **facts):
+        try:
+            allowed_states = {
+                "continuation-admission": ("prepared",),
+                "continuation-dispatching": ("prepared", "dispatching"),
+                "continuation-complete": ("complete",),
+            }.get(phase, ())
+            release_windows.check_provider_continuation_permit(
+                ctx.store, continuation_permit, allowed_dispatch_states=allowed_states,
+            )
+            if (facts.get("continuation_permit") is not continuation_permit
+                    or facts.get("target_lease") != target_lease
+                    or facts.get("authority") != str(plan_row["authority"])
+                    or facts.get("target_ref") != plan_row["target"]
+                    or facts.get("old") != candidate["base"]
+                    or facts.get("candidate") != candidate["commit"]
+                    or facts.get("operation_id") != continuation_permit.original_operation_id
+                    or facts.get("proof") != proof):
+                return False
+            validate_current_authorization()
+            observed, problems = landed_problems(
+                str(plan_row["authority"]), plan_row["target"], candidate["commit"],
+                candidate["tree"], candidate["parents"],
+            )
+            if observed != candidate["commit"] or problems:
+                return False
+            current_promotion = ctx.store.connection.execute(
+                "SELECT * FROM promotions WHERE id=?", (promotion_row["id"],),
+            ).fetchone()
+            if current_promotion != promotion_row:
+                return False
+            journal_row = ctx.store.connection.execute(
+                "SELECT * FROM authority_journal WHERE id=?", (continuation_permit.journal_id,),
+            ).fetchone()
+            expected_journal_states = {
+                "continuation-admission": {"prepared"},
+                "continuation-dispatching": {"dispatching"},
+                "continuation-complete": {"complete"},
+            }.get(phase, set())
+            if journal_row is None or journal_row["state"] not in expected_journal_states:
+                return False
+            details = json.loads(journal_row["details"])
+            provider_url = upstream.redact(policy["authority"]["upstream"])
+            expected_dispatch_marker = "prepared" if phase == "continuation-admission" else "dispatching"
+            if (details.get("operationId") != continuation_permit.original_operation_id
+                    or details.get("correlationId") != continuation_permit.original_correlation_id
+                    or details.get("dispatchVersion") != 1
+                    or details.get("dispatchState") != expected_dispatch_marker
+                    or details.get("proofBytes") != proof.hex()
+                    or details.get("proofSha256") != hashlib.sha256(proof).hexdigest()
+                    or details.get("providerUrl") != provider_url
+                    or details.get("refspec") != f"{candidate['commit']}:{plan_row['target']}"
+                    or details.get("localPhase") != {"store": str(plan_row["authority"]), "targetRef": plan_row["target"],
+                        "old": candidate["base"], "new": candidate["commit"], "confirmed": True}
+                    or details.get("providerPhase") != {"store": provider_url, "targetRef": plan_row["target"],
+                        "old": candidate["base"], "candidate": candidate["commit"]}):
+                return False
+            provider_head = facts.get("provider_head")
+            return provider_head in {candidate["base"], candidate["commit"]} and (
+                phase == "continuation-admission"
+                or phase == "continuation-dispatching" and provider_head == candidate["base"]
+                or phase == "continuation-complete" and provider_head == candidate["commit"]
+            )
+        except (Failure, release_windows.WindowConflict, KeyError, TypeError, ValueError):
+            return False
+
+    validate_current_authorization()
+    provider_state, provider_result = upstream.continue_prepared_trunk_provider(
+        ctx, continuation_permit=continuation_permit, target_lease=target_lease,
+        owner_fence=owner_fence,
+    )
+    result = {"state": provider_state, "provider": provider_result,
+              "promotion_id": promotion_row["id"], "window_id": continuation_permit.window_id,
+              "operation_id": continuation_permit.original_operation_id,
+              "recovery_operation_id": continuation_permit.recovery_operation_id,
+              "lease_epoch": target_lease.get("token")}
+    if provider_state != "landed":
+        raise Failure("blocked", "provider-continuation-ambiguous", "provider continuation did not establish the exact candidate; the window remains parked", result)
+    ctx.hook("trunk-provider-before-promotion-complete", {
+        "window_id": continuation_permit.window_id,
+        "promotion_id": promotion_row["id"],
+        "recovery_operation_id": continuation_permit.recovery_operation_id,
+    })
+    validate_current_authorization()
+    provider_head = upstream._trunk_provider_readback(
+        local_path, policy["authority"]["upstream"], plan_row["target"],
+    )
+    if provider_head != candidate["commit"] or not owner_fence(
+            "continuation-complete", authority=str(plan_row["authority"]), target_ref=plan_row["target"],
+            old=candidate["base"], candidate=candidate["commit"],
+            operation_id=continuation_permit.original_operation_id, proof=proof,
+            provider_head=provider_head, continuation_permit=continuation_permit,
+            target_lease=target_lease):
+        raise Failure("stale", "provider-continuation-completion-fence", "provider completion no longer satisfies the current proof and trust fence", result)
+    release_windows.check_provider_continuation_permit(
+        ctx.store, continuation_permit, allowed_dispatch_states=("complete",),
+    )
+    with ctx.store.transaction() as tx:
+        ctx.store.check(tx, target_lease)
+        current_window = tx.execute("SELECT * FROM release_windows WHERE id=?", (continuation_permit.window_id,)).fetchone()
+        if (current_window is None or current_window["version"] != continuation_permit.window_version
+                or current_window["state"] not in {"open", "parked", "ambiguous"}
+                or current_window["operation_id"] != continuation_permit.original_operation_id):
+            raise Failure("stale", "provider-continuation-completion-fence", "the exact release window changed before promotion completion", result)
+        # Repeat the current trust, signed receipt/grant, and approval checks
+        # inside the same SQLite transaction as the promotion transition.
+        validate_current_authorization()
+        provider_head = upstream._trunk_provider_readback(
+            local_path, policy["authority"]["upstream"], plan_row["target"],
+        )
+        if provider_head != candidate["commit"]:
+            raise Failure("stale", "provider-continuation-completion-fence", "provider no longer reads back the exact candidate", result)
+        current_promotion = tx.execute("SELECT * FROM promotions WHERE id=?", (promotion_row["id"],)).fetchone()
+        if current_promotion is None or current_promotion["state"] != "intent":
+            raise Failure("stale", "provider-continuation-lineage", "the original promotion intent changed before completion", result)
+        record = complete(ctx, tx, current_promotion, candidate["commit"])
+    if record is None:
+        raise Failure("stale", "provider-continuation-lineage", "the original promotion completion was already consumed", result)
+    result.update({"state": "landed", "promotion": record.to_dict(), "provider": provider_result})
+    return result
+
+
+def _provider_promotion_id(permit, ctx):
+    from . import trunk_proof
+
+    try:
+        row = ctx.store.connection.execute(
+            "SELECT details FROM authority_journal WHERE id=? AND operation='trunk-provider'",
+            (permit.journal_id,),
+        ).fetchone()
+        details = json.loads(row["details"])
+        return trunk_proof.parse_landing_proof(bytes.fromhex(details["proofBytes"])).get("promotionId")
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return None
 
 
 def mark(ctx, lease, promotion_id, state, observed, resolution=None):

@@ -266,7 +266,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("ambiguous", None))
 
-    def test_real_service_refuses_tampered_provider_intent_before_dispatch(self):
+    def test_real_service_refuses_tampered_prepared_provider_record_before_dispatch(self):
         for tamper in ("missing", "malformed", "foreign-operation", "stale-state", "wrong-proof", "wrong-authority",
                        "stale-time", "duplicate-key"):
             with self.subTest(tamper=tamper):
@@ -283,7 +283,9 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
                         return
                     with ctx.store.transaction() as tx:
                         journal = tx.execute("SELECT * FROM authority_journal WHERE id=?", (facts["journal_id"],)).fetchone()
-                        self.assertEqual(journal["state"], "intent")
+                        self.assertEqual(journal["state"], "prepared")
+                        prepared_details = json.loads(journal["details"])
+                        self.assertEqual((prepared_details["dispatchVersion"], prepared_details["dispatchState"]), (1, "prepared"))
                         touched.append(journal["id"])
                         if tamper == "missing":
                             tx.execute("DELETE FROM authority_journal WHERE id=?", (journal["id"],))
@@ -640,7 +642,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((window["state"], window["outcome"]), ("closed", "reconciled"))
 
-    def test_real_service_recovery_leaves_local_only_provider_intent_ambiguous(self):
+    def test_real_service_recovery_leaves_local_only_prepared_provider_phase_ambiguous(self):
         ctx, local = self.prepare()
         service = self.make_trunk_service(ctx, local, "trunk-window-recovery-pending")
         fence = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
@@ -674,9 +676,11 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         self.assertIn(promotion["state"], {"intent", "ambiguous"})
         self.assertEqual(promotion["new"], local_after)
         provider_journal = ctx.store.connection.execute(
-            "SELECT state FROM authority_journal WHERE operation='trunk-provider'",
+            "SELECT state,details FROM authority_journal WHERE operation='trunk-provider'",
         ).fetchone()
-        self.assertEqual(provider_journal["state"], "intent")
+        self.assertEqual(provider_journal["state"], "prepared")
+        prepared_details = json.loads(provider_journal["details"])
+        self.assertEqual((prepared_details["dispatchVersion"], prepared_details["dispatchState"]), (1, "prepared"))
         self.expire_recovery_leases(ctx, local, window["id"])
         reconciled = self.reconcile_ambiguous_window(
             ctx, local, window["id"], "trunk-window-recovery-pending-coordinator",

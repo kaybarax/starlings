@@ -99,6 +99,8 @@ def recover_window(args):
             "inputDigest": observation["inputDigest"],
             "evidenceRef": args.evidence_ref,
         }
+        if getattr(args, "continue_provider", False):
+            arguments["continueProvider"] = True
         expected = {
             "resourceVersion": observation["resourceVersion"],
             "expectedRef": observation["targetRef"],
@@ -108,6 +110,8 @@ def recover_window(args):
         if not response.ok:
             _service_failure(response)
         result = dict(response.data or {})
+        if (result.get("state") == "open" and result.get("outcome") == "provider-continued"):
+            return "pending", {"window_id": args.window, **result}
         if result.get("state") == "ambiguous" or result.get("outcome") == "ambiguous":
             # The service intentionally leaves the queue fence unresolved.
             return "parked", {"window_id": args.window, **result}
