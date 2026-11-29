@@ -42,8 +42,64 @@ class AuthorityContractTests(unittest.TestCase):
             params = variant["properties"]["params"]
             self.assertEqual(set(params["required"]), {"idempotencyKey", "arguments", "expected"})
             self.assertIn(row["requestSchema"], self.api["$defs"])
-            self.assertEqual(params["properties"]["arguments"]["$ref"], f"#/$defs/{row['requestSchema']}")
+            arguments = params["properties"]["arguments"]
+            argument_refs = (
+                {item["$ref"] for item in arguments["oneOf"]}
+                if "oneOf" in arguments else {arguments["$ref"]}
+            )
+            self.assertIn(f"#/$defs/{row['requestSchema']}", argument_refs)
             self.assertTrue(row["rationale"].strip())
+            if row["method"] in {"authority.sync", "release.execute"}:
+                expected = params["properties"]["expected"]
+                expected_refs = {item["$ref"] for item in expected["oneOf"]}
+                legacy_arguments, trunk_arguments = (
+                    ("authorityMirror", "trunkAuthorityMirror")
+                    if row["method"] == "authority.sync"
+                    else ("release_execute", "trunk_release_execute")
+                )
+                legacy_expected = "ExpectedAuthorityMirrorFence"
+                trunk_expected = "ExpectedTrunkFence"
+                pairs = [
+                    (item["properties"]["arguments"]["$ref"], item["properties"]["expected"]["$ref"])
+                    for item in params["oneOf"]
+                ]
+                self.assertEqual(pairs, [
+                    (f"#/$defs/{legacy_arguments}", f"#/$defs/{legacy_expected}"),
+                    (f"#/$defs/{trunk_arguments}", f"#/$defs/{trunk_expected}"),
+                ])
+                self.assertEqual(argument_refs, {left for left, _ in pairs})
+                self.assertEqual(expected_refs, {right for _, right in pairs})
+                self.assertFalse(params["additionalProperties"])
+                for name in (legacy_arguments, trunk_arguments, legacy_expected, trunk_expected):
+                    self.assertFalse(self.api["$defs"][name]["additionalProperties"], name)
+                self.assertTrue({
+                    "resourceVersion", "policyDigest", "policySource", "releaseRef",
+                    "expectedLocalReleaseObjectId", "stagingRef", "expectedLocalStagingObjectId",
+                    "expectedUpstreamReleaseObjectId", "expectedUpstreamStagingObjectId", "provenanceDigest",
+                }.issubset(self.api["$defs"][legacy_expected]["required"]))
+                self.assertEqual(set(self.api["$defs"][trunk_expected]["required"]), {
+                    "resourceVersion", "policyDigest", "policySource", "topology", "targetRef",
+                    "expectedLocalTargetObjectId", "expectedUpstreamTargetObjectId", "provenanceDigest",
+                })
+                continue
+            if row["method"] in {"authority.publish", "authority.discard"}:
+                expected = params["properties"]["expected"]
+                expected_refs = {item["$ref"] for item in expected["oneOf"]}
+                expected_arguments = (
+                    {"#/$defs/authorityMirror", "#/$defs/trunkAuthorityMirror"}
+                    if row["method"] == "authority.publish"
+                    else {"#/$defs/authorityDiscard", "#/$defs/trunkAuthorityDiscard"}
+                )
+                self.assertEqual(argument_refs, expected_arguments)
+                self.assertEqual(expected_refs, {
+                    "#/$defs/ExpectedAuthorityMirrorFence", "#/$defs/ExpectedTrunkFence",
+                })
+                self.assertFalse(params["additionalProperties"])
+                for name in (
+                    *(ref.rsplit("/", 1)[1] for ref in expected_arguments),
+                    "ExpectedAuthorityMirrorFence", "ExpectedTrunkFence",
+                ):
+                    self.assertFalse(self.api["$defs"][name]["additionalProperties"], name)
             if row["method"] in {
                 "task.handoff", "review.record", "candidate.stage", "candidate.refresh",
                 "release.open", "release.enqueue", "release.advance", "promotion.promote",
@@ -64,7 +120,16 @@ class AuthorityContractTests(unittest.TestCase):
                     self.assertTrue({"resourceVersion", "policyDigest", "journalDigest", "refDigest",
                                      "promotionDigest", "expectedRef", "expectedObjectId"}.issubset(required))
                     continue
-                required = set(expected["required"])
+                if "oneOf" in expected:
+                    legacy_branch = next(
+                        item for item in expected["oneOf"]
+                        if item["$ref"] == "#/$defs/ExpectedAuthorityMirrorFence"
+                    )
+                    required = set(legacy_branch.get(
+                        "required", self.api["$defs"]["ExpectedAuthorityMirrorFence"]["required"]
+                    ))
+                else:
+                    required = set(expected["required"])
                 if row["method"] == "history.accept_out_of_band":
                     self.assertTrue({
                         "resourceVersion", "expectedRef", "expectedLocalObjectId",
@@ -120,7 +185,9 @@ class AuthorityContractTests(unittest.TestCase):
         for method in bypass_methods:
             params = api_methods[method]["properties"]["params"]["properties"]
             if method == "release.execute":
-                self.assertEqual(params["arguments"]["$ref"], "#/$defs/release_execute")
+                self.assertIn("#/$defs/release_execute", {
+                    item["$ref"] for item in params["arguments"]["oneOf"]
+                })
                 self.assertEqual(self.api["$defs"]["release_execute"]["properties"]["allowUnprotected"]["type"], "boolean")
             else:
                 self.assertEqual(params["allowUnprotected"]["type"], "boolean")
