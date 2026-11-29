@@ -204,6 +204,7 @@ def check_provider_continuation_permit(store, permit, *, allowed_dispatch_states
                 and details.get("continuedBy") == permit.recovery_operation_id
             ) or (
                 row["state"] == "complete" and "complete" in allowed_dispatch_states
+                and details.get("dispatchState") in {"dispatching", "not-dispatched"}
                 and details.get("providerState") == "landed"
                 and details.get("providerObserved") == details.get("candidate")
                 and details.get("providerReadback") == "exact-candidate"

@@ -578,11 +578,17 @@ def _trunk_provider_check_journal_scope(ctx, authority, ref, operation_id):
                 "prepared": {"prepared"},
                 "dispatching": {"dispatching"},
                 "ambiguous": {"dispatching"},
-                "complete": {"prepared", "dispatching"},
+                "complete": {"prepared", "dispatching", "not-dispatched"},
             }.get(row["state"], set())
             if (details.get("dispatchVersion") != 1
                     or details.get("dispatchState") not in expected_dispatch):
                 raise Failure("blocked", "provider-journal-unknown", "a versioned provider dispatch marker does not match its journal state; writes are parked", {"journal_id": row["id"]})
+            if (details.get("dispatchState") == "not-dispatched"
+                    and (row["state"] != "complete"
+                         or details.get("providerState") != "landed"
+                         or details.get("providerObserved") != details.get("candidate")
+                         or details.get("providerReadback") != "exact-candidate")):
+                raise Failure("blocked", "provider-journal-unknown", "a not-dispatched marker requires the exact completed provider candidate; writes are parked", {"journal_id": row["id"]})
         elif row["state"] in {"prepared", "dispatching"}:
             raise Failure("blocked", "provider-journal-unknown", "a provider dispatch state has no supported versioned marker; writes are parked", {"journal_id": row["id"]})
         if row["state"] in ("intent", "prepared", "dispatching", "ambiguous"):

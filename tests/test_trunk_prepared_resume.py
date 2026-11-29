@@ -311,6 +311,47 @@ class TrunkPreparedResumeTests(unittest.TestCase):
         self.assertEqual(current["state"], "prepared")
         self.assertEqual(json.loads(current["details"])["dispatchState"], "prepared")
 
+    def test_exact_provider_candidate_reattaches_without_dispatch_and_completes(self):
+        service, window, journal = self._interrupt_in_process()
+        details = json.loads(journal["details"])
+        old, candidate = details["expectedProviderOld"], details["candidate"]
+        provider = self.fixture.mirror.upstream
+
+        # Model another actor landing the exact frozen candidate while this
+        # operation's durable journal still proves our own push never began.
+        git(provider, "fetch", str(self.local), candidate)
+        git(provider, "update-ref", "refs/heads/main", candidate, old)
+        pushes = []
+        import starlings.upstream as upstream
+        real_run = upstream.run
+
+        def counted_run(repository, *args):
+            if args and args[0] == "push":
+                pushes.append(args)
+            return real_run(repository, *args)
+
+        with patch("starlings.upstream.run", side_effect=counted_run):
+            continued = self._recover(service, window)
+        self.assertTrue(continued.ok, continued.error)
+        self.assertEqual(continued.data["outcome"], "provider-continued")
+        self.assertEqual(pushes, [])
+        self.assertEqual(self.ctx.store.connection.execute("SELECT state FROM promotions").fetchone()[0], "landed")
+        completed = self.ctx.store.connection.execute(
+            "SELECT state,details FROM authority_journal WHERE id=?", (journal["id"],),
+        ).fetchone()
+        self.assertEqual(completed["state"], "complete")
+        completed_details = json.loads(completed["details"])
+        self.assertEqual(completed_details["dispatchState"], "not-dispatched")
+        self.assertEqual(completed_details["providerReadback"], "exact-candidate")
+        upstream._trunk_provider_check_journal_scope(
+            self.ctx, self.local, "refs/heads/main", "later-trunk-operation",
+        )
+        again = self._recover(service, window)
+        self.assertTrue(again.ok, again.error)
+        self.assertEqual(again.data["outcome"], "reconciled")
+        self.assertEqual(pushes, [])
+        self.assertEqual(self.ctx.store.connection.execute("SELECT state FROM release_windows").fetchone()[0], "closed")
+
 
 class TrunkPreparedResumeCliTests(unittest.TestCase):
     def test_continue_option_is_explicit_and_only_added_to_window_request(self):

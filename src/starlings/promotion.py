@@ -1073,11 +1073,16 @@ def resume_prepared_trunk_provider(ctx, continuation_permit, target_lease):
                 return False
             details = json.loads(journal_row["details"])
             provider_url = upstream.redact(policy["authority"]["upstream"])
-            expected_dispatch_marker = "prepared" if phase == "continuation-admission" else "dispatching"
+            expected_dispatch_markers = {
+                "continuation-admission": {"prepared"},
+                "continuation-dispatching": {"dispatching"},
+                "continuation-complete": {"dispatching", "not-dispatched"},
+            }.get(phase, set())
+            dispatch_state = details.get("dispatchState")
             if (details.get("operationId") != continuation_permit.original_operation_id
                     or details.get("correlationId") != continuation_permit.original_correlation_id
                     or details.get("dispatchVersion") != 1
-                    or details.get("dispatchState") != expected_dispatch_marker
+                    or dispatch_state not in expected_dispatch_markers
                     or details.get("proofBytes") != proof.hex()
                     or details.get("proofSha256") != hashlib.sha256(proof).hexdigest()
                     or details.get("providerUrl") != provider_url
@@ -1086,6 +1091,12 @@ def resume_prepared_trunk_provider(ctx, continuation_permit, target_lease):
                         "old": candidate["base"], "new": candidate["commit"], "confirmed": True}
                     or details.get("providerPhase") != {"store": provider_url, "targetRef": plan_row["target"],
                         "old": candidate["base"], "candidate": candidate["commit"]}):
+                return False
+            if (phase == "continuation-complete" and dispatch_state == "not-dispatched"
+                    and (details.get("providerState") != "landed"
+                         or details.get("providerObserved") != candidate["commit"]
+                         or details.get("providerReadback") != "exact-candidate"
+                         or details.get("continuedBy") != continuation_permit.recovery_operation_id)):
                 return False
             provider_head = facts.get("provider_head")
             return provider_head in {candidate["base"], candidate["commit"]} and (

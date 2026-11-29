@@ -652,7 +652,8 @@ class AuthorityService:
                 or details.get("correlationId") != window["correlation_id"]):
             return _failure("parked_conflict")
         if (gitops.ref_value(self.authority, window["target"]) != candidate
-                or upstream._trunk_provider_readback(Path(str(self.authority)), provider_url, window["target"]) != old):
+                or upstream._trunk_provider_readback(Path(str(self.authority)), provider_url, window["target"])
+                not in {old, candidate}):
             return _failure("stale_candidate")
         target_resource = f"target:{self.authority}:{window['target']}"
         try:
