@@ -224,6 +224,8 @@ class GitHubHost:
     def configure(self, workflow, routing):
         self.store = self._load()
         recorded = {"branches": list(routing["branches"]), "sources": list(routing["sources"])}
+        if "managed_candidate" in routing:
+            recorded["managed_candidate"] = dict(routing["managed_candidate"])
         if self.store["workflows"].get(workflow) != recorded:
             self.store["workflows"][workflow] = recorded
             self._save()
@@ -378,12 +380,16 @@ class GitHubHost:
             time.sleep(3)
         raise Failure("failed", "github-run-missing", f"the dispatched run for {marker!r} did not appear in {repo}'s Actions list within {int(DISPATCH_WAIT)}s; inspect the Actions tab")
 
-    def submit_job(self, repo, name, workflow, revision, head_sha, event, payload):
+    def submit_job(self, repo, name, workflow, revision, head_sha, event, payload, *, admission=None):
         self.store = self._load()
         registered = self.store["workflows"].get(workflow)
         if registered is None:
             raise Failure("blocked", "unrouted", f"adapter github has no registered workflow {workflow!r}; nothing was submitted")
-        if event.get("base") not in registered["branches"] or any(source not in registered["sources"] for source in event.get("source", [])):
+        from . import host as adapters_host
+        mode = adapters_host.validate_submission_admission(registered, event, head_sha, payload, admission)
+        managed = mode == "managed"
+        if (event.get("base") not in registered["branches"]
+                or (not managed and any(source not in registered["sources"] for source in event.get("source", [])))):
             raise Failure("blocked", "unrouted", f"submission to {workflow!r} is not routed: base {event.get('base')!r} with source {event.get('source')!r} is outside the registered branches {registered['branches']} and sources {registered['sources']}")
         objects = payload.get("objects")
         if not objects or not Path(objects).is_dir():
