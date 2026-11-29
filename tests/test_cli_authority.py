@@ -152,7 +152,7 @@ class CliAuthorityTests(unittest.TestCase):
             ).fetchone()[0], 0)
 
     def test_queued_authority_handle_stays_pending_and_wrong_request_key_cannot_complete(self):
-        from starlings import cli_authority
+        from starlings import cli_authority, operations
         from starlings.cli import parser
         from starlings.service import Response
 
@@ -170,6 +170,7 @@ class CliAuthorityTests(unittest.TestCase):
             handle = {
                 "id": "op_queued_fixture", "method": request.method,
                 "idempotencyKey": request.idempotency_key,
+                "requestDigest": operations.snapshot_request(request)[1],
                 "state": "queued", "terminalOutcome": None,
             }
             return Response(True, handle, operation_handle=handle)
@@ -187,6 +188,7 @@ class CliAuthorityTests(unittest.TestCase):
             handle = {
                 "id": "op_wrong_key_fixture", "method": request.method,
                 "idempotencyKey": "another-request-key",
+                "requestDigest": operations.snapshot_request(request)[1],
                 "state": "succeeded", "terminalOutcome": {"ok": True, "data": {}},
             }
             return Response(True, {}, operation_handle=handle)
@@ -195,8 +197,58 @@ class CliAuthorityTests(unittest.TestCase):
             with self.assertRaisesRegex(batches.Failure, "outcome could not be verified"):
                 cli_authority.authority(args)
 
+    def test_terminal_authority_handle_must_match_canonical_request_digest(self):
+        from starlings import cli_authority, operations
+        from starlings.service import Request, Response
+
+        request = Request("authority.sync", {"leaseSeconds": 90}, {"resourceVersion": 3}, "authority-key")
+        _, request_digest, _ = operations.snapshot_request(request)
+        reference = {"fixture": "result-artifact"}
+        terminal_data = {"resultArtifact": reference}
+        payload = {
+            "schema": "starlings.owner-result.v1",
+            "method": request.method,
+            "operationId": "op_authority_digest_fixture",
+            "status": "ok",
+            "data": {"fixture": "restored"},
+            "error": None,
+        }
+        client = object()
+        response_data = dict(terminal_data)
+
+        def response_for(digest):
+            handle = {
+                "id": payload["operationId"],
+                "method": request.method,
+                "idempotencyKey": request.idempotency_key,
+                "requestDigest": digest,
+                "state": "succeeded",
+                "terminalOutcome": {"ok": True, "data": terminal_data},
+            }
+            return Response(True, response_data, operation_handle=handle)
+
+        artifact_reads = []
+
+        def read_result(_client, _reference, _request, _handle):
+            artifact_reads.append(True)
+            return payload
+
+        with patch("starlings.cli_authority._read_owner_result", side_effect=read_result):
+            with self.assertRaisesRegex(batches.Failure, "could not be verified") as failure:
+                cli_authority._authority_complete(client, response_for("0" * 64), request)
+        self.assertEqual(failure.exception.code, "operation_handle_invalid")
+        self.assertEqual(artifact_reads, [])
+
+        with patch("starlings.cli_authority._read_owner_result", side_effect=read_result):
+            status, result = cli_authority._authority_complete(
+                client, response_for(request_digest), request,
+            )
+        self.assertEqual(status, "ok")
+        self.assertEqual(result, payload["data"])
+        self.assertEqual(len(artifact_reads), 1)
+
     def test_prior_authority_result_artifact_cannot_complete_a_new_operation(self):
-        from starlings import cli_authority
+        from starlings import cli_authority, operations
         from starlings.cli import parser
         from starlings.service import Response
 
@@ -222,6 +274,7 @@ class CliAuthorityTests(unittest.TestCase):
             handle = {
                 "id": "op_new_authority_request", "method": request.method,
                 "idempotencyKey": request.idempotency_key,
+                "requestDigest": operations.snapshot_request(request)[1],
                 "state": "succeeded",
                 "terminalOutcome": {"ok": True, "data": prior_data},
             }
@@ -473,6 +526,7 @@ class AuthorityCliArtifactCoherenceTests(unittest.TestCase):
         from contextlib import contextmanager
         from starlings.cli import main
         from starlings.errors import ApiError
+        from starlings.operations import snapshot_request
         from starlings.service import Response
 
         class FakePort:
@@ -535,7 +589,8 @@ class AuthorityCliArtifactCoherenceTests(unittest.TestCase):
                     data = {"status": "ok", "state": "fixture", "resultArtifact": self.reference}
                     handle = {
                         "id": operation_id, "method": request.method,
-                        "idempotencyKey": request.idempotency_key, "state": "succeeded",
+                        "idempotencyKey": request.idempotency_key,
+                        "requestDigest": snapshot_request(request)[1], "state": "succeeded",
                         "terminalOutcome": {"ok": True, "data": data},
                     }
                     return Response(True, data, operation_handle=handle)
@@ -544,7 +599,8 @@ class AuthorityCliArtifactCoherenceTests(unittest.TestCase):
                 error = ApiError.create("stale_candidate", details=details)
                 handle = {
                     "id": operation_id, "method": request.method,
-                    "idempotencyKey": request.idempotency_key, "state": "failed",
+                    "idempotencyKey": request.idempotency_key,
+                    "requestDigest": snapshot_request(request)[1], "state": "failed",
                     "terminalOutcome": {"ok": False, "error": error.to_dict()},
                 }
                 return Response(False, error=error, operation_handle=handle)

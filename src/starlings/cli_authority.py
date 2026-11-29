@@ -11,7 +11,7 @@ import hashlib
 import json
 import secrets
 
-from . import batches, cli_client
+from . import batches, cli_client, operations
 from .service import Request
 
 
@@ -33,11 +33,16 @@ def _submit(client, request):
 
 
 def _handle(response, request):
+    try:
+        request_digest = operations.snapshot_request(request)[1]
+    except (TypeError, ValueError):
+        return None
     handle = cli_client._plain(response.operation_handle)
     if (type(handle) is not dict or type(handle.get("id")) is not str
             or not handle["id"] or len(handle["id"]) > 256
             or handle.get("method") != request.method
             or handle.get("idempotencyKey") != request.idempotency_key
+            or handle.get("requestDigest") != request_digest
             or handle.get("state") not in {"accepted", "running", "parked", "queued", "succeeded", "failed"}):
         return None
     return handle
