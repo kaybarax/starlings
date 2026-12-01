@@ -16,6 +16,68 @@
       "audited": true
     }
   },
+  "authorities": {
+    "uid-0": {
+      "holder": "The kernel-authenticated peer UID 0, reachable by the operator only through the reviewed privileged path.",
+      "satisfaction": "Enforced mode requires the recorded kernel peer UID to equal 0. Cooperative mode records not_enforced_cooperative against the local state owner and never claims root authorization.",
+      "grantable": false,
+      "note": "Never satisfied by a role, principal label, delegation or configuration value. ST-D27 assigns policy trust, signer init and rotation, bypass flags, role grants, upgrade, restore, cooperative-state import, provenance baseline, out-of-band acceptance, authority discard and deputy-claim approval to this level."
+    },
+    "coordinator": {
+      "holder": "A minted principal holding the coordinator role; minting itself is coordinator-authorized and audited.",
+      "satisfaction": "The authenticated context role set contains coordinator.",
+      "grantable": true,
+      "note": "ST-D27 assigns session-principal minting and single-operation delegation minting to this role."
+    },
+    "staging": {
+      "holder": "A minted principal holding the staging role for the fenced staging authority.",
+      "satisfaction": "The authenticated context role set contains staging.",
+      "grantable": true,
+      "note": "Serializes candidate staging, lane assembly and freeze, release-window operations and promotion."
+    },
+    "worker": {
+      "holder": "A minted principal holding the worker role, bound to its assignment.",
+      "satisfaction": "The authenticated context role set contains worker.",
+      "grantable": true,
+      "note": "May hand off its assigned task and enqueue a staging request; requests are queued and never self-approved."
+    },
+    "reviewer": {
+      "holder": "A minted principal holding the reviewer role, distinct from the candidate authors under the gate's independence rule.",
+      "satisfaction": "The authenticated context role set contains reviewer.",
+      "grantable": true,
+      "note": "Records a principal-bound verdict on one exact candidate and target fence."
+    },
+    "policy_role": {
+      "holder": "The role the effective policy gate selects for the operation.",
+      "satisfaction": "The authenticated context role set contains policy_role, resolved per the effective gate.",
+      "grantable": true,
+      "note": "The effective gate determines the approval, plan, run start and run cancel role; the gate cannot lower the table minimum."
+    },
+    "distinct_approver_role": {
+      "holder": "An approver role principal distinct from every author principal, per ST-D27 option (b).",
+      "satisfaction": "The authenticated context role set contains distinct_approver_role and the recorded approver is distinct from every author principal; each grant is audited.",
+      "grantable": true,
+      "note": "Required for test-weakening and contract-break approvals and their revocations. Policy may raise the gate to uid-0; on one shared uid, distinctness rests on honest principal minting."
+    },
+    "operator": {
+      "holder": "The local operator initializing project metadata.",
+      "satisfaction": "The authenticated context role set contains operator.",
+      "grantable": true,
+      "note": "setup.initialize creates local project metadata without changing protected refs."
+    },
+    "grantor-or-uid-0": {
+      "holder": "The principal that granted the delegation, or the kernel-authenticated peer UID 0.",
+      "satisfaction": "The authenticated context principal equals the recorded grantor, or the recorded kernel peer UID equals 0 in enforced mode.",
+      "grantable": false,
+      "note": "ST-D27 limits delegation revocation to the grantor role or uid 0. Not a configurable role."
+    },
+    "service_policy": {
+      "holder": "The service itself acting under trusted policy; no caller holds this authority.",
+      "satisfaction": "Only the service's own scheduled path satisfies it; no request authenticates as service_policy.",
+      "grantable": false,
+      "note": "ST-D27 assigns intake garbage collection to service policy, not a caller-controlled path."
+    }
+  },
   "operations": [
     {
       "method": "approval.create",
