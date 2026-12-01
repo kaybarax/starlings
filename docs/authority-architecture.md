@@ -1,12 +1,14 @@
 # Authority service and client-port design
 
-**Status:** provisional MS0 design. This is a module-boundary proposal only; there is no service or socket implementation in the current source.
+**Status:** provisional design. The cooperative in-process service and client port are implemented behind the modules listed below; the socket transport, enforced mode and MCP adapter remain unimplemented, and API v1 is not frozen.
 
 ## Single implementation
 
 The service layer accepts typed API request objects, resolves the authenticated principal and required authority from the protected-operation matrix, validates expected versions/ref heads/candidate bindings, and dispatches to the current domain owner. It does not duplicate policy rules, Git rules, transaction logic, check execution, signature verification or release reconciliation.
 
 The in-process client and socket client implement the same client-port interface and return the same typed response/error envelope. Trusted authority startup configuration fixes the service mode before the server accepts clients; each request holds an immutable reference to that authority context and configuration generation. The cooperative path calls the service object directly only when that authority instance is configured cooperative. The enforced path serializes the same request over the versioned socket transport, where the server maps peer UID to roles before dispatch; the direct cooperative entry path is disabled for an enforced instance. CLI and official MCP use only the client port. MCP is a separate optional client package; it is never loaded by the authority daemon. The socket adapter has framing, handshake, peer-credential mapping and bounded serialization responsibilities, but no domain rules.
+
+The implemented cooperative modules are: `service.py` (the `AuthorityService` dispatcher, the `ClientPort` protocol with `call`, `submit`, `accept_operation`, `execute_operation` and `get_operation`, the `InProcessClient`, the immutable `AuthorityContext`, and typed `Request`/`Response` objects); `contracts.py` (typed resource, query, fence and trunk-candidate records); `operations.py` (`OperationManager`: durable operation handles, atomic idempotency-key reservation, canonical request digests, progress and terminal outcomes); `errors.py` (stable `ApiError` codes, bounded details and remediation); `cooperative_bootstrap.py` (startup-only trusted role snapshots and the legacy 0.2 owner bridge that `cli_service_bootstrap.py` activates to fix the request `AuthorityContext` roles); and the per-owner service boundary modules `service_quality.py`, `service_promotion.py`, `service_recovery.py`, `service_release.py`, `service_authority.py`, `service_inspection.py`, `service_artifacts.py`, `service_governance_read.py`, `service_provenance_read.py`, `service_recovery_window_read.py`, `service_weakening_read.py` and `service_compat_results.py`. Each boundary module translates typed requests to its existing domain owner and returns projections; none reimplements owner rules. The capabilities report lists `socket_transport` and `mcp_adapter` as deferred features.
 
 ## Current owner boundaries retained
 
@@ -23,7 +25,7 @@ The in-process client and socket client implement the same client-port interface
 | Protected hooks and intent checks | `enforcement.py` | hook install/check-intent |
 | Signing material/signature operations | `signer.py` | signer initialization and signing calls |
 | Composed release orchestration | `release.py` | composition of existing owner calls; no independent rules |
-| Public command parsing/rendering | `cli.py` | parser and dispatch only today; future client-port adapter |
+| Public command parsing/rendering | `cli.py` | parser and dispatch; migrated commands call the `cli_*` ClientPort adapters (`cli_client.py`, `cli_governance.py`, `cli_authority.py`, `cli_release.py`, `cli_queue_window.py`, `cli_promotion_recovery.py`, `cli_inspection.py`) started through `cli_service_bootstrap.py`/`cli_mutation_bootstrap.py` |
 
 No handler may call a second implementation or weaken a current owner invariant. Each service mutation is mapped to a domain owner or explicitly marked as a future owner when it is not present today. Composition across several owners uses durable operation progress and journaled recovery; it does not pretend SQLite and remote Git are one atomic transaction.
 
@@ -49,10 +51,10 @@ Enforced-mode root-only actions are checked against the actual peer UID and prot
 6. Dispatch to the domain owner and persist phase/result/audit evidence. For external ref effects, retain expected-value updates, journal intent and read-back reconciliation.
 7. Return the same operation handle on an exact retry; return a structured error for mismatched key reuse.
 
-This lifecycle is a design contract. Existing 0.2 owner functions do not yet provide a generic durable operation for every mutation. The MS1 implementation must close that gap before claiming durable API semantics.
+This lifecycle is the contract the cooperative service implements: `operations.py` provides the generic durable handle and idempotent admission for every implemented mutation, so a client reconnect or an exact retry never replays an owner effect. The enforced socket transport must provide identical durable semantics before claiming wire-API durability.
 
 ## Source-backed transition notes
 
-The source map finds no authenticated caller roles today: `--owner` and `approve --by` are strings; a lease fences concurrency but does not prove identity. The private state directory and local hooks are not per-caller authorization. The planned service therefore introduces a new authorization boundary and must not describe current CLI behavior as enforcing it.
+The source map finds no authenticated caller roles in the cooperative mode: `--owner` and `approve --by` are strings; a lease fences concurrency but does not prove identity. The private state directory and local hooks are not per-caller authorization. The service introduces the new authorization boundary the contract describes, and current cooperative CLI behavior must not be described as enforcing it.
 
-The current `release.release()` composes the same individual owners. It should become a client/service composition with no duplicate authority path. The established 0.2 mirror sync/publish/discard flows remain default behavior for existing schema-1 policy; trunk-only managed mode is additive and separately versioned. See `authority-api.md` and `trunk-workflow.md`.
+`service_release.py` adapts the typed `release.execute` request to the same `release.release()` owner composition, so there is one authority path and no duplicate domain rules. The established 0.2 mirror sync/publish/discard flows remain default behavior for existing schema-1 policy; trunk-only managed mode is implemented as the additive, separately versioned opt-in described in `trunk-workflow.md`. See `authority-api.md`.
