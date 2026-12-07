@@ -54,10 +54,10 @@
       "note": "The effective gate determines the approval, plan, run start and run cancel role; the gate cannot lower the table minimum."
     },
     "distinct_approver_role": {
-      "holder": "An approver role principal distinct from every author principal, per ST-D27 option (b).",
-      "satisfaction": "The authenticated context role set contains distinct_approver_role and the recorded approver is distinct from every author principal; each grant is audited.",
+      "holder": "An authenticated principal with the distinct_approver_role role.",
+      "satisfaction": "The authenticated context role set contains distinct_approver_role. The approval methods in distinctApproverRoles also require the approver to be distinct from every author principal and the approval to be audited, per ST-D27 option (b).",
       "grantable": true,
-      "note": "Required for test-weakening and contract-break approvals and their revocations. Policy may raise the gate to uid-0; on one shared uid, distinctness rests on honest principal minting."
+      "note": "Policy may raise the gate to uid-0. On one shared uid, approval distinctness rests on honest principal minting."
     },
     "operator": {
       "holder": "The local operator initializing project metadata.",
@@ -76,6 +76,12 @@
       "satisfaction": "Only the service's own scheduled path satisfies it; no request authenticates as service_policy.",
       "grantable": false,
       "note": "ST-D27 assigns intake garbage collection to service policy, not a caller-controlled path."
+    },
+    "any-client": {
+      "holder": "Any authenticated client context.",
+      "satisfaction": "An authenticated context satisfies this level without a role grant. Resource-specific read checks still apply.",
+      "grantable": false,
+      "note": "Read-only methods have no mutation row. Audit evaluations may report this authority."
     }
   },
   "operations": [

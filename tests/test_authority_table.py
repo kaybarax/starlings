@@ -28,7 +28,7 @@ ROLE_VOCABULARY = frozenset({
     "coordinator", "staging", "worker", "reviewer",
     "policy_role", "distinct_approver_role", "operator",
 })
-NON_GRANTABLE_AUTHORITIES = frozenset({"uid-0", "grantor-or-uid-0", "service_policy"})
+NON_GRANTABLE_AUTHORITIES = frozenset({"uid-0", "grantor-or-uid-0", "service_policy", "any-client"})
 AUTHORITY_VOCABULARY = ROLE_VOCABULARY | NON_GRANTABLE_AUTHORITIES
 
 # ST-D27: the confirmed Tier A assignments.
@@ -115,6 +115,9 @@ class AuthorityTableTests(unittest.TestCase):
             for row in self.matrix["operations"]
             for rule in row.get("conditionalAuthorities", {}).values()
         )
+        # Authenticated read-only methods use any-client without a mutation row.
+        if self.api["readOnlyMethods"]:
+            used.add("any-client")
         self.assertEqual(used, declared, "every declared authority must be used and vice versa")
         for name, entry in self.matrix["authorities"].items():
             with self.subTest(authority=name):
@@ -127,6 +130,10 @@ class AuthorityTableTests(unittest.TestCase):
         for name in ROLE_VOCABULARY:
             with self.subTest(authority=name):
                 self.assertTrue(self.matrix["authorities"][name]["grantable"])
+
+    def test_authority_evaluation_uses_the_declared_vocabulary(self):
+        required_authority = self.api["$defs"]["AuthorityEvaluation"]["properties"]["requiredAuthority"]
+        self.assertCountEqual(required_authority["enum"], self.matrix["authorities"].keys())
 
     def test_tier_a_st_d27_uid_zero_assignments(self):
         uid_zero_rows = {

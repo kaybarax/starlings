@@ -78,8 +78,20 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(len(read_methods), len(set(read_methods)))
         self.assertFalse(set(row_methods) & set(read_methods))
         self.assertCountEqual(methods, row_methods + read_methods + ["handshake"])
-        for variant, row in zip((v for v in self.api["oneOf"] if v["properties"]["method"]["const"] in row_methods), (next(r for r in rows if r["method"] == v["properties"]["method"]["const"]) for v in self.api["oneOf"] if v["properties"]["method"]["const"] in row_methods)):
-            params = variant["properties"]["params"]
+        method_params = {
+            method: variant["properties"]["params"]
+            for method, variant in zip(methods, self.api["oneOf"])
+        }
+        for read in self.api["readOnlyMethods"]:
+            method = read["method"]
+            self.assertEqual(
+                method_params[method], {"$ref": f"#/$defs/{read['paramsSchema']}"}, method,
+            )
+        for row in rows:
+            method = row["method"]
+            params = method_params[method]
+            self.assertIn(row["authority"], self.matrix["authorities"], method)
+            self.assertNotEqual(row["authority"], "any-client", method)
             self.assertEqual(set(params["required"]), {"idempotencyKey", "arguments", "expected"})
             self.assertIn(row["requestSchema"], self.api["$defs"])
             arguments = params["properties"]["arguments"]

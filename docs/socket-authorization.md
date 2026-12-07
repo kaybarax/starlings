@@ -40,15 +40,15 @@ Rules:
   roles drawn only from the closed role vocabulary shared with the cooperative
   startup record: `coordinator`, `staging`, `worker`, `reviewer`,
   `policy_role`, `distinct_approver_role`, `operator`.
-- `uid-0`, `grantor-or-uid-0` and `service_policy` are not roles and cannot
-  appear in the map; they are the non-grantable levels declared in the
-  protected-operation table's `authorities` section.
+- Only grantable roles can appear in the map. The protected-operation table's
+  non-grantable levels are `uid-0`, `grantor-or-uid-0`, `service_policy` and
+  `any-client`.
 - uid 0 is never a map entry. A `uid-0` table row is satisfied only by the
   kernel-reported peer uid, and no configuration can grant it.
-- Duplicate keys, unknown fields, non-integer uids, unknown or non-string
-  roles, a symlinked file, wrong ownership, permissive modes, or a digest
-  mismatch fail startup closed. The map never falls back to an implicit or
-  cooperative identity.
+- Duplicate keys, unknown fields, non-integer uids, a uid key of `"0"` or any
+  key that parses to uid 0, unknown or non-string roles, a symlinked file,
+  wrong ownership, permissive modes, or a digest mismatch prevent startup.
+  The map never falls back to an implicit or cooperative identity.
 
 The daemon's trusted startup configuration names the map path and its expected
 SHA-256 digest. The digest is verified before the listener accepts
@@ -68,10 +68,15 @@ connection's lifetime.
    role.
 2. At accept, the listener reads the kernel peer credential once and keeps it
    immutable for the connection.
-3. An unmapped uid is refused: the connection is closed before the version
-   handshake and no context or operation is minted. The denial is recorded as
-   a bounded connect event (peer uid, time), never with request content.
-4. Peer uid 0 yields the privileged context directly; it needs no role entry.
+3. Peer uid 0 yields the privileged context directly with an empty role set.
+   It satisfies `uid-0` when the table, a conditional rule or effective policy
+   requires it, and satisfies the uid-0 branch of `grantor-or-uid-0`. It may use
+   `any-client` reads. Ordinary role-gated operations require a context with
+   the required role.
+4. Any other unmapped uid is refused before the version handshake. The
+   listener closes the connection and records a bounded connect event with
+   peer uid and time. It records no request content and creates no context or
+   operation.
 5. A mapped uid yields an `AuthorityContext` whose `principal_id` and `roles`
    come from the map entry, with `local_state_owner` false and the enforced
    mode configuration. The adapter passes that server-created context to the
@@ -88,11 +93,12 @@ only what `any-client`/read-only resources allow.
 
 ## Plugging in later agents
 
-When a later stage runs agents under their own uids, each new uid is one added
-map entry plus a generation bump and controlled restart — no API, service or
-adapter code change. The entry binds that uid to a minted principal id and the
-exact roles the deployment intends; nothing else. If agents keep sharing the
-client uid instead, the map cannot and does not pretend to tell them apart.
+When a later stage runs agents under their own uids, the system administrator
+adds each authorized account to the OS group `_starlings_clients` so it can
+reach the socket. The administrator adds a map entry binding the uid to a
+minted principal id and its assigned roles, then deploys a new configuration
+generation through a controlled restart. These steps use the existing API,
+service and adapter code. Agents sharing a uid share the account mapping.
 
 ## Boundaries and non-goals
 

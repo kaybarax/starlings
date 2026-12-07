@@ -6574,6 +6574,10 @@
           "enum": [
             "uid-0",
             "coordinator",
+            "staging",
+            "worker",
+            "reviewer",
+            "operator",
             "grantor-or-uid-0",
             "distinct_approver_role",
             "policy_role",
