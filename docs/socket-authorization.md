@@ -80,16 +80,28 @@ connection's lifetime.
 5. A mapped uid yields an `AuthorityContext` whose `principal_id` and `roles`
    come from the map entry, with `local_state_owner` false and the enforced
    mode configuration. The adapter passes that server-created context to the
-   same in-process service; request JSON cannot carry uid, roles, principal or
-   mode fields (the service already rejects them).
+   service. The listener rejects fields that claim the caller's uid, principal,
+   roles or service mode. A method can declare a target field in its request
+   schema. For example, `delegation.mint` uses `arguments.principalId` to identify
+   the recipient of the grant. The caller still needs coordinator authority.
 6. Every dispatch then evaluates the same protected-operation table under the
    enforced `modeRules`: `uid-0` rows require the recorded peer uid to equal
    0, role rows require the role in the context, and the evaluation records
    the actual kernel peer uid for allowed and denied results alike.
 
-The map supplies identity only. It never grants an operation: operation-level
-authority stays in the table, and a uid entry with an empty role list can call
-only what `any-client`/read-only resources allow.
+A mapped principal with an empty role list can use `any-client` reads, subject
+to each resource's checks. To perform a protected operation, it needs an
+explicit path allowed by the effective authority rules. A validated delegation
+can authorize only its bound operation when the effective rule permits
+delegation. For `delegation.revoke`, the authenticated principal can satisfy
+`grantor-or-uid-0` by matching the stored grantor.
+
+The current cooperative validator rejects reserved identity and mode field
+names, including `principalId`, at the top level of `arguments` and `expected`.
+`delegation.mint` and `delegation.revoke` are declared in the API contract and
+absent from the service's supported methods. Implementing them will require
+method-specific validation of subject fields and authorization based on the
+trusted caller context.
 
 ## Plugging in later agents
 
@@ -109,10 +121,10 @@ service and adapter code. Agents sharing a uid share the account mapping.
   `starlings-service.json` bootstrap and never reads this map. Socket startup
   resolves roles from authenticated peer credentials only and must not reuse
   cooperative role assignments.
-- No supplementary-group, session-name or executable-path authorization; the
-  uid is the only authenticated input.
-- No client-side selection: handshake and request frames cannot choose an
-  identity, role or service mode.
+- Connection identity comes from the kernel peer uid. Supplementary groups,
+  session names and executable paths confer no operation authority.
+- The server binds caller identity, roles and mode. It validates any delegated
+  credential against the authenticated context and operation scope.
 
 ## Parity
 
