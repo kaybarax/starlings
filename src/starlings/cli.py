@@ -81,7 +81,7 @@ def parser():
     how.add_argument("--dry-run", action="store_true", help="verify only: everything except promote and publish; a later release of the same heads reuses the receipt")
     how.add_argument("--publish", action="store_true", help="after promoting, push the release to the upstream in one atomic push (also publishes an earlier unpublished promotion)")
     release_cmd.add_argument("--approve", metavar="REVIEW", help="record an approval of this release plan with this review reference before running")
-    release_cmd.add_argument("--by", help="approving identity for --approve (default: the policy [identity] name, else the login name)")
+    release_cmd.add_argument("--by", help="legacy identity label; --approve records the approval as the authenticated service principal")
     release_cmd.add_argument("--timeout", type=int, help="per-check timeout in seconds; may only lower the trusted limit")
     release_cmd.add_argument("--authority", type=Path, help="absolute path to the local bare authority (default: authority.git in the state directory)")
     release_cmd.add_argument("--batch", help="explicit registered trunk-only batch for managed trunk release")

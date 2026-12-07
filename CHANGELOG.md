@@ -15,6 +15,8 @@ Starlings can now be plugged into a project with a `starlings.toml` and one chec
 - `requires_starlings = ">=x.y"` in the policy.
 - Default state directory `~/.local/state/starlings/projects/<project>` and default mirror authority `authority.git` inside it.
 
+- Per-check `run --json` results (`data.checks[]`, and `runs[].run_checks[]` in the qualification index) carry the optional `failure_class` and `metrics.failure_class`: null unless a named infrastructure failure class (`runner_start_error`, `runner_supervision_error`, or the adapter-claimed `dependency_unavailable` under `[retry]`) applies.
+
 ### Changed
 
 - First use on a fresh state root now needs the operator startup record `starlings-service.json` in the private state directory and then `starlings signer init`, before `starlings release` or `policy trust`; Starlings no longer creates that state implicitly. The refusals name the record, `docs/local-service-bootstrap.md` and `starlings signer init`. State created by an earlier 0.2.0 install keeps working without a record. See "Plug it into a project" in the README and `docs/compatibility.md`.

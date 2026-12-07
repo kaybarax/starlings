@@ -46,6 +46,18 @@ that every external consumer accepts unknown `data` keys. Removing a field,
 changing its type or meaning, or making an optional field required changes the
 output contract and requires versioning.
 
+Per-check run results likewise carry the optional key `failure_class`: each
+`starlings run --json` `data.checks[]` entry has `failure_class` and
+`metrics.failure_class`, and the qualification index embeds the same entries
+as `runs[].run_checks[]`. The value is null unless a named infrastructure
+failure class of the MS1-28 retry classification applies:
+`runner_start_error` or `runner_supervision_error` (observed by Starlings) or
+`dependency_unavailable` (claimed by a project adapter under an explicit
+`[retry]` policy, see [check-adapter.md](check-adapter.md#explicit-retry-extension)).
+It is present, and null for ordinary passed or failed checks, even without
+`[retry]`. The published 0.2.0 run result does not contain it; it is an
+optional addition under the same rules as the release metadata above.
+
 ## Compatibility guarantees and limits
 
 - Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.

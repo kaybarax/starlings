@@ -82,7 +82,7 @@ Run limitations: checks within a run execute sequentially (admission bounds conc
 ## Approvals, promotion and recovery
 
 ```sh
-starlings approve <plan-id> --by <identity> --expires-in <seconds> [--review <review-ref>]
+starlings approve <plan-id> --by <label> --expires-in <seconds> [--review <review-ref>]
 starlings revoke <approval-id>
 starlings promote <plan-id> --receipt <receipt-id>
 starlings recover <batch>
@@ -162,7 +162,7 @@ Mirror limitations: the upstream's own branch protection is outside Starlings; f
 ```sh
 starlings release --dry-run
 starlings release
-starlings release --publish [--approve <review-ref>] [--by <identity>] [--timeout <seconds>]
+starlings release --publish [--approve <review-ref>] [--by <label>] [--timeout <seconds>]
 ```
 
 First use on a fresh state root needs two setup steps before the first `release`, in this order. Starlings creates neither implicitly:
@@ -180,7 +180,7 @@ The composed release resolves the trusted target without refreshing refs, then o
 2. If the upstream release branch already contains the staging head: `Nothing to release`, exit 0.
 3. `batch prepare` with the single lane `release`, using the `starlings.toml` **from the upstream staging head** (read out of the authority, never the working directory). The batch is named `release-<release head, 12 hex>-<staging head, 12 hex>`, so the same two heads always give the same batch, the same candidate and the same plan.
 4. `plan --gate release`. With no trusted policy, or a staging head whose policy differs from the trusted one, the release stops `untrusted-policy` (exit 5) and prints the exact `starlings policy trust ... --commit <staging head> --review <review-reference>` command to run after review, including `--supersedes <digest>` when a policy is already trusted.
-5. With `--approve <review-ref>`: `approve` for that plan, by `--by`, else the policy's `[identity] name`, else the login name, valid for 24 hours.
+5. With `--approve <review-ref>`: records an approval of that plan as the authenticated service principal, valid for 24 hours; `--by` is accepted as a legacy label and does not select the approver. To meet an `approvals` count above one on a schema-1 gate in cooperative mode, record the other approvals with `approve <plan-id> --by <label>`, whose distinct labels count as in 0.2 (see [Approvals, promotion and recovery](#approvals-promotion-and-recovery)).
 6. `run`, then `check`. A passing receipt already signed for the same plan is reused, which is why `--publish` after a passing `--dry-run` of the same heads does not run the checks again. `--timeout` may only lower the trusted limit.
 7. `--dry-run` stops here: nothing is promoted or published.
 8. The upstream heads are read again; if either moved during the checks the release stops `upstream-moved` (exit 6) with nothing promoted.
