@@ -318,6 +318,7 @@ This executor is implemented but has not yet been tested end to end against GitH
 - [docs/policy.md](docs/policy.md): policy schema, record formats, state directory and exit statuses.
 - [docs/release-runbook.md](docs/release-runbook.md): building, installing, validating and recovering.
 - [docs/qualification.md](docs/qualification.md): how Starlings was tested, with benchmarks and supported profiles.
+- [Historical evidence commit references](docs/evidence/commit-references.md) link recorded milestone IDs to published revisions.
 
 ## Development
 

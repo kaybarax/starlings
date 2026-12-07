@@ -81,3 +81,5 @@ PYTHONPATH=src python3 -m unittest discover -s tests        # source checkout; i
 ## Release evidence
 
 [qualification.md](qualification.md) is the evidence index: the qualification driver writes `evidence/index.json` + `index.md` per preset (gate counts, per-check metrics, calls, traceability) and `bench.json` + `bench.md` for benchmarks; the test suite is 125 tests on the recorded profile; supported profiles and qualification limitations are listed there. Evidence is generated under a caller-chosen root outside the checkout — nothing lands in the repository.
+
+For commit IDs in the checked-in milestone records, see the [historical evidence commit references](evidence/commit-references.md).

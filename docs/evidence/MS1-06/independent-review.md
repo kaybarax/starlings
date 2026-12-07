@@ -21,7 +21,7 @@ Review findings from the unfrozen draft were corrected before the final source p
 ## Independent verification
 
 - `PYTHONPATH=src:tests python3 -m unittest test_audit test_api_errors test_service test_operations test_authority_contract test_store_migrations -v` on `0eff7ad7732a4df723dfcd532063f8bd01f0ff9f`: 78 passed.
-- Author-captured full suite on the same source pin: exit 0, 269 tests, 1 skipped. Raw output and numeric status remain in the private evidence bundle; the repository evidence summary is [MS1-06.md](MS1-06.md).
+- Author-captured full suite on the same source pin: exit 0, 269 tests, 1 skipped. Raw output and numeric status remain in the private evidence bundle; the repository evidence summary is [MS1-06.md](../MS1-06.md).
 - `ruff check .`: passed.
 - `git diff --check 34e9ccd6221cba0de844679680f90ce21c73d2e4 HEAD`: passed for the final review tree.
 - Actual configured external operator-denylist guard: 14 passed against the final review tree.
