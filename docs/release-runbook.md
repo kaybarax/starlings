@@ -31,16 +31,21 @@ Choose a private state directory outside the checkout — starlings validates ow
 export STARLINGS_STATE_DIR=<private-state-dir>   # or pass --state-dir to every command
 ```
 
-Create a project (`starlings examples init <project-dir> --preset <name>` for a working fixture, or write `starlings.toml` by hand and `starlings policy validate --directory <project-dir>`), commit it, create a bare authority repository and push the staging and release branches. Then:
+Create a project (`starlings examples init <project-dir> --preset <name>` for a working fixture, or write `starlings.toml` by hand and `starlings policy validate --directory <project-dir>`), commit it, create a bare authority repository and push the staging and release branches. Then write the operator startup record, create the state store and signer, and trust the policy, in this order:
 
 ```sh
-starlings policy trust --authority <authority-path> --commit <policy-sha> --review <review-ref>
+mkdir -p <private-state-dir> && chmod 700 <private-state-dir>
+cat > <private-state-dir>/starlings-service.json <<'EOF'
+{"authority":"<authority-path>","cooperativeRoles":["coordinator","policy_role","staging"],"deploymentMode":"cooperative","modeGeneration":"local-v1","schema":2}
+EOF
+chmod 600 <private-state-dir>/starlings-service.json
 starlings signer init
+starlings policy trust --authority <authority-path> --commit <policy-sha> --review <review-ref>
 starlings authority protect --authority <authority-path>   # optional hook enforcement
 starlings doctor --authority <authority-path>
 ```
 
-`signer init` creates an unencrypted ed25519 key under the state directory; its only protection is the directory's permissions. The full batch walkthrough is the [README quick start](../README.md#quick-start); the per-command semantics are in [operations.md](operations.md).
+Starlings never writes the startup record itself; [local-service-bootstrap.md](local-service-bootstrap.md#operator-startup-record) describes its fields. Without it, commands that use the local service refuse with a message naming `starlings-service.json`, and until `signer init` has created the state store they refuse with a message naming `starlings signer init`. A mirror authority uses `<private-state-dir>/authority.git` by default, which the first `starlings release --dry-run` creates from the upstream. `signer init` creates the state store and an unencrypted ed25519 key under the state directory; the key's only protection is the directory's permissions. The full batch walkthrough is the [README quick start](../README.md#quick-start); the per-command semantics are in [operations.md](operations.md).
 
 ## Validating the install
 

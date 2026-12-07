@@ -54,6 +54,13 @@ built-in demo and qualification drivers write their explicit cooperative
 records only inside fresh tool-owned state; they refuse to adopt existing
 state or replace an existing startup record.
 
+First use on a fresh state root is therefore: create the state directory and
+this record, run `starlings signer init` to create the state store, then run
+`release` or `policy trust`. Starlings creates neither the record nor roles on
+a fresh root. A missing or invalid record refuses with a message that names
+`starlings-service.json`, this document and `starlings signer init`; a missing
+store refuses with a message that names `starlings signer init`.
+
 This in-process entry point supports only `cooperative`. An explicit
 `enforced` record fails closed because this build has no authenticated local
 service connector. It never falls back to cooperative mode. Future socket

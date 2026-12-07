@@ -132,18 +132,23 @@ max_guests = 0
 timeout_seconds = 1800
 ```
 
-Then, from a directory that holds that file:
+Then, from a directory that holds that file, set up the private state once and release:
 
 ```sh
+mkdir -p <state-dir> && chmod 700 <state-dir>
+cat > <state-dir>/starlings-service.json <<'EOF'
+{"authority":"<state-dir>/authority.git","cooperativeRoles":["coordinator","policy_role","staging"],"deploymentMode":"cooperative","modeGeneration":"local-v1","schema":2}
+EOF
+chmod 600 <state-dir>/starlings-service.json
+starlings signer init          # creates the state store and the receipt signing key
 starlings release --dry-run    # first use: creates the authority from the upstream, then stops and prints the trust command
 starlings policy trust --authority <authority-path> --commit <staging-sha> --review <review-ref>
-starlings signer init
 starlings release --publish
 ```
 
-The first command cannot verify anything yet: it stops and prints the exact `policy trust` command for the policy it found on the staging branch. Run that command once you have reviewed the policy, create the signing key, and `starlings release --publish` does the rest: it merges staging into release in the local authority, runs the check on the merge commit, signs a receipt, promotes, and publishes the release with one atomic fast-forward push. With `publish_staging = true`, staging moves to the release commit in the same push; the default publishes release only. Run it again for every later release; `--dry-run` verifies without landing anything, and a passing dry run is not repeated.
+`<state-dir>` is `~/.local/state/starlings/projects/<project>`, written out as an absolute path, unless you set `STARLINGS_STATE_DIR`; `<authority-path>` is `<state-dir>/authority.git`. The first four lines write the operator startup record `starlings-service.json`. Starlings never creates it for you: it names the authority and the cooperative roles the local owner may use, and [docs/local-service-bootstrap.md](docs/local-service-bootstrap.md) describes every field. Until it exists, and until `signer init` has created the state store, `release` and `policy trust` refuse with a message that names the missing step. The dry run cannot verify anything yet: it stops and prints the exact `policy trust` command for the policy it found on the staging branch. Run that command once you have reviewed the policy, and `starlings release --publish` does the rest: it merges staging into release in the local authority, runs the check on the merge commit, signs a receipt, promotes, and publishes the release with one atomic fast-forward push. With `publish_staging = true`, staging moves to the release commit in the same push; the default publishes release only. Run it again for every later release; `--dry-run` verifies without landing anything, and a passing dry run is not repeated.
 
-State and the authority live under `~/.local/state/starlings/projects/<project>` unless you set `STARLINGS_STATE_DIR`. A check can take `{base}`, `{head}` and `{context}` arguments, an `[environment]` table lets native checks use your home directory or named variables, and `[identity]` sets the author of the release commit. The local bare repository stays the only authority: the upstream is followed and published to, never trusted. Details are in [docs/operations.md](docs/operations.md#one-command-release).
+State and the authority live in `<state-dir>`. A check can take `{base}`, `{head}` and `{context}` arguments, an `[environment]` table lets native checks use your home directory or named variables, and `[identity]` sets the author of the release commit. The local bare repository stays the only authority: the upstream is followed and published to, never trusted. Details are in [docs/operations.md](docs/operations.md#one-command-release).
 
 ## Usage
 
@@ -163,19 +168,24 @@ git push <authority-path> HEAD:refs/heads/dev HEAD:refs/heads/main
 
 The authority path must be an absolute path to a local bare repository.
 
-### 2. Trust the policy and create a signer
+### 2. Create the state and a signer, then trust the policy
 
-Choose a private state directory outside the checkout, register the reviewed policy, and create the receipt signing key:
+Choose a private state directory outside the checkout and write its operator startup record, which names the authority. Then create the state store and the receipt signing key, and register the reviewed policy:
 
 ```sh
 export STARLINGS_STATE_DIR=<private-state-dir>
-starlings policy trust --authority <authority-path> --commit <policy-sha> --review <review-ref>
+mkdir -p <private-state-dir> && chmod 700 <private-state-dir>
+cat > <private-state-dir>/starlings-service.json <<'EOF'
+{"authority":"<authority-path>","cooperativeRoles":["coordinator","policy_role","staging"],"deploymentMode":"cooperative","modeGeneration":"local-v1","schema":2}
+EOF
+chmod 600 <private-state-dir>/starlings-service.json
 starlings signer init
+starlings policy trust --authority <authority-path> --commit <policy-sha> --review <review-ref>
 starlings authority protect --authority <authority-path>   # optional: refuse direct writes to staging and release
 starlings doctor --authority <authority-path>
 ```
 
-`<policy-sha>` is the full commit ID on the authority that contains the reviewed `starlings.toml`, and `<review-ref>` is any reference to the review that approved it, such as a pull request URL.
+The startup record is required, as described in [docs/local-service-bootstrap.md](docs/local-service-bootstrap.md); `signer init` must run before `policy trust` because it creates the state store. `<policy-sha>` is the full commit ID on the authority that contains the reviewed `starlings.toml`, and `<review-ref>` is any reference to the review that approved it, such as a pull request URL.
 
 ### 3. Run a batch
 
@@ -266,7 +276,7 @@ The `[limits]` table sizes CI to your machine: `cpu_slots` and `max_guests` boun
 
 ## State and trust
 
-Starlings keeps its database, worktrees, logs, trusted policies, receipts and signing key in a private state directory, separate from your checkout. Set it with `--state-dir` or `STARLINGS_STATE_DIR`. Without either, commands run in a directory that has a `starlings.toml` use `~/.local/state/starlings/projects/<project>`.
+Starlings keeps its database, worktrees, logs, trusted policies, receipts and signing key in a private state directory, separate from your checkout. Set it with `--state-dir` or `STARLINGS_STATE_DIR`. Without either, commands run in a directory that has a `starlings.toml` use `~/.local/state/starlings/projects/<project>`. Before first use the directory needs the operator startup record `starlings-service.json` and a state store created by `signer init`, in that order (see [Plug it into a project](#plug-it-into-a-project)).
 
 Three things carry trust: the policy version registered with `policy trust`, the signing key created by `signer init`, and the receipts that key signs. `check` and `promote` verify all of them again before anything lands. The signing key is stored unencrypted and is protected only by the state directory's permissions.
 

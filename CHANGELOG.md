@@ -17,6 +17,7 @@ Starlings can now be plugged into a project with a `starlings.toml` and one chec
 
 ### Changed
 
+- First use on a fresh state root now needs the operator startup record `starlings-service.json` in the private state directory and then `starlings signer init`, before `starlings release` or `policy trust`; Starlings no longer creates that state implicitly. The refusals name the record, `docs/local-service-bootstrap.md` and `starlings signer init`. State created by an earlier 0.2.0 install keeps working without a record. See "Plug it into a project" in the README and `docs/compatibility.md`.
 - The `STARLINGS_COMMIT_NAME` and `STARLINGS_COMMIT_EMAIL` environment variables, which existed only on an unreleased branch, are replaced by `[identity]`.
 - `batch prepare` accepts the policy bytes from the caller, so `starlings release` uses the policy at the staging head rather than the working directory.
 
