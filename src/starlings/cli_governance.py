@@ -260,7 +260,7 @@ def stage(client, *, batch, lanes, resolution=None, review=None, allow_unprotect
     return _finish(client, response, request, method="candidate.stage", resource_id=batch)
 
 
-def approve(client, *, plan_id, expires_in, review=None):
+def approve(client, *, plan_id, expires_in, review=None, label=None):
     fence = _read(client, "approval.create.fence.get", {"resourceId": plan_id})
     arguments = {
         "resourceId": plan_id, "candidateId": fence["candidateId"],
@@ -268,6 +268,10 @@ def approve(client, *, plan_id, expires_in, review=None):
     }
     if review is not None:
         arguments["reviewRef"] = review
+    if label is not None:
+        # The service decides whether this 0.2 label counts (cooperative mode,
+        # schema-1 CI gate) or is ignored in favour of the authenticated principal.
+        arguments["legacyLabel"] = label
     expected = {"expectedRef": fence["expectedRef"], "expectedHead": fence["expectedHead"]}
     request = Request("approval.create", arguments, expected, _key("approval-create"))
     response = client.submit(request)
@@ -317,10 +321,11 @@ def perform(args):
                     owner=args.owner, lease_seconds=args.lease_seconds,
                 )
             if args.command == "approve":
-                # --by is an old display label. The service records its fixed
-                # authenticated principal and never treats this value as identity.
+                # --by is a 0.2 label. It counts only where the service restores
+                # 0.2 cooperative counting and is never treated as identity proof.
                 return approve(
                     client, plan_id=args.plan_id, expires_in=args.expires_in, review=args.review,
+                    label=args.by,
                 )
             return revoke(
                 client, approval_id=args.approval_id, owner=args.owner,

@@ -798,6 +798,116 @@ class PromotionCLITests(PromotionCase):
         self.assertEqual(self.cli(f, "revoke", approved["data"]["approval_id"])[0], 0)
         self.assertEqual(self.cli(f, "promote", pid, "--receipt", "receipt:" + "0" * 64)[0], 2)
 
+    def service_record(self, f, generation):
+        record = f.state / "starlings-service.json"
+        record.write_text(json.dumps({
+            "schema": 2,
+            "authority": str(f.authority.resolve()),
+            "deploymentMode": "cooperative",
+            "modeGeneration": generation,
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        record.chmod(0o600)
+
+    def test_cli_cooperative_schema1_gate_counts_distinct_legacy_labels(self):
+        # 0.2 compatibility: in cooperative mode, distinct `approve --by` labels
+        # count toward a schema-1 CI gate's `approvals`; they are audited as
+        # not_enforced_cooperative labels, never as identity proof.
+        f = self.make(gated_policy(approvals=2))
+        self.ready(f)
+        self.staged(f)
+        plan, run = self.release(f)
+        pid, rid = plan["plan_id"], run["receipt_id"]
+        self.assertEqual(parse(f.project.joinpath("starlings.toml").read_text())["schema"], 1)
+        self.service_record(f, "legacy-label-cli-v1")
+
+        code, alice = self.cli(f, "approve", pid, "--by", "alice", "--expires-in", "600", "--review", "review:alice")
+        self.assertEqual(code, 0, alice)
+        self.assertEqual((alice["data"]["by"], alice["data"]["identity_kind"], alice["data"]["enforcement"]),
+                         ("alice", "legacy-label", "not_enforced_cooperative"))
+        self.assertEqual(alice["data"]["required"], 2)
+        code, repeated = self.cli(f, "approve", pid, "--by", "alice", "--expires-in", "600", "--review", "review:alice")
+        self.assertEqual((code, repeated["data"]["repeated"], repeated["data"]["approval_id"]),
+                         (0, True, alice["data"]["approval_id"]))
+        code, conflict = self.cli(f, "approve", pid, "--by", "alice", "--expires-in", "600", "--review", "review:other")
+        self.assertEqual((code, conflict["error"]["code"]), (3, "approval-exists"))
+        code, blocked = self.cli(f, "promote", pid, "--receipt", rid)
+        self.assertEqual((code, blocked["error"]["code"]), (5, "approval-required"))
+
+        code, bob = self.cli(f, "approve", pid, "--by", "bob", "--expires-in", "600", "--review", "review:bob")
+        self.assertEqual((code, bob["data"]["by"], bob["data"]["identity_kind"]), (0, "bob", "legacy-label"))
+        approvals = self.rows(f, "SELECT by_identity, identity_kind FROM approvals WHERE plan_id=? ORDER BY by_identity", pid)
+        self.assertEqual(approvals, [{"by_identity": "alice", "identity_kind": "legacy-label"},
+                                     {"by_identity": "bob", "identity_kind": "legacy-label"}])
+
+        events = [json.loads(row["record"]) for row in self.rows(
+            f, "SELECT record FROM audit_events WHERE event='dispatch-intent' ORDER BY created, id")]
+        labelled = [event for event in events if event.get("method") == "approval.create"
+                    and event.get("expected", {}).get("approvalIdentityKind") == "legacy-label"]
+        self.assertGreaterEqual(len(labelled), 2)
+        for event in labelled:
+            evaluation = next(item for item in event["authorityEvaluations"]
+                              if item["rule"] == "approval.create.legacy-label")
+            self.assertEqual((evaluation["result"], evaluation["identitySource"], evaluation["mode"]),
+                             ("not_enforced_cooperative", "legacy-label", "cooperative"))
+            self.assertNotIn("alice", json.dumps(event))
+            self.assertNotIn("bob", json.dumps(event))
+            self.assertRegex(event["expected"]["labelDigest"], r"^sha256:[0-9a-f]{64}$")
+
+        code, landed = self.cli(f, "promote", pid, "--receipt", rid)
+        self.assertEqual((code, landed["data"]["state"]), (0, "landed"), landed)
+        self.assertEqual(f.head("main"), plan["candidate"]["commit"])
+
+    def test_legacy_labels_never_count_in_enforced_mode_or_for_approval_only_plans(self):
+        from dataclasses import replace
+        from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
+
+        def mode(name):
+            return ModeConfiguration.bootstrap({
+                "deploymentMode": name, "modeGeneration": "legacy-label-tests",
+                "modeConfigurationDigest": "sha256:" + "c" * 64,
+            })
+
+        f = self.make(gated_policy(approvals=2))
+        self.ready(f)
+        self.staged(f)
+        plan, run = self.release(f)
+        pid, rid = plan["plan_id"], run["receipt_id"]
+        with f.context() as ctx:
+            plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (pid,)).fetchone()
+            self.assertTrue(promotion.legacy_label_counts("cooperative", plan_row))
+            self.assertFalse(promotion.legacy_label_counts("enforced", plan_row))
+            approval_only = dict(plan_row)
+            approval_only["record"] = json.dumps({**json.loads(plan_row["record"]), "kind": "approval-plan"})
+            self.assertFalse(promotion.legacy_label_counts("cooperative", approval_only))
+            schema_two = dict(plan_row)
+            schema_two["policy"] = json.dumps({**json.loads(plan_row["policy"]), "schema": 2})
+            self.assertFalse(promotion.legacy_label_counts("cooperative", schema_two))
+
+            # The in-process entry refuses enforced mode, so bind the routing
+            # context after construction: the enforced decision is unchanged
+            # and records only the authenticated principal.
+            service = AuthorityService(ctx, AuthorityContext(
+                mode("cooperative"), principal_id="enforced-principal",
+                roles=frozenset({"policy_role", "staging"}), local_state_owner=True,
+            ), f.authority)
+            service.authority_context = replace(service.authority_context, mode=mode("enforced"))
+            client = InProcessClient(service)
+            fence = client.call(Request("approval.create.fence.get", {"resourceId": pid})).data
+            for index, label in enumerate(("alice", "bob")):
+                response = client.submit(Request("approval.create", {
+                    "resourceId": pid, "candidateId": fence["candidateId"], "gate": fence["gate"],
+                    "expiresIn": 600, "reviewRef": "review:one", "legacyLabel": label,
+                }, {"expectedRef": fence["expectedRef"], "expectedHead": fence["expectedHead"]},
+                    f"enforced-label-{index}"))
+                self.assertTrue(response.ok, response.error)
+                self.assertNotIn("enforcement", dict(response.data))
+            kinds = ctx.store.connection.execute(
+                "SELECT by_identity, identity_kind FROM approvals WHERE plan_id=?", (pid,),
+            ).fetchall()
+            self.assertEqual([tuple(row) for row in kinds], [("enforced-principal", "trusted-principal")])
+        self.promote(f, pid, rid, "blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

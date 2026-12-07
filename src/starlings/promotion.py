@@ -80,6 +80,29 @@ def approval_view(row, now, repeated=None):
     return result
 
 
+def legacy_label_counts(deployment_mode, plan_row):
+    """Whether a 0.2 ``approve --by`` label may count toward this plan's gate.
+
+    Only cooperative mode restores 0.2 counting, and only for a CI-gate plan
+    under a schema-1 policy outside a managed trunk. Such a label is a
+    caller-supplied name recorded as ``identity_kind='legacy-label'`` and
+    audited ``not_enforced_cooperative``; it is never identity proof. Enforced
+    mode, approval-only plans and trunk plans require trusted principals.
+    """
+    if deployment_mode != "cooperative":
+        return False
+    try:
+        record = json.loads(plan_row["record"])
+        policy = json.loads(plan_row["policy"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if type(record) is not dict or type(policy) is not dict:
+        return False
+    if record.get("kind") == "approval-plan" or policy.get("schema") != 1:
+        return False
+    return not _trunk_is_plan(plan_row)
+
+
 def approve(ctx, plan_id, by, expires_in, review=None):
     check_text(by, "--by")
     if review is not None:

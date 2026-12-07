@@ -91,6 +91,17 @@ migration rule, not an implemented public `role.grant` endpoint; durable
 multi-principal minting remains later milestone work.
 
 CLI `--by` and `--owner` values are not used to create authority or identity.
+The `approve --by` value is forwarded as `approval.create` `legacyLabel`. In
+cooperative mode, for a CI-gate plan under a schema-1 policy outside a managed
+trunk, the service records it as a `legacy-label` approval that counts toward
+the gate's `approvals` threshold as in 0.2: distinct labels count separately
+and a repeated label is the same approval. The label is audited with an
+`approval.create.legacy-label` evaluation whose result is
+`not_enforced_cooperative` and which stores only a label digest; it is never
+identity proof and needs the same `approval.create` role as any approval.
+Elsewhere (enforced mode, approval-only and trunk plans, schema-2 policies)
+the label is ignored and the fixed principal is recorded, so those gates
+still need distinct trusted principals.
 
 ## Shared startup consumer contract
 
