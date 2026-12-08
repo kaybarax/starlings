@@ -21,7 +21,7 @@ from datetime import datetime
 
 from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
 from . import policy as policy_module
-from .errors import ApiError, from_stored
+from .errors import API_VERSION, ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     IdempotencyConflict,
@@ -161,6 +161,9 @@ def _protected_operations():
 
 
 _AUTHORITY_MATRIX = _protected_operations()
+# Features this in-process instance does not provide; capabilities report them
+# as `unsupported` (wire) and, for existing in-process callers, `deferredFeatures`.
+_DEFERRED_FEATURES = ("socket_transport", "mcp_adapter")
 
 
 def _failure(code, message=None, remediation=None, *, resource_ref=None, details=None):
@@ -224,6 +227,7 @@ class AuthorityService:
     def capabilities(self):
         mode = self.authority_context.mode
         return {
+            "apiVersion": API_VERSION,
             "serviceMode": mode.deployment_mode,
             "modeGeneration": mode.generation,
             "modeConfigurationDigest": mode.digest,
@@ -233,7 +237,8 @@ class AuthorityService:
                 "authority.result_artifacts.v1",
             ],
             "supportedMethods": sorted(self.supported_methods),
-            "deferredFeatures": ["socket_transport", "mcp_adapter"],
+            "unsupported": list(_DEFERRED_FEATURES),
+            "deferredFeatures": list(_DEFERRED_FEATURES),
         }
 
     def _required_authority(self, method, request=None):
