@@ -133,8 +133,10 @@ class PreFreezeContractTests(unittest.TestCase):
         self.assertEqual(set(grant["required"]), {"principal", "sessionToken"})
         self.assertEqual(grant["properties"]["principal"], {"$ref": "#/$defs/Principal"})
         self.assertEqual(grant["properties"]["sessionToken"]["pattern"], "^[A-Za-z0-9_-]+$")
-        data = self.defs["ApiResponse"]["properties"]["result"]["properties"]["data"]["oneOf"]
-        self.assertIn({"$ref": "#/$defs/SessionGrant"}, data)
+        # No frozen v1.0 method returns a grant yet, so the draft shape stays out of the
+        # frozen response union until the minor that first advertises session minting.
+        data = self.defs["ApiResponse"]["properties"]["result"]["properties"]["data"]["anyOf"]
+        self.assertNotIn({"$ref": "#/$defs/SessionGrant"}, data)
 
     # T1: approver and authors are bound by the server, never the request.
 
@@ -248,6 +250,62 @@ class PreFreezeContractTests(unittest.TestCase):
         self.assertIn("`role.grant`", text)
         self.assertIn("no API request carries or changes the map", text)
         self.assertIn("uid-to-role map", self.rows["role.grant"]["rationale"])
+
+
+class DesignDocumentConsistencyTests(unittest.TestCase):
+    """Documentation items from the design review that the freeze record relies on."""
+
+    @staticmethod
+    def doc(name):
+        return collapse((DOCS / name).read_text(encoding="utf-8"))
+
+    def test_threat_model_says_every_process_on_a_shared_uid_holds_its_mapped_roles(self):
+        text = self.doc("threat-model.md")
+        self.assertIn("Every process on a mapped client uid holds all the roles", text)
+        self.assertIn("raise that gate to `uid-0`", text)
+        self.assertIn("every process on that uid holds its mapped roles", text)
+
+    def test_versioning_lists_the_managed_selector_as_policy_schema_2(self):
+        text = self.doc("versioning.md")
+        self.assertIn("and the closed `[managed]` selector for managed-lane mode", text)
+        self.assertIn("| Managed-lane selector |", text)
+        self.assertIn('`topology = "trunk-only"`', text)
+
+    def test_architecture_authority_mode_matches_the_policy_vocabulary(self):
+        from starlings import policy
+        text = self.doc("authority-architecture.md")
+        self.assertNotIn("`managed-lane`)", text)
+        self.assertIn("project policy `authority.mode` (`mirror` or `local-bare`)", text)
+        for mode in ("mirror", "local-bare"):
+            self.assertIn(f"`{mode}`", text)
+        data = json.loads(json.dumps(policy.preset(policy.PRESETS[0])))
+        data["authority"] = {"mode": "managed-lane"}
+        with self.assertRaisesRegex(policy.PolicyError, "authority.mode"):
+            policy.validate(data)
+
+    def test_architecture_names_the_current_store_schema(self):
+        from starlings import store
+        text = self.doc("authority-architecture.md")
+        self.assertNotIn("schema-10 tables", text)
+        self.assertIn(f"schema-{store.SCHEMA_VERSION} tables", text)
+
+    def test_trunk_out_of_band_acceptance_carries_the_cooperative_qualifier(self):
+        text = self.doc("trunk-workflow.md")
+        self.assertNotIn("explicit uid-0 acceptance", text)
+        self.assertNotIn("explicit uid-0 out-of-band-history operation", text)
+        qualifier = "record-only `not_enforced_cooperative` in cooperative mode"
+        locations = {
+            "staged-only provenance": "- **Staged-only provenance:**",
+            "parked remote advance": "If the remote trunk moves independently",
+        }
+        paragraphs = (DOCS / "trunk-workflow.md").read_text(encoding="utf-8").splitlines()
+        for name, start in locations.items():
+            with self.subTest(location=name):
+                matches = [line for line in paragraphs if line.startswith(start)]
+                self.assertEqual(len(matches), 1)
+                paragraph = matches[0]
+                self.assertIn("`history.accept_out_of_band` operation", paragraph)
+                self.assertIn(qualifier, paragraph)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://starlings.dev/schemas/authority-api-v1.json",
   "title": "Starlings Authority API v1",
-  "description": "Provisional schema contract; no implementation is implied.",
+  "description": "API 1.0. The items listed in authority-api-v1.0-freeze.json are frozen for the MS1 surface; every other declaration is a draft and implies no implementation.",
   "oneOf": [
     {
       "type": "object",
@@ -2706,7 +2706,7 @@
           "const": "capabilities.get"
         },
         "params": {
-          "$ref": "#/$defs/PolicyQuery"
+          "$ref": "#/$defs/EmptyQuery"
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3879,9 +3879,11 @@
       "required": [
         "apiVersion",
         "serviceMode",
+        "modeGeneration",
+        "modeConfigurationDigest",
+        "modeSource",
         "capabilityIds",
         "unsupported",
-        "modeConfigurationDigest",
         "supportedMethods"
       ],
       "properties": {
@@ -3922,8 +3924,23 @@
           "minLength": 1
         },
         "modeConfigurationDigest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "modeSource": {
           "type": "string",
           "minLength": 1
+        },
+        "deferredFeatures": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
         }
       }
     },
@@ -4277,10 +4294,18 @@
         "method",
         "principalId",
         "idempotencyKey",
+        "serviceMode",
+        "modeGeneration",
         "requestDigest",
         "state",
-        "createdAt",
-        "updatedAt"
+        "phase",
+        "progress",
+        "terminalOutcome",
+        "evidenceRefs",
+        "reconciliationRequired",
+        "created",
+        "updated",
+        "version"
       ],
       "properties": {
         "id": {
@@ -4299,9 +4324,19 @@
           "type": "string",
           "minLength": 1
         },
-        "requestDigest": {
+        "serviceMode": {
+          "enum": [
+            "cooperative",
+            "enforced"
+          ]
+        },
+        "modeGeneration": {
           "type": "string",
           "minLength": 1
+        },
+        "requestDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         },
         "state": {
           "enum": [
@@ -4317,35 +4352,45 @@
             "reconciled"
           ]
         },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        },
         "phase": {
           "type": "string",
           "minLength": 1
         },
-        "resultRefs": {
+        "progress": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1
+            "type": "object"
           }
         },
-        "error": {
-          "$ref": "#/$defs/ApiError"
+        "terminalOutcome": {
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "evidenceRefs": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/EvidenceRef"
           }
+        },
+        "reconciliationRequired": {
+          "type": "boolean"
+        },
+        "created": {
+          "type": "number",
+          "minimum": 0
+        },
+        "updated": {
+          "type": "number",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
         }
-      }
+      },
+      "description": "Durable operation handle, as accepted, pending and inspected mutations report it."
     },
     "Release": {
       "type": "object",
@@ -4463,8 +4508,7 @@
           "items": {
             "type": "string",
             "minLength": 1
-          },
-          "uniqueItems": true
+          }
         },
         "signerFingerprint": {
           "type": "string",
@@ -5808,30 +5852,19 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "batch",
         "resourceType"
       ],
       "properties": {
-        "resourceType": {
-          "enum": [
-            "assignment",
-            "lane",
-            "dependency",
-            "candidate",
-            "review",
-            "operation",
-            "release",
-            "receipt",
-            "audit"
-          ]
-        },
-        "cursor": {
+        "batch": {
           "type": "string",
           "minLength": 1
         },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 500
+        "resourceType": {
+          "enum": [
+            "candidate",
+            "lane"
+          ]
         }
       }
     },
@@ -5921,18 +5954,40 @@
               "const": "urn:starlings:authority-api:1"
             },
             "data": {
-              "oneOf": [
+              "description": "anyOf, not oneOf: bound result shapes may overlap (recovery.reconcile's shape includes recovery.resolve's). The method's responseSchema, mutationResults or operationResults binding names the shape that applies.",
+              "anyOf": [
                 {
-                  "$ref": "#/$defs/RunSummary"
+                  "$ref": "#/$defs/ApprovalFenceResponse"
                 },
                 {
-                  "$ref": "#/$defs/QualityFence"
+                  "$ref": "#/$defs/ApprovalResult"
                 },
                 {
-                  "$ref": "#/$defs/ReceiptCheck"
+                  "$ref": "#/$defs/ArtifactPage"
                 },
                 {
-                  "$ref": "#/$defs/Run"
+                  "$ref": "#/$defs/AuthorityFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/AuthorityMirrorResult"
+                },
+                {
+                  "$ref": "#/$defs/BaselineResult"
+                },
+                {
+                  "$ref": "#/$defs/Capabilities"
+                },
+                {
+                  "$ref": "#/$defs/Operation"
+                },
+                {
+                  "$ref": "#/$defs/OperationInspection"
+                },
+                {
+                  "$ref": "#/$defs/OperationResult"
+                },
+                {
+                  "$ref": "#/$defs/OutOfBandAcceptanceResult"
                 },
                 {
                   "$ref": "#/$defs/Plan"
@@ -5944,64 +5999,64 @@
                   "$ref": "#/$defs/PromotionResult"
                 },
                 {
-                  "$ref": "#/$defs/Operation"
+                  "$ref": "#/$defs/ProvenanceFenceResponse"
                 },
                 {
-                  "$ref": "#/$defs/EffectivePolicy"
-                },
-                {
-                  "$ref": "#/$defs/Capabilities"
-                },
-                {
-                  "$ref": "#/$defs/ArtifactPage"
-                },
-                {
-                  "$ref": "#/$defs/Principal"
-                },
-                {
-                  "$ref": "#/$defs/Assignment"
-                },
-                {
-                  "$ref": "#/$defs/Dependency"
-                },
-                {
-                  "$ref": "#/$defs/Lane"
-                },
-                {
-                  "$ref": "#/$defs/Candidate"
-                },
-                {
-                  "$ref": "#/$defs/Review"
-                },
-                {
-                  "$ref": "#/$defs/Release"
+                  "$ref": "#/$defs/QualityFence"
                 },
                 {
                   "$ref": "#/$defs/Receipt"
                 },
                 {
-                  "$ref": "#/$defs/AuditRecord"
+                  "$ref": "#/$defs/ReceiptCheck"
                 },
                 {
-                  "$ref": "#/$defs/ResourcePage"
+                  "$ref": "#/$defs/RecoveryBatchResult"
                 },
                 {
-                  "$ref": "#/$defs/BundleExport"
+                  "$ref": "#/$defs/RecoveryFenceResponse"
                 },
                 {
-                  "$ref": "#/$defs/ProvenanceFenceResponse"
+                  "$ref": "#/$defs/RecoveryReconcileResult"
+                },
+                {
+                  "$ref": "#/$defs/ReleaseAdvanceResult"
+                },
+                {
+                  "$ref": "#/$defs/ReleaseExecuteResult"
+                },
+                {
+                  "$ref": "#/$defs/ReleaseWindowInspection"
+                },
+                {
+                  "$ref": "#/$defs/ResourceList"
+                },
+                {
+                  "$ref": "#/$defs/Run"
+                },
+                {
+                  "$ref": "#/$defs/RunCancelResult"
+                },
+                {
+                  "$ref": "#/$defs/RunSummary"
                 },
                 {
                   "$ref": "#/$defs/StageFenceResponse"
                 },
                 {
+                  "$ref": "#/$defs/StageResult"
+                },
+                {
+                  "$ref": "#/$defs/TestWeakeningFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/TestWeakeningResult"
+                },
+                {
                   "$ref": "#/$defs/TrustFenceResponse"
                 },
                 {
-                  "$ref": "#/$defs/ApprovalFenceResponse"
-                },
-                {
-                  "$ref": "#/$defs/SessionGrant"
+                  "$ref": "#/$defs/TrustResult"
                 }
               ]
             }
@@ -7915,6 +7970,9 @@
             "type": "string",
             "maxLength": 128
           }
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
         }
       }
     },
@@ -7993,10 +8051,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "commit",
-        "promotionId",
-        "planId",
-        "receiptId"
+        "commit"
       ],
       "properties": {
         "commit": {
@@ -8739,14 +8794,1046 @@
         "test_weakening.fence.get",
         "test_weakening.revoke"
       ]
+    },
+    "EmptyQuery": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "OperationAuthorityResult": {
+      "enum": [
+        "authorized_cooperative",
+        "not_enforced_cooperative"
+      ]
+    },
+    "BatchLaneStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lane",
+        "position",
+        "tip",
+        "ref",
+        "ref_sha",
+        "frozen",
+        "frozen_ref",
+        "staged_candidate",
+        "left_out"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1
+        },
+        "position": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tip": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ref_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frozen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frozen_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "staged_candidate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "left_out": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "description": "One lane row of the batch status owner, as resource.list returns it."
+    },
+    "BatchCandidateStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "state",
+        "lanes",
+        "base",
+        "commit",
+        "ref",
+        "ref_sha",
+        "candidate",
+        "assembly_id",
+        "assembly"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lanes": {
+          "type": "array"
+        },
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidate": {
+          "type": "object",
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        },
+        "assembly_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assembly": {
+          "type": [
+            "object",
+            "array",
+            "null"
+          ],
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        }
+      },
+      "description": "One staging-candidate row of the batch status owner, as resource.list returns it."
+    },
+    "ResourceList": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "items"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "lane"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BatchLaneStatus"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceType",
+            "items"
+          ],
+          "properties": {
+            "resourceType": {
+              "const": "candidate"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BatchCandidateStatus"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AuthorityFenceResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ExpectedAuthorityMirrorFence"
+        },
+        {
+          "$ref": "#/$defs/ExpectedTrunkFence"
+        }
+      ]
+    },
+    "RecoveryWindowFenceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "windowId",
+        "requestDigest",
+        "inputDigest",
+        "resourceVersion",
+        "targetRef",
+        "observedObjectId"
+      ],
+      "properties": {
+        "windowId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requestDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resourceVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "targetRef": {
+          "type": "string",
+          "pattern": "^refs/heads/(?!$)(?!\\.)(?!.*\\/\\.)(?!.*(?:\\.\\.|@\\{|//))(?![^/]*\\.lock(?:/|$))(?!.*\\/[^/]*\\.lock(?:/|$))(?!.*[\\s~^:?*\\[\\\\\\x7f])(?!.*(?:/|\\.)$)(?!@$)[^\\x00-\\x20\\x7f]+$",
+          "maxLength": 512
+        },
+        "observedObjectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "RecoveryFenceResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RecoveryBatchExpectedFence"
+        },
+        {
+          "$ref": "#/$defs/RecoveryResolveExpectedFence"
+        },
+        {
+          "$ref": "#/$defs/RecoveryWindowFenceResponse"
+        }
+      ]
+    },
+    "TestWeakeningFenceResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "comparisonId",
+            "candidateId",
+            "expectedRef",
+            "expectedHead",
+            "comparisonStatus"
+          ],
+          "properties": {
+            "operation": {
+              "const": "approve"
+            },
+            "comparisonId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "candidateId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedRef": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedHead": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "comparisonStatus": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "resourceId",
+            "comparisonId",
+            "candidateId",
+            "expectedRef",
+            "expectedHead",
+            "grantStatus"
+          ],
+          "properties": {
+            "operation": {
+              "const": "revoke"
+            },
+            "resourceId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "comparisonId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "candidateId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedRef": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expectedHead": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "grantStatus": {
+              "enum": [
+                "live",
+                "expired"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ApprovalResult": {
+      "type": "object",
+      "description": "Legacy owner result passed through the cooperative service. The listed properties are part of the contract; other properties are owner detail outside it, and the full owner result is in resultArtifact when present.",
+      "required": [
+        "approval_id",
+        "plan_id",
+        "candidate_id",
+        "by",
+        "authorityResult"
+      ],
+      "properties": {
+        "approval_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "plan_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "granted_at": {
+          "type": "number"
+        },
+        "expires_at": {
+          "type": "number"
+        },
+        "revoked_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "identity_kind": {
+          "enum": [
+            "trusted-principal",
+            "legacy-label"
+          ]
+        },
+        "enforcement": {
+          "const": "not_enforced_cooperative"
+        },
+        "lease_released": {
+          "type": "boolean"
+        },
+        "approval": {
+          "type": "object",
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        }
+      }
+    },
+    "TestWeakeningResult": {
+      "type": "object",
+      "description": "Legacy owner result passed through the cooperative service. The listed properties are part of the contract; other properties are owner detail outside it, and the full owner result is in resultArtifact when present.",
+      "required": [
+        "approval_id",
+        "candidate_id",
+        "comparison_id",
+        "authorityResult"
+      ],
+      "properties": {
+        "approval_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "comparison_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "principal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "granted_at": {
+          "type": "number"
+        },
+        "expires_at": {
+          "type": "number"
+        },
+        "revoked_at": {
+          "type": "number"
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "lease_released": {
+          "type": "boolean"
+        },
+        "approval": {
+          "type": "object",
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        }
+      }
+    },
+    "StageResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "value"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "object",
+          "description": "Legacy owner result passed through the cooperative service. The listed properties are part of the contract; other properties are owner detail outside it, and the full owner result is in resultArtifact when present."
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        }
+      }
+    },
+    "TrustResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "value",
+        "authorityResult"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "value": {
+          "type": "object",
+          "description": "Legacy owner result passed through the cooperative service. The listed properties are part of the contract; other properties are owner detail outside it, and the full owner result is in resultArtifact when present."
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        }
+      }
+    },
+    "OutOfBandAcceptanceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "authorityResult",
+        "remoteFreshness"
+      ],
+      "properties": {
+        "record": {
+          "type": "object",
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        },
+        "remoteFreshness": {
+          "enum": [
+            "retained_park_snapshot_only",
+            "not_applicable_no_upstream"
+          ]
+        }
+      }
+    },
+    "BaselineResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "version",
+        "changed",
+        "authorityResult"
+      ],
+      "properties": {
+        "record": {
+          "type": "object",
+          "description": "Legacy owner record; an object whose contents are owner detail outside the contract."
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        }
+      }
+    },
+    "RecoveryAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "promotionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "oldObjectId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "newObjectId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observedObjectId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recovered": {
+          "type": "boolean"
+        },
+        "groupsReaped": {
+          "type": "boolean"
+        },
+        "runWorktreeRootRemoved": {
+          "type": "boolean"
+        },
+        "mirrorPruned": {
+          "type": "boolean"
+        },
+        "removedJobs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "removedWorktrees": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "RecoveryBatchResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "authorityResult",
+        "resultArtifact",
+        "promotionJournalRefs"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "batch": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actions": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/RecoveryAction"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/RecoveryAction"
+          }
+        },
+        "parked": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/RecoveryAction"
+          }
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "promotionJournalRefs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "RecoveryWindowResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "windowId",
+            "state",
+            "outcome",
+            "version"
+          ],
+          "properties": {
+            "windowId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "state": {
+              "enum": [
+                "ambiguous",
+                "closed"
+              ]
+            },
+            "outcome": {
+              "enum": [
+                "ambiguous",
+                "success",
+                "failure",
+                "reconciled"
+              ]
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "evidence": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Legacy owner result passed through the cooperative service. The listed properties are part of the contract; other properties are owner detail outside it, and the full owner result is in resultArtifact when present.",
+          "required": [
+            "windowId",
+            "state",
+            "outcome",
+            "version",
+            "evidenceRef"
+          ],
+          "properties": {
+            "windowId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "state": {
+              "const": "open"
+            },
+            "outcome": {
+              "const": "provider-continued"
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "evidenceRef": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "RecoveryReconcileResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RecoveryBatchResult"
+        },
+        {
+          "$ref": "#/$defs/RecoveryWindowResult"
+        }
+      ]
+    },
+    "ReleaseAdvanceResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "advanced",
+            "readiness"
+          ],
+          "properties": {
+            "advanced": {
+              "const": false
+            },
+            "readiness": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operationId",
+                  "reason"
+                ],
+                "properties": {
+                  "operationId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operationId",
+            "state",
+            "candidateOperationId",
+            "candidateCreated",
+            "targetAdvanced",
+            "followupNeeded",
+            "stagedBy",
+            "readiness"
+          ],
+          "properties": {
+            "operationId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "state": {
+              "const": "succeeded"
+            },
+            "candidateOperationId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "candidateCreated": {
+              "type": "boolean"
+            },
+            "targetAdvanced": {
+              "type": "boolean"
+            },
+            "followupNeeded": {
+              "type": "boolean"
+            },
+            "stagedBy": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "readiness": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operationId",
+                  "reason"
+                ],
+                "properties": {
+                  "operationId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ReleaseExecuteResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "releaseMode",
+        "resultArtifact",
+        "authorityResult"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "releaseMode": {
+          "enum": [
+            "dry-run",
+            "promote",
+            "publish"
+          ]
+        },
+        "resultArtifact": {
+          "$ref": "#/$defs/ArtifactRef"
+        },
+        "authorityResult": {
+          "$ref": "#/$defs/OperationAuthorityResult"
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "receiptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "promotionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "approvalAuthorizationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "releaseWindowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "ownerLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "inputDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "completedSteps": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RunCancelResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "runId",
+        "state",
+        "cancelRequested",
+        "note"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cancelRequested": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     }
   },
   "readOnlyMethods": [
-    {"method": "approval.create.fence.get", "paramsSchema": "ResourceQuery", "responseSchema": "ApprovalFenceResponse"},
-    {"method": "approval.revoke.fence.get", "paramsSchema": "ResourceQuery", "responseSchema": "ApprovalFenceResponse"},
+    {
+      "method": "approval.create.fence.get",
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "ApprovalFenceResponse"
+    },
+    {
+      "method": "approval.revoke.fence.get",
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "ApprovalFenceResponse"
+    },
     {
       "method": "artifact.read",
-      "paramsSchema": "ArtifactReadQuery"
+      "paramsSchema": "ArtifactReadQuery",
+      "responseSchema": "ArtifactPage"
     },
     {
       "method": "assignment.get",
@@ -8758,9 +9845,14 @@
     },
     {
       "method": "authority.fence.get",
-      "paramsSchema": "AuthorityFenceQuery"
+      "paramsSchema": "AuthorityFenceQuery",
+      "responseSchema": "AuthorityFenceResponse"
     },
-    {"method": "candidate.stage.fence.get", "paramsSchema": "StageFenceQuery", "responseSchema": "StageFenceResponse"},
+    {
+      "method": "candidate.stage.fence.get",
+      "paramsSchema": "StageFenceQuery",
+      "responseSchema": "StageFenceResponse"
+    },
     {
       "method": "authority.status",
       "paramsSchema": "PolicyQuery"
@@ -8775,7 +9867,8 @@
     },
     {
       "method": "capabilities.get",
-      "paramsSchema": "PolicyQuery"
+      "paramsSchema": "EmptyQuery",
+      "responseSchema": "Capabilities"
     },
     {
       "method": "lane.get",
@@ -8783,11 +9876,13 @@
     },
     {
       "method": "operation.get",
-      "paramsSchema": "ResourceQuery"
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "OperationInspection"
     },
     {
       "method": "plan.get",
-      "paramsSchema": "ResourceQuery"
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "Plan"
     },
     {
       "method": "policy.effective.get",
@@ -8799,23 +9894,28 @@
     },
     {
       "method": "promotion.fence.get",
-      "paramsSchema": "PromotionFenceQuery"
+      "paramsSchema": "PromotionFenceQuery",
+      "responseSchema": "PromotionFence"
     },
     {
       "method": "quality.fence.get",
-      "paramsSchema": "QualityFenceQuery"
+      "paramsSchema": "QualityFenceQuery",
+      "responseSchema": "QualityFence"
     },
     {
       "method": "receipt.check",
-      "paramsSchema": "ReceiptCheckQuery"
+      "paramsSchema": "ReceiptCheckQuery",
+      "responseSchema": "ReceiptCheck"
     },
     {
       "method": "receipt.get",
-      "paramsSchema": "ResourceQuery"
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "Receipt"
     },
     {
       "method": "recovery.fence.get",
-      "paramsSchema": "RecoveryFenceQuery"
+      "paramsSchema": "RecoveryFenceQuery",
+      "responseSchema": "RecoveryFenceResponse"
     },
     {
       "method": "release.get",
@@ -8828,15 +9928,18 @@
     },
     {
       "method": "release_window.active.get",
-      "paramsSchema": "ActiveReleaseWindowQuery"
+      "paramsSchema": "ActiveReleaseWindowQuery",
+      "responseSchema": "ReleaseWindowInspection"
     },
     {
       "method": "release_window.get",
-      "paramsSchema": "ReleaseWindowQuery"
+      "paramsSchema": "ReleaseWindowQuery",
+      "responseSchema": "ReleaseWindowInspection"
     },
     {
       "method": "resource.list",
-      "paramsSchema": "ListQuery"
+      "paramsSchema": "ListQuery",
+      "responseSchema": "ResourceList"
     },
     {
       "method": "review.get",
@@ -8844,7 +9947,8 @@
     },
     {
       "method": "run.get",
-      "paramsSchema": "ResourceQuery"
+      "paramsSchema": "ResourceQuery",
+      "responseSchema": "RunSummary"
     },
     {
       "method": "provenance.fence.get",
@@ -8853,12 +9957,99 @@
     },
     {
       "method": "test_weakening.fence.get",
-      "paramsSchema": "TestWeakeningFenceQuery"
+      "paramsSchema": "TestWeakeningFenceQuery",
+      "responseSchema": "TestWeakeningFenceResponse"
     },
     {
       "method": "policy.trust.fence.get",
       "paramsSchema": "TrustFenceQuery",
       "responseSchema": "TrustFenceResponse"
     }
-  ]
+  ],
+  "mutationResults": [
+    {
+      "method": "approval.create",
+      "resultSchema": "ApprovalResult"
+    },
+    {
+      "method": "approval.revoke",
+      "resultSchema": "ApprovalResult"
+    },
+    {
+      "method": "authority.discard",
+      "resultSchema": "AuthorityMirrorResult"
+    },
+    {
+      "method": "authority.publish",
+      "resultSchema": "AuthorityMirrorResult"
+    },
+    {
+      "method": "authority.sync",
+      "resultSchema": "AuthorityMirrorResult"
+    },
+    {
+      "method": "candidate.stage",
+      "resultSchema": "StageResult"
+    },
+    {
+      "method": "history.accept_out_of_band",
+      "resultSchema": "OutOfBandAcceptanceResult"
+    },
+    {
+      "method": "plan.create",
+      "resultSchema": "Plan"
+    },
+    {
+      "method": "policy.trust",
+      "resultSchema": "TrustResult"
+    },
+    {
+      "method": "promotion.promote",
+      "resultSchema": "PromotionResult"
+    },
+    {
+      "method": "provenance.baseline.set",
+      "resultSchema": "BaselineResult"
+    },
+    {
+      "method": "recovery.reconcile",
+      "resultSchema": "RecoveryReconcileResult"
+    },
+    {
+      "method": "recovery.resolve",
+      "resultSchema": "RecoveryBatchResult"
+    },
+    {
+      "method": "release.advance",
+      "resultSchema": "ReleaseAdvanceResult"
+    },
+    {
+      "method": "release.enqueue",
+      "resultSchema": "Operation"
+    },
+    {
+      "method": "release.execute",
+      "resultSchema": "ReleaseExecuteResult"
+    },
+    {
+      "method": "run.cancel",
+      "resultSchema": "RunCancelResult"
+    },
+    {
+      "method": "run.start",
+      "resultSchema": "Run"
+    },
+    {
+      "method": "test_weakening.approve",
+      "resultSchema": "TestWeakeningResult"
+    },
+    {
+      "method": "test_weakening.revoke",
+      "resultSchema": "TestWeakeningResult"
+    }
+  ],
+  "operationResults": {
+    "accepted": "OperationResult",
+    "pending": "Operation"
+  }
 }
