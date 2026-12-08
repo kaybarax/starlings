@@ -440,9 +440,9 @@ class FrozenRecoveryShapeLiveTests(LiveShapeChecks, tv.VerifierCase):
         self.check("recovery.reconcile", service.submit(Request(
             "recovery.reconcile", {"resourceType": "promotion-batch", "batch": "b1"}, batch_fence,
             "freeze-live-reconcile-01")), shape="RecoveryBatchResult")
-        promotion_id = context.store.connection.execute(
-            "SELECT id FROM promotions WHERE batch = ? AND state = 'parked'", ("b1",)).fetchone()[0]
-        self.assertIn("status", reconciled)
+        self.assertEqual(reconciled["status"], "blocked")
+        (promotion_id,), = context.store.connection.execute(
+            "SELECT id FROM promotions WHERE batch = ?", ("b1",)).fetchall()
         resolve = {"resourceType": "promotion", "batch": "b1", "promotionId": promotion_id, "outcome": "not-applied"}
         resolve_fence = self.check("recovery.fence.get", service.call(Request("recovery.fence.get", resolve)))
         self.check("recovery.resolve", service.submit(Request(
