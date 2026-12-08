@@ -135,7 +135,7 @@ class PreFreezeContractTests(unittest.TestCase):
         self.assertEqual(grant["properties"]["sessionToken"]["pattern"], "^[A-Za-z0-9_-]+$")
         # No frozen v1.0 method returns a grant yet, so the draft shape stays out of the
         # frozen response union until the minor that first advertises session minting.
-        data = self.defs["ApiResponse"]["properties"]["result"]["properties"]["data"]["oneOf"]
+        data = self.defs["ApiResponse"]["properties"]["result"]["properties"]["data"]["anyOf"]
         self.assertNotIn({"$ref": "#/$defs/SessionGrant"}, data)
 
     # T1: approver and authors are bound by the server, never the request.

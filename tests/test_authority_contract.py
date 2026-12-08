@@ -470,7 +470,7 @@ class AuthorityContractTests(unittest.TestCase):
         page = self.api["$defs"]["ArtifactPage"]
         self.assertFalse(page["additionalProperties"])
         self.assertEqual(page["properties"]["contentBase64"]["maxLength"], 43692)
-        response_data = self.api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]["oneOf"]
+        response_data = self.api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]["anyOf"]
         self.assertIn({"$ref": "#/$defs/ArtifactPage"}, response_data)
         for name in ("Plan", "Run", "ReceiptCheck"):
             self.assertEqual(self.api["$defs"][name]["properties"]["resultArtifact"]["$ref"], "#/$defs/ArtifactRef")

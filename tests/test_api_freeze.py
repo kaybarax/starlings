@@ -15,7 +15,13 @@ import unittest
 
 import api_freeze_record as freeze
 from fixtures import Fixture, Mirror, policy_text
-from starlings import batches, errors, signer, upstream, verifier
+from unittest.mock import patch
+
+import test_verifier as tv
+from starlings import (
+    audit, batches, errors, promotion, release, release_windows, runner, signer, upstream, verifier,
+)
+from test_promotion import gated_policy
 from starlings.policy import parse, render
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
@@ -105,6 +111,15 @@ class ApiFreezeRecordTests(unittest.TestCase):
         for method in self.frozen["reads"] + self.frozen["mutations"]:
             self.assertIn(freeze.result_schema(self.api, method), self.api["$defs"], method)
 
+    def test_the_response_union_is_an_anyof_so_overlapping_bound_shapes_both_validate(self):
+        data = self.api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]
+        self.assertIn("anyOf", data)
+        self.assertNotIn("oneOf", data)
+        # recovery.reconcile's shape is a union that includes recovery.resolve's shape,
+        # so one result matches two members; the method binding says which applies.
+        reconcile = self.api["$defs"]["RecoveryReconcileResult"]
+        self.assertIn({"$ref": "#/$defs/RecoveryBatchResult"}, reconcile["oneOf"])
+
     def test_the_response_union_is_exactly_the_bound_result_shapes(self):
         bound = {freeze.result_schema(self.api, method) for method in self.supported}
         bound.update(freeze.lifecycle_bindings(self.api).values())
@@ -182,7 +197,27 @@ class ApiFreezeRecordTests(unittest.TestCase):
                     self.assertIn(name, later["digests"]["items"])
                     if later["digests"]["items"][name] != digest:
                         self.assertIn(name, later["widened"], "a changed earlier item must be listed as widened")
+                        self.assertTrue(later["widened"][name].strip(), "a reviewer must justify each widened item")
+                    if name.startswith(freeze.MAJOR_ONLY_PREFIXES) and same_major(earlier, later):
+                        self.assertEqual(later["digests"]["items"][name], digest,
+                                         "authority rows and table sections change only in a new major")
         self.assertEqual(records[0]["widened"], {})
+
+    def test_generator_refuses_an_authority_change_within_a_major(self):
+        previous = json.loads(json.dumps(self.record))
+        previous["apiVersion"] = "1.0"
+        for name in ("row:release.execute", "table:authorities"):
+            with self.subTest(item=name):
+                earlier = json.loads(json.dumps(previous))
+                earlier["digests"]["items"][name] = "sha256:" + "0" * 64
+                with self.assertRaisesRegex(ValueError, "new major"):
+                    freeze.build_record(self.api, self.table, self.supported, self.catalog, previous=earlier)
+
+    def test_generator_leaves_widened_justification_for_the_reviewer(self):
+        earlier = json.loads(json.dumps(self.record))
+        earlier["digests"]["items"]["def:Plan"] = "sha256:" + "0" * 64
+        record = freeze.build_record(self.api, self.table, self.supported, self.catalog, previous=earlier)
+        self.assertEqual(record["widened"], {"def:Plan": ""})
 
     def test_record_ships_as_a_package_resource(self):
         packaged = importlib.resources.files("starlings").joinpath("schemas", self.record_path.name)
@@ -200,7 +235,9 @@ class ApiFreezeRecordTests(unittest.TestCase):
         self.assertIn(f"{len(self.frozen['reads'])} reads", text)
         for phrase in ("runner socket", "toolchain custody", "check-execution", "reserved", "new major",
                        "`PINNED_RECORDS`", "`widened`", "<apiVersion>", "conditional authorities",
-                       "composed exceptions"):
+                       "composed exceptions", "`anyOf`", "`targetRef` to `expectedRef`",
+                       "`observedObjectId` to `expectedObjectId`", "`observedObjectId` is null",
+                       "equality with `errors.CATALOG`", "redact", "monotonicity"):
             self.assertIn(phrase, text)
         self.assertNotIn("API v1 is not frozen", text)
         versioning = " ".join((DOCS / "versioning.md").read_text(encoding="utf-8").split())
@@ -222,6 +259,10 @@ class ValidatorTests(unittest.TestCase):
             freeze.validate({"dependentRequired": {}}, {}, defs)
 
 
+def same_major(earlier, later):
+    return earlier["apiVersion"].split(".")[0] == later["apiVersion"].split(".")[0]
+
+
 def _service_context(roles=frozenset({"staging", "policy_role", "coordinator"})):
     mode = ModeConfiguration.bootstrap({
         "deploymentMode": "cooperative", "modeGeneration": "freeze-test",
@@ -230,13 +271,8 @@ def _service_context(roles=frozenset({"staging", "policy_role", "coordinator"}))
     return AuthorityContext(mode, principal_id="freeze-principal", roles=roles, local_state_owner=True)
 
 
-class FrozenWireShapeLiveTests(unittest.TestCase):
-    """Run the real cooperative service and validate its results against the frozen wire shapes."""
-
-    MINIMUM = {
-        "capabilities.get", "resource.list", "operation.get", "release_window.get", "release.execute",
-        "authority.sync", "authority.publish", "authority.fence.get",
-    }
+class LiveShapeChecks:
+    """Validate one real service response against its frozen binding and the response envelope."""
 
     @classmethod
     def setUpClass(cls):
@@ -255,6 +291,17 @@ class FrozenWireShapeLiveTests(unittest.TestCase):
         self.assertEqual(freeze.validate(self.defs["ApiResponse"], envelope, self.defs), [], method)
         self.validated.add(method)
         return response.data
+
+
+class FrozenWireShapeLiveTests(LiveShapeChecks, unittest.TestCase):
+    """Run the real cooperative service and validate its results against the frozen wire shapes."""
+
+    MINIMUM = {
+        "capabilities.get", "resource.list", "operation.get", "release_window.get", "release.execute",
+        "authority.sync", "authority.publish", "authority.fence.get", "approval.create.fence.get",
+        "approval.revoke.fence.get", "candidate.stage.fence.get", "policy.trust.fence.get",
+        "release.enqueue.fence.get",
+    }
 
     def test_cooperative_release_and_mirror_results_match_the_frozen_shapes(self):
         mirror = Mirror()
@@ -289,6 +336,19 @@ class FrozenWireShapeLiveTests(unittest.TestCase):
         self.check("receipt.get", service.call(Request("receipt.get", {"resourceId": released["receiptId"]})))
         self.check("receipt.check", service.call(Request("receipt.check", {"receiptId": released["receiptId"]})))
         self.check("artifact.read", service.call(Request("artifact.read", {"reference": released["resultArtifact"]})))
+        dev = mirror.head("dev", mirror.authority)
+        self.check("policy.trust.fence.get", service.call(Request("policy.trust.fence.get", {"commitId": dev})))
+        for method in ("candidate.stage.fence.get", "release.enqueue.fence.get"):
+            self.check(method, service.call(Request(method, {"batch": released["batch"]})))
+        approval_fence = self.check("approval.create.fence.get", service.call(Request(
+            "approval.create.fence.get", {"resourceId": released["planId"]})))
+        approval = self.check("approval.create", service.submit(Request("approval.create", {
+            "resourceId": released["planId"], "candidateId": approval_fence["candidateId"],
+            "gate": approval_fence["gate"], "expiresIn": 3600, "reviewRef": "review:freeze",
+        }, {"expectedRef": approval_fence["expectedRef"], "expectedHead": approval_fence["expectedHead"]},
+            "freeze-live-approve-01")))
+        self.check("approval.revoke.fence.get", service.call(Request(
+            "approval.revoke.fence.get", {"resourceId": approval["approval_id"]})))
         lanes = self.check("resource.list", service.call(Request(
             "resource.list", {"batch": released["batch"], "resourceType": "lane"})))
         self.assertTrue(lanes["items"])
@@ -323,6 +383,110 @@ class FrozenWireShapeLiveTests(unittest.TestCase):
         listed = self.check("resource.list", service.call(Request(
             "resource.list", {"batch": "freeze-stage", "resourceType": "candidate"})))
         self.assertTrue(listed["items"])
+        with audit.scope(
+            context.store, method="release.execute", operation_id="freeze-window",
+            correlation_id="corr-freeze-window", principal_id="release-owner", mode="cooperative",
+            generation="freeze-test", configuration_digest="sha256:" + "f" * 64,
+        ) as scope:
+            window = release_windows.begin(
+                context.store, str(fixture.authority), "refs/heads/main", operation_id=scope.operation_id,
+                correlation_id=scope.correlation_id, request_digest="e" * 64)
+        active = self.check("release_window.active.get", service.call(Request("release_window.active.get", {})))
+        self.assertEqual(active["id"], window["id"])
+        for outside in ("assignment", "task", "release-window"):
+            with self.subTest(resourceType=outside):
+                refused = service.call(Request("resource.list", {"batch": "freeze-stage", "resourceType": outside}))
+                self.assertFalse(refused.ok)
+                self.assertEqual(refused.error.code, "unsupported")
+
+
+
+class FrozenRecoveryShapeLiveTests(LiveShapeChecks, tv.VerifierCase):
+    """Recovery results in batch and window form validate against their binding and the response union."""
+
+    def recovery_service(self, context, authority):
+        return AuthorityService(context, _service_context(frozenset({"coordinator"})), authority)
+
+    def test_batch_reconcile_and_resolve_results_match_the_frozen_shapes(self):
+        fixture = self.make(gated_policy())
+        self.ready(fixture)
+        tv.ok(self, fixture.call("prepare", "b1", ["ledger"], str(fixture.authority)))
+        work = tv.ok(self, fixture.call("assign", "b1", "ledger-b1", "ledger", "worker-ledger", []))
+        head = fixture.work(work["worktree"], {"journeys/onboarding.txt": "welcome release\n"}, "ledger-b1")
+        tv.ok(self, fixture.call("handoff", "b1", "ledger-b1", head, "review:ledger-b1", []))
+        tv.ok(self, fixture.call("assemble", "b1", "ledger"))
+        tv.ok(self, fixture.call("freeze", "b1", "ledger"))
+        tv.ok(self, fixture.call("stage", "b1", ["ledger"]))
+        plan = tv.ok(self, tv.call(fixture, verifier.plan, "b1", "release"))
+        run = tv.ok(self, tv.call(fixture, runner.run, plan["plan_id"]))
+
+        def crash_before_write(point, _info):
+            if point == "before-write":
+                raise KeyboardInterrupt("injected pre-write interruption")
+
+        with fixture.context(hook=crash_before_write) as owner_context:
+            with self.assertRaises(KeyboardInterrupt):
+                promotion.promote(owner_context, plan["plan_id"], run["receipt_id"])
+        fixture.external_commit("main", "reports.txt", "report = unrelated\n")
+        context = fixture.context()
+        self.addCleanup(context.close)
+        service = self.recovery_service(context, fixture.authority)
+
+        batch_fence = self.check("recovery.fence.get", service.call(Request(
+            "recovery.fence.get", {"resourceType": "promotion-batch", "batch": "b1"})))
+        reconciled = self.check("recovery.reconcile", service.submit(Request(
+            "recovery.reconcile", {"resourceType": "promotion-batch", "batch": "b1"}, batch_fence,
+            "freeze-live-reconcile-01")))
+        self.check("recovery.reconcile", service.submit(Request(
+            "recovery.reconcile", {"resourceType": "promotion-batch", "batch": "b1"}, batch_fence,
+            "freeze-live-reconcile-01")), shape="RecoveryBatchResult")
+        promotion_id = context.store.connection.execute(
+            "SELECT id FROM promotions WHERE batch = ? AND state = 'parked'", ("b1",)).fetchone()[0]
+        self.assertIn("status", reconciled)
+        resolve = {"resourceType": "promotion", "batch": "b1", "promotionId": promotion_id, "outcome": "not-applied"}
+        resolve_fence = self.check("recovery.fence.get", service.call(Request("recovery.fence.get", resolve)))
+        self.check("recovery.resolve", service.submit(Request(
+            "recovery.resolve", {**resolve, "owner": "resolve-owner", "leaseSeconds": 60}, resolve_fence,
+            "freeze-live-resolve-001")))
+        self.assertLessEqual({"recovery.fence.get", "recovery.reconcile", "recovery.resolve"}, self.validated)
+
+    def test_window_reconcile_result_matches_the_frozen_shapes(self):
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        mirror.commit({"feature.txt": "reconcile me\n"})
+        with mirror.context() as ctx:
+            upstream.sync(ctx, mirror.authority)
+            verifier.trust(ctx, str(mirror.authority), mirror.head("dev", mirror.authority), "review:policy")
+            signer.init(ctx.root)
+        close = release_windows.close
+
+        def lose_terminal_close(store, window_id, expected_version, outcome, **kwargs):
+            if outcome == "success":
+                raise RuntimeError("simulated crash before terminal close")
+            return close(store, window_id, expected_version, outcome, **kwargs)
+
+        with patch("starlings.release_windows.close", side_effect=lose_terminal_close):
+            with mirror.context() as ctx, self.assertRaises(RuntimeError):
+                release.release(ctx, None, None)
+        context = mirror.context()
+        self.addCleanup(context.close)
+        window = release_windows.active_for_authority(context.store, str(mirror.authority))
+        lease = context.store.connection.execute(
+            "SELECT expires FROM leases WHERE resource = ?", ("release-window:" + window["id"],)).fetchone()
+        context.store.clock = lambda: lease["expires"] + 1
+        service = self.recovery_service(context, mirror.authority)
+        fence = self.check("recovery.fence.get", service.call(Request(
+            "recovery.fence.get", {"resourceType": "release-window", "windowId": window["id"]})))
+        frozen = release_windows.frozen_inputs(context.store, window["id"])
+        expected = {"resourceVersion": fence["resourceVersion"], "expectedRef": fence["targetRef"],
+                    "expectedObjectId": fence["observedObjectId"]}
+        # The window form is answered synchronously through call(), without an operation handle.
+        self.check("recovery.reconcile", service.call(Request(
+            "recovery.reconcile", {"resourceType": "release-window", "windowId": window["id"],
+                                   "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+                                   "evidenceRef": "test:landed-promotion"},
+            expected)))
+        self.assertIsNone(release_windows.active_for_authority(context.store, str(mirror.authority)))
 
 
 if __name__ == "__main__":
