@@ -134,6 +134,17 @@ class CliQueueWindowTests(unittest.TestCase):
         self.configure(["coordinator"])
         target = "refs/heads/dev"
         window_id = self._active_window(target, "ambiguous")
+        # An unconfirmed publication intent bound to the operation means the
+        # durable state cannot prove that nothing was written.
+        with self.fixture.context() as context:
+            context.store.connection.execute(
+                "INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES (?,?,?,?,?,?)",
+                ("authority-window-cli-ambiguous", "publish", "intent", json.dumps({
+                    "authority": str(self.fixture.authority), "operationId": "window-cli-ambiguous",
+                    "correlationId": "corr-window-cli-ambiguous",
+                }), context.store.clock(), context.store.clock()),
+            )
+            context.store.connection.commit()
         code, result = self.cli(
             "recover", "--window", window_id, "--evidence-ref", "evidence:fictional-operator-record",
         )
@@ -146,6 +157,19 @@ class CliQueueWindowTests(unittest.TestCase):
             self.assertEqual(current["state"], "ambiguous")
             active = release_windows.active(context.store, str(self.fixture.authority), target)
             self.assertEqual(active["id"], window_id)
+
+    def test_window_recovery_closes_a_provably_unwritten_window(self):
+        self.configure(["coordinator"])
+        target = "refs/heads/dev"
+        window_id = self._active_window(target, "unwritten")
+        code, result = self.cli(
+            "recover", "--window", window_id, "--evidence-ref", "evidence:fictional-operator-record",
+        )
+        self.assertEqual(code, batches.EXIT["ok"], result)
+        self.assertEqual((result["data"]["state"], result["data"]["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(result["data"]["evidence"]["resolution"], "not-applied")
+        with self.fixture.context() as context:
+            self.assertIsNone(release_windows.active(context.store, str(self.fixture.authority), target))
 
     def test_window_recovery_rejects_foreign_window_id_in_trusted_factory(self):
         self.configure(["coordinator"])

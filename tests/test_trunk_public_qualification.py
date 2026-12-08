@@ -236,7 +236,7 @@ with batches.Context(state, project, create=False) as context:
             "--window", barrier_facts["windowId"], "--evidence-ref", evidence_ref,
             subcommand="recover",
         )
-        self.assertEqual(code, 0 if after_proof else 5, recovered)
+        self.assertEqual(code, 0, recovered)
         with closing(sqlite3.connect(state / "starlings.db")) as connection:
             current = connection.execute(
                 "SELECT state,outcome FROM release_windows WHERE id=?",
@@ -248,6 +248,7 @@ with batches.Context(state, project, create=False) as context:
             promotions = connection.execute("SELECT count(*) FROM promotions").fetchone()[0]
         if after_proof:
             self.assertEqual(recovered["data"]["outcome"], "reconciled", recovered)
+            self.assertEqual(recovered["data"]["evidence"]["resolution"], "landed", recovered)
             self.assertEqual(current, ("closed", "reconciled"))
             self.assertNotEqual(operation[0], "succeeded")
             self.assertEqual(promotions, 0)
@@ -257,8 +258,13 @@ with batches.Context(state, project, create=False) as context:
                     "approval-authorization",
                 )
         else:
-            self.assertEqual(recovered["data"]["outcome"], "ambiguous", recovered)
-            self.assertEqual(current, ("ambiguous", None))
+            # Without the gate proof the no-op release is never reported as
+            # landed; it wrote nothing, so the window closes as not-applied.
+            self.assertEqual(recovered["data"]["outcome"], "reconciled", recovered)
+            self.assertEqual(recovered["data"]["evidence"]["resolution"], "not-applied", recovered)
+            self.assertNotIn("gateProof", recovered["data"]["evidence"])
+            self.assertNotIn("noOp", recovered["data"]["evidence"])
+            self.assertEqual(current, ("closed", "reconciled"))
             self.assertNotEqual(operation[0], "succeeded")
             self.assertEqual(promotions, 0)
         self.assertEqual(git(authority, "rev-parse", "refs/heads/main"), initial)
