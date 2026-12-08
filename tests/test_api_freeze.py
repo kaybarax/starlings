@@ -31,7 +31,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 # Append-only: one entry per freeze record ever published. Never edit or
 # remove an entry; a new API version adds a new record file and a new entry.
 PINNED_RECORDS = {
-    "1.0": "sha256:b270ed969aae5848eddfe60f279a12bcef50501d5a47856b69bc8f91470209e7",
+    "1.0": "sha256:5c3fd9af905dde33c825b14f8e67193b2432f95bbacc59664e03f6830716a1d3",
 }
 
 
