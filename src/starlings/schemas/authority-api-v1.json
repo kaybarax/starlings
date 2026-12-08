@@ -5954,7 +5954,8 @@
               "const": "urn:starlings:authority-api:1"
             },
             "data": {
-              "oneOf": [
+              "description": "anyOf, not oneOf: bound result shapes may overlap (recovery.reconcile's shape includes recovery.resolve's). The method's responseSchema, mutationResults or operationResults binding names the shape that applies.",
+              "anyOf": [
                 {
                   "$ref": "#/$defs/ApprovalFenceResponse"
                 },

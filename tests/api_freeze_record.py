@@ -36,6 +36,9 @@ ENVELOPE_DEFS = (
     "ApiErrorResponse", "ApiResponse", "HandshakeError", "HandshakeErrorResponse",
     "HandshakeRequest", "HandshakeResult",
 )
+# Item-name prefixes that only a new major may change: protected-operation
+# rows (authority, conditional authorities, composed exceptions) and table sections.
+MAJOR_ONLY_PREFIXES = ("row:", "table:")
 TABLE_IDENTITY = ("$schema", "$id", "title", "schemaVersion", "status", "operations")
 NOT_IN_CONTRACT = (
     "the internal runner socket between the authority service and the check runner",
@@ -152,7 +155,7 @@ def lifecycle_bindings(api):
 
 def response_union(api):
     data = api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]
-    return [member["$ref"][len("#/$defs/"):] for member in data["oneOf"]]
+    return [member["$ref"][len("#/$defs/"):] for member in data["anyOf"]]
 
 
 def result_schema(api, method):
@@ -194,8 +197,9 @@ def build_record(api, table, supported_methods, error_catalog, previous=None):
     """Return the freeze record for the schema's current version, digests included.
 
     With ``previous`` (the latest earlier record), every earlier item whose
-    digest changed is listed under ``widened`` for review; a removed earlier
-    item is refused.
+    digest changed is listed under ``widened`` with an empty justification
+    that a reviewer must fill in; a removed earlier item, or a changed
+    authority row or table section within the same major, is refused.
     """
     variants, read_entries = request_variants(api), read_bindings(api)
     reads = sorted(set(supported_methods) & set(read_entries))
@@ -245,10 +249,13 @@ def build_record(api, table, supported_methods, error_catalog, previous=None):
         missing = sorted(set(earlier) - set(items))
         if missing:
             raise ValueError(f"a later record must keep every earlier frozen item: {missing}")
-        record["widened"] = {
-            name: "changed since " + previous["apiVersion"] + "; review that this only widens"
-            for name in sorted(earlier) if earlier[name] != items[name]
-        }
+        changed = sorted(name for name in earlier if earlier[name] != items[name])
+        same_major = previous["apiVersion"].split(".")[0] == record["apiVersion"].split(".")[0]
+        authority = [name for name in changed if name.startswith(MAJOR_ONLY_PREFIXES)]
+        if same_major and authority:
+            raise ValueError(f"authority rows and table sections change only in a new major: {authority}")
+        # A reviewer must write why each changed item only widens; no default text.
+        record["widened"] = {name: "" for name in changed}
     return record
 
 
