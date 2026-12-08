@@ -54,11 +54,12 @@ The daemon's trusted startup configuration names the map path and its expected
 SHA-256 digest. The digest is verified before the listener accepts
 connections, on the same fail-closed rule as the enforced startup
 configuration: a missing, malformed, changed or untrusted map means the socket
-never opens. Changing the map is a protected administrative act (the
-`authority.protection.configure`/`authority.mode.configure` rows are uid-0)
-and takes effect only after a controlled restart under a new configuration
-generation; a context already minted for a connection is immutable for that
-connection's lifetime.
+never opens. Changing the map is a protected administrative act governed by
+the uid-0 `role.grant` row: the map is root-owned startup configuration,
+changed only through the reviewed root-owned configuration path, and it takes
+effect only after a controlled restart under a new configuration generation;
+no API request carries or changes the map. A context already minted for a
+connection is immutable for that connection's lifetime.
 
 ## Evaluation order
 
@@ -84,6 +85,14 @@ connection's lifetime.
    roles or service mode. A method can declare a target field in its request
    schema. For example, `delegation.mint` uses `arguments.principalId` to identify
    the recipient of the grant. The caller still needs coordinator authority.
+   If the handshake carried a `sessionToken`, the server validates it against
+   its stored digest, expiry and revocation and requires that it was minted on
+   a connection from the same peer uid. A valid token replaces the account
+   principal with the session principal and its minted roles for the rest of
+   the connection; minted roles are always a subset of the minting caller's
+   roles and never include `coordinator` or `distinct_approver_role`, which
+   only `role.grant` (uid 0) can assign. An invalid token refuses the handshake
+   with `expired_authority` and never falls back to the account context.
 6. Every dispatch then evaluates the same protected-operation table under the
    enforced `modeRules`: `uid-0` rows require the recorded peer uid to equal
    0, role rows require the role in the context, and the evaluation records
@@ -99,7 +108,9 @@ delegation. For `delegation.revoke`, the authenticated principal can satisfy
 The current cooperative validator rejects reserved identity and mode field
 names, including `principalId`, at the top level of `arguments` and `expected`.
 `delegation.mint` and `delegation.revoke` are declared in the API contract and
-absent from the service's supported methods. Implementing them will require
+absent from the service's supported methods, as is `principal.session.mint`,
+whose closed `arguments.roles` list the cooperative validator would also
+reject. Implementing them will require
 method-specific validation of subject fields and authorization based on the
 trusted caller context.
 

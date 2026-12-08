@@ -3946,8 +3946,7 @@
         "roles": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/$defs/Role"
           },
           "uniqueItems": true
         },
@@ -3970,6 +3969,50 @@
         "auditRef": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "Role": {
+      "description": "Closed grantable role vocabulary shared by the protected-operation table, the socket uid-to-role map and the cooperative startup record.",
+      "type": "string",
+      "enum": [
+        "coordinator",
+        "distinct_approver_role",
+        "operator",
+        "policy_role",
+        "reviewer",
+        "staging",
+        "worker"
+      ]
+    },
+    "SessionRole": {
+      "description": "Roles principal.session.mint may place on a session principal. coordinator and distinct_approver_role are reserved to role.grant (uid-0). Minted roles must also be a subset of the authenticated minting caller's roles.",
+      "type": "string",
+      "enum": [
+        "operator",
+        "policy_role",
+        "reviewer",
+        "staging",
+        "worker"
+      ]
+    },
+    "SessionGrant": {
+      "description": "One-time result of principal.session.mint. The service stores only a digest of sessionToken; the token is presented once per connection as HandshakeParams.sessionToken.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principal",
+        "sessionToken"
+      ],
+      "properties": {
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "sessionToken": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9_-]+$"
         }
       }
     },
@@ -5598,8 +5641,7 @@
           "minLength": 1
         },
         "role": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/Role"
         },
         "principalId": {
           "type": "string",
@@ -5622,18 +5664,6 @@
           "minimum": 0
         },
         "policyGate": {
-          "type": "string",
-          "minLength": 1
-        },
-        "authors": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        },
-        "approverPrincipalId": {
           "type": "string",
           "minLength": 1
         }
@@ -5969,6 +5999,9 @@
                 },
                 {
                   "$ref": "#/$defs/ApprovalFenceResponse"
+                },
+                {
+                  "$ref": "#/$defs/SessionGrant"
                 }
               ]
             }
@@ -6108,9 +6141,7 @@
         "reason",
         "candidateId",
         "expectedRef",
-        "expectedHead",
-        "authors",
-        "approverPrincipalId"
+        "expectedHead"
       ],
       "properties": {
         "targetId": {
@@ -6130,19 +6161,6 @@
           "minLength": 1
         },
         "expectedHead": {
-          "type": "string",
-          "minLength": 1
-        },
-        "authors": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true,
-          "minItems": 1
-        },
-        "approverPrincipalId": {
           "type": "string",
           "minLength": 1
         },
@@ -6195,6 +6213,13 @@
             "minLength": 1
           },
           "uniqueItems": true
+        },
+        "sessionToken": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Optional session-principal credential minted by principal.session.mint. Accepted only on a connection from the minting peer uid; binds that connection's immutable context to the session principal and its minted roles. An invalid, expired or revoked token refuses the handshake with expired_authority."
         }
       }
     },
@@ -6289,6 +6314,14 @@
           "minLength": 1
         },
         "modeConfigurationDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sessionId": {
           "type": "string",
           "minLength": 1
         }
@@ -6421,7 +6454,10 @@
       ],
       "properties": {
         "code": {
-          "const": "incompatible_version"
+          "enum": [
+            "incompatible_version",
+            "expired_authority"
+          ]
         },
         "message": {
           "type": "string"
@@ -6447,11 +6483,11 @@
         "roles": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/$defs/SessionRole"
           },
           "uniqueItems": true,
-          "minItems": 1
+          "minItems": 1,
+          "maxItems": 5
         },
         "expiresAt": {
           "type": "string",

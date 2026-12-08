@@ -419,8 +419,9 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertIn("candidateId", defs["candidate_refresh"]["required"])
         self.assertTrue({"principalId", "operation", "candidateId", "expectedRef", "expectedObjectId", "fenceVersion", "expiresAt"}.issubset(defs["delegationMint"]["required"]))
         approval = defs["independentApproval"]
-        self.assertTrue({"candidateId", "expectedRef", "expectedHead", "authors", "approverPrincipalId"}.issubset(approval["required"]))
-        self.assertEqual(approval["properties"]["authors"]["uniqueItems"], True)
+        self.assertTrue({"candidateId", "expectedRef", "expectedHead"}.issubset(approval["required"]))
+        # The server binds the approver and derives authors; the request names neither.
+        self.assertFalse({"authors", "approverPrincipalId"} & set(approval["properties"]))
         self.assertEqual(set(approval["properties"]["gate"]["enum"]), {"test-weakening", "contract-break"})
 
     def test_handshake_and_versioned_result_envelopes_are_typed(self):
@@ -438,7 +439,8 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertIn("modeGeneration", handshake_result["required"])
         self.assertIn("modeConfigurationDigest", handshake_result["required"])
         self.assertEqual(handshake_result["properties"]["serviceMode"]["enum"], ["cooperative", "enforced"])
-        self.assertEqual(self.api["$defs"]["HandshakeError"]["properties"]["code"]["const"], "incompatible_version")
+        self.assertEqual(self.api["$defs"]["HandshakeError"]["properties"]["code"]["enum"],
+                         ["incompatible_version", "expired_authority"])
 
     def test_errors_have_stable_codes_and_remediation_fields(self):
         error = self.api["$defs"]["ApiError"]

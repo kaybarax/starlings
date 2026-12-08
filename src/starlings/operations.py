@@ -21,6 +21,18 @@ from . import audit
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_TERMINAL_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
+# The authority-api-v1 wire envelope accepts 16-128 characters. The in-process
+# cooperative port accepts the documented superset 1-256 for existing callers;
+# a socket adapter must reject keys outside the wire range before dispatch.
+WIRE_IDEMPOTENCY_KEY_MIN_LENGTH = 16
+WIRE_IDEMPOTENCY_KEY_MAX_LENGTH = 128
+
+
+def wire_idempotency_key_valid(key):
+    """Return whether ``key`` fits the authority-api-v1 wire bounds."""
+    return (type(key) is str
+            and WIRE_IDEMPOTENCY_KEY_MIN_LENGTH <= len(key) <= WIRE_IDEMPOTENCY_KEY_MAX_LENGTH)
+
 _dispatch_admission: ContextVar[object | None] = ContextVar("operation_dispatch_admission", default=None)
 _release_drain: ContextVar[object | None] = ContextVar("operation_release_drain", default=None)
 

@@ -166,6 +166,24 @@ class AuthorityTableTests(unittest.TestCase):
                 self.assertEqual(rule["scope"], "single-operation")
                 self.assertIs(rule["audited"], True)
 
+    def test_policy_role_rows_need_the_literal_policy_role(self):
+        fixture = Fixture(policy=policy_text())
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        others = AuthorityService(
+            context, cooperative_context(roles=ROLE_VOCABULARY - {"policy_role"}, local_state_owner=False),
+            fixture.authority,
+        )
+        literal = AuthorityService(
+            context, cooperative_context(roles=frozenset({"policy_role"}), local_state_owner=False),
+            fixture.authority,
+        )
+        for method in sorted(m for m, row in self.rows.items() if row["authority"] == "policy_role"):
+            with self.subTest(method=method):
+                self.assertEqual(others._authorize(method)[1].code, "policy_denied")
+                self.assertEqual(literal._authorize(method), ("authorized_cooperative", None))
+
     def test_table_is_shipped_as_an_importable_package_resource(self):
         package = importlib.resources.files("starlings").joinpath("schemas")
         resource = package.joinpath("protected-operations-v1.json")
