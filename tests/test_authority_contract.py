@@ -367,6 +367,8 @@ class AuthorityContractTests(unittest.TestCase):
         available_fixture = {
             "apiVersion": "1.0",
             "serviceMode": "cooperative",
+            "modeGeneration": "generation-1",
+            "modeSource": "bootstrap",
             "capabilityIds": ["authority.operations.v1"],
             "unsupported": [],
             "modeConfigurationDigest": "sha256:abc",

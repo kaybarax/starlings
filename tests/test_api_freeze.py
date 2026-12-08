@@ -1,230 +1,328 @@
 """API contract v1 freeze record for the MS1 surface (MS1-33).
 
-The record ``src/starlings/schemas/authority-api-v<apiVersion>-freeze.json``
-lists the frozen methods, ``$defs``, error catalog and protected-operation
-table rows, and pins a SHA-256 digest of each frozen item. A frozen item may
-change only together with a new ``apiVersion`` and a new freeze record. These
-are structural checks over the shipped JSON documents, not a JSON Schema
-validator.
+A freeze record ``src/starlings/schemas/authority-api-v<major>.<minor>-freeze.json``
+lists the frozen methods, their result bindings, ``$defs``, error catalog and
+protected-operation table rows, and pins a SHA-256 digest of each frozen item.
+``PINNED_RECORDS`` below pins the SHA-256 of every record file; it is
+append-only. ``tests/api_freeze_record.py`` derives and writes records and
+holds a small JSON Schema validator for the keywords this contract uses.
 """
 
-import hashlib
 import importlib.resources
 import json
 from pathlib import Path
-import re
 import unittest
 
-from starlings import errors
-from starlings.service import AuthorityService
+import api_freeze_record as freeze
+from fixtures import Fixture, Mirror, policy_text
+from starlings import batches, errors, signer, upstream, verifier
+from starlings.policy import parse, render
+from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 
-ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_DIR = ROOT / "src" / "starlings" / "schemas"
-DOCS = ROOT / "docs"
-RECORD_NAME = re.compile(r"^authority-api-v(\d+)\.(\d+)-freeze\.json$")
+DOCS = Path(__file__).resolve().parents[1] / "docs"
 
-# Envelope and handshake shapes that every frozen method relies on.
-ENVELOPE_DEFS = (
-    "ApiErrorResponse", "ApiResponse", "HandshakeError", "HandshakeErrorResponse",
-    "HandshakeRequest", "HandshakeResult",
-)
-
-
-def load_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def canonical_digest(value):
-    """SHA-256 over sorted-key, compact, ASCII-escaped JSON (the contract canonical form)."""
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def references(value, found=None):
-    """Return the local ``$defs`` names referenced anywhere inside ``value``."""
-    found = set() if found is None else found
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key == "$ref":
-                if not item.startswith("#/$defs/"):
-                    raise AssertionError(f"unexpected non-local reference {item!r}")
-                found.add(item[len("#/$defs/"):])
-            else:
-                references(item, found)
-    elif isinstance(value, list):
-        for item in value:
-            references(item, found)
-    return found
-
-
-def request_variants(api):
-    return {variant["properties"]["method"]["const"]: variant for variant in api["oneOf"]}
-
-
-def read_only_entries(api):
-    return {entry["method"]: entry for entry in api["readOnlyMethods"]}
-
-
-def frozen_items(api, table, record):
-    """Project the frozen subset of both documents into named items."""
-    frozen = record["frozen"]
-    variants = request_variants(api)
-    reads = read_only_entries(api)
-    rows = {row["method"]: row for row in table["operations"]}
-    items = {"api:$id": api["$id"], "table:$id": table["$id"]}
-    for method in ("handshake", *frozen["mutations"], *frozen["reads"]):
-        items[f"request:{method}"] = variants[method]
-    for method in frozen["reads"]:
-        items[f"readOnly:{method}"] = reads[method]
-    for name in frozen["defs"]:
-        items[f"def:{name}"] = api["$defs"][name]
-    for method in frozen["mutations"]:
-        items[f"row:{method}"] = rows[method]
-    for section in frozen["tableSections"]:
-        items[f"table:{section}"] = table[section]
-    return items
-
-
-def frozen_digests(api, table, record):
-    return {name: canonical_digest(value) for name, value in sorted(frozen_items(api, table, record).items())}
-
-
-def freeze_records():
-    records = []
-    for path in SCHEMA_DIR.iterdir():
-        match = RECORD_NAME.match(path.name)
-        if match:
-            records.append(((int(match.group(1)), int(match.group(2))), path))
-    return sorted(records)
+# Append-only: one entry per freeze record ever published. Never edit or
+# remove an entry; a new API version adds a new record file and a new entry.
+PINNED_RECORDS = {
+    "1.0": "sha256:b270ed969aae5848eddfe60f279a12bcef50501d5a47856b69bc8f91470209e7",
+}
 
 
 class ApiFreezeRecordTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.api = load_json(SCHEMA_DIR / "authority-api-v1.json")
-        cls.table = load_json(SCHEMA_DIR / "protected-operations-v1.json")
-        cls.variants = request_variants(cls.api)
-        cls.reads = read_only_entries(cls.api)
-        cls.api_version = cls.variants["policy.trust"]["properties"]["apiVersion"]["const"]
-        cls.record_path = SCHEMA_DIR / f"authority-api-v{cls.api_version}-freeze.json"
-        cls.record = load_json(cls.record_path)
+        cls.api = freeze.load_json(freeze.SCHEMA_DIR / freeze.API_SCHEMA)
+        cls.table = freeze.load_json(freeze.SCHEMA_DIR / freeze.AUTHORITY_TABLE)
+        cls.variants = freeze.request_variants(cls.api)
+        cls.reads = freeze.read_bindings(cls.api)
+        cls.mutations = freeze.mutation_bindings(cls.api)
+        cls.api_version = freeze.schema_api_version(cls.api)
+        cls.record_path = freeze.record_path(cls.api_version)
+        cls.record = freeze.load_json(cls.record_path)
         cls.frozen = cls.record["frozen"]
+        cls.supported = set(AuthorityService.supported_methods.fget(None))
+        cls.catalog = {code: action for code, (_, action) in errors.CATALOG.items()}
 
-    def test_current_api_version_has_a_freeze_record_with_matching_identity(self):
-        self.assertTrue(self.record_path.is_file(), "a new apiVersion needs its own freeze record")
-        self.assertEqual(self.record["recordSchema"], 1)
+    # Identity and the append-only pin (B3).
+
+    def test_every_record_on_disk_matches_its_append_only_pin(self):
+        on_disk = {freeze.load_json(path)["apiVersion"]: path for path in freeze.record_paths()}
+        self.assertEqual(set(on_disk), set(PINNED_RECORDS), "every record needs a pin and every pin a record")
+        self.assertIn("1.0", PINNED_RECORDS)
+        for version, path in on_disk.items():
+            with self.subTest(version=version):
+                self.assertEqual(path.name, freeze.record_path(version).name)
+                self.assertEqual(freeze.file_digest(path), PINNED_RECORDS[version])
+
+    def test_current_api_version_has_a_record_with_matching_identity(self):
+        self.assertEqual(max(PINNED_RECORDS, key=freeze.version_key), self.api_version)
+        self.assertEqual(self.record["recordSchema"], freeze.RECORD_SCHEMA)
         self.assertEqual(self.record["apiVersion"], self.api_version)
-        self.assertEqual(self.record["apiVersion"], errors.API_VERSION)
+        self.assertEqual(self.api_version, errors.API_VERSION)
         self.assertEqual(self.record["schemaId"], errors.SCHEMA_ID)
-        self.assertEqual(self.record["apiSchema"], "authority-api-v1.json")
-        self.assertEqual(self.record["authorityTable"], "protected-operations-v1.json")
+        self.assertEqual(self.record["apiSchema"], freeze.API_SCHEMA)
+        self.assertEqual(self.record["authorityTable"], freeze.AUTHORITY_TABLE)
         self.assertEqual(self.record["authorityTableSchemaVersion"], self.table["schemaVersion"])
         for method, variant in self.variants.items():
-            if method == "handshake":
-                continue
-            with self.subTest(method=method):
-                self.assertEqual(variant["properties"]["apiVersion"]["const"], self.api_version)
-                self.assertEqual(variant["properties"]["schemaId"]["const"], errors.SCHEMA_ID)
+            if method != "handshake":
+                self.assertEqual(variant["properties"]["schemaId"]["const"], errors.SCHEMA_ID, method)
+
+    def test_version_is_read_from_every_api_version_property(self):
+        api = json.loads(json.dumps(self.api))
+        self.assertEqual(freeze.schema_api_version(api), "1.0")
+        api["$defs"]["Capabilities"]["properties"]["apiVersion"] = {"const": "1.1"}
+        with self.assertRaises(ValueError):
+            freeze.schema_api_version(api)
+        widened = json.loads(json.dumps(self.api).replace('"apiVersion": {"const": "1.0"}',
+                                                          '"apiVersion": {"enum": ["1.0", "1.1"]}'))
+        self.assertEqual(freeze.schema_api_version(widened), "1.1")
+        self.assertEqual(freeze.frozen_digests(widened, self.table, self.record), self.record["digests"]["items"])
+
+    def test_the_record_is_exactly_what_the_generator_derives(self):
+        derived = freeze.build_record(self.api, self.table, self.supported, self.catalog)
+        if self.record_path == freeze.record_paths()[0]:
+            self.assertEqual(self.record, derived)
+        else:
+            self.assertEqual({key: value for key, value in self.record.items() if key != "widened"},
+                             {key: value for key, value in derived.items() if key != "widened"})
+
+    # Frozen surface (B1).
 
     def test_frozen_methods_are_exactly_the_advertised_cooperative_methods(self):
         mutations, reads = set(self.frozen["mutations"]), set(self.frozen["reads"])
-        self.assertEqual(self.frozen["mutations"], sorted(mutations))
-        self.assertEqual(self.frozen["reads"], sorted(reads))
         self.assertFalse(mutations & reads)
-        supported = set(AuthorityService.supported_methods.fget(None))
-        self.assertEqual(mutations | reads, supported, "advertising a method requires the next minor's freeze record")
-        self.assertEqual(reads, supported & set(self.reads))
-        rows = {row["method"] for row in self.table["operations"]}
-        self.assertLessEqual(mutations, rows)
-        self.assertLessEqual(mutations | reads, set(self.variants))
+        self.assertEqual(mutations | reads, self.supported, "advertising a method requires a new freeze record")
+        self.assertEqual(reads, self.supported & set(self.reads))
+        self.assertLessEqual(mutations, {row["method"] for row in self.table["operations"]})
+
+    def test_every_frozen_method_has_an_explicit_result_binding(self):
+        for method in self.frozen["reads"]:
+            self.assertIn("responseSchema", self.reads[method], method)
+        for method in self.frozen["mutations"]:
+            self.assertIn(method, self.mutations, method)
+        self.assertEqual(set(freeze.lifecycle_bindings(self.api)), {"accepted", "pending"})
+        for method in self.frozen["reads"] + self.frozen["mutations"]:
+            self.assertIn(freeze.result_schema(self.api, method), self.api["$defs"], method)
+
+    def test_the_response_union_is_exactly_the_bound_result_shapes(self):
+        bound = {freeze.result_schema(self.api, method) for method in self.supported}
+        bound.update(freeze.lifecycle_bindings(self.api).values())
+        self.assertEqual(set(freeze.response_union(self.api)), bound)
+        for draft in ("Principal", "Assignment", "Lane", "Review", "AuditRecord", "BundleExport", "Dependency",
+                      "EffectivePolicy", "SessionGrant", "ResourcePage"):
+            self.assertNotIn(draft, self.frozen["defs"], draft)
+            self.assertIn(draft, self.record["outside"]["declaredDefs"], draft)
 
     def test_declared_and_reserved_methods_are_outside_the_frozen_surface(self):
         outside = self.record["outside"]
-        frozen = set(self.frozen["mutations"]) | set(self.frozen["reads"]) | {"handshake"}
-        declared = set(outside["declaredMethods"])
-        reserved = set(outside["reservedMethods"])
-        self.assertEqual(outside["declaredMethods"], sorted(declared))
+        frozen = self.supported | {"handshake"}
+        declared, reserved = set(outside["declaredMethods"]), set(outside["reservedMethods"])
         self.assertEqual(declared | reserved, set(self.variants) - frozen)
         self.assertFalse(declared & reserved)
         rows = {row["method"]: row for row in self.table["operations"]}
-        marked = {method for method, row in rows.items() if "reserved for" in row.get("availability", "")}
-        self.assertEqual(reserved, marked)
+        self.assertEqual(reserved, {m for m, row in rows.items() if "reserved for" in row.get("availability", "")})
         self.assertIn("principal.session.mint", declared)
 
-    def test_frozen_defs_are_closed_under_reference_and_partition_the_schema(self):
+    def test_frozen_defs_are_the_closure_of_the_bindings(self):
         frozen = set(self.frozen["defs"])
-        self.assertEqual(self.frozen["defs"], sorted(frozen))
-        self.assertLessEqual(set(ENVELOPE_DEFS), frozen)
-        seeds = set()
-        for method in ("handshake", *self.frozen["mutations"], *self.frozen["reads"]):
-            references(self.variants[method], seeds)
-        for method in self.frozen["reads"]:
-            entry = self.reads[method]
-            seeds.update(entry[key] for key in ("paramsSchema", "responseSchema") if key in entry)
-        self.assertLessEqual(seeds, frozen)
+        seeds = freeze.frozen_seeds(self.api, self.frozen["mutations"], self.frozen["reads"])
+        self.assertEqual(frozen, freeze.closure(self.api, seeds))
         for name in frozen:
-            with self.subTest(defn=name):
-                self.assertLessEqual(references(self.api["$defs"][name]), frozen)
-        declared = set(self.record["outside"]["declaredDefs"])
-        self.assertEqual(self.record["outside"]["declaredDefs"], sorted(declared))
-        self.assertFalse(frozen & declared)
-        self.assertEqual(frozen | declared, set(self.api["$defs"]))
+            self.assertLessEqual(freeze.references(self.api["$defs"][name]), frozen, name)
+        self.assertEqual(frozen | set(self.record["outside"]["declaredDefs"]), set(self.api["$defs"]))
+        self.assertFalse(frozen & set(self.record["outside"]["declaredDefs"]))
 
     def test_frozen_error_catalog_matches_the_schema_and_the_service(self):
         catalog = self.frozen["errorCatalog"]
         self.assertEqual(set(catalog), set(self.api["$defs"]["ApiError"]["properties"]["code"]["enum"]))
-        self.assertEqual(catalog, {code: action for code, (_, action) in errors.CATALOG.items()})
+        self.assertEqual(catalog, self.catalog)
 
     def test_frozen_table_sections_cover_every_non_row_rule(self):
-        sections = set(self.frozen["tableSections"])
-        identity = {"$schema", "$id", "title", "schemaVersion", "status", "operations"}
-        self.assertEqual(sections, set(self.table) - identity)
+        self.assertEqual(set(self.frozen["tableSections"]), set(self.table) - set(freeze.TABLE_IDENTITY))
+
+    # Digests (B3).
 
     def test_frozen_items_match_their_pinned_digests(self):
         expected = self.record["digests"]["items"]
-        actual = frozen_digests(self.api, self.table, self.record)
+        actual = freeze.frozen_digests(self.api, self.table, self.record)
         changed = sorted(name for name in set(expected) | set(actual) if expected.get(name) != actual.get(name))
-        self.assertEqual(changed, [], "frozen v1 items changed without a new apiVersion and freeze record")
-        self.assertEqual(self.record["digests"]["aggregate"], canonical_digest(expected))
+        self.assertEqual(changed, [], "frozen items changed without a new apiVersion and freeze record")
+        self.assertEqual(self.record["digests"]["aggregate"], freeze.canonical_digest(expected))
 
-    def test_digest_detects_a_changed_frozen_shape(self):
+    def test_digest_detects_a_changed_frozen_shape_row_or_binding(self):
+        items = self.record["digests"]["items"]
         api = json.loads(json.dumps(self.api))
         api["$defs"]["ApiError"]["properties"]["code"]["enum"].append("new_code")
-        changed = frozen_digests(api, self.table, self.record)
-        self.assertNotEqual(changed["def:ApiError"], self.record["digests"]["items"]["def:ApiError"])
-        table = json.loads(json.dumps(self.table))
-        next(row for row in table["operations"] if row["method"] == "promotion.promote")["authority"] = "worker"
-        self.assertNotEqual(frozen_digests(self.api, table, self.record)["row:promotion.promote"],
-                            self.record["digests"]["items"]["row:promotion.promote"])
+        self.assertNotEqual(freeze.frozen_digests(api, self.table, self.record)["def:ApiError"], items["def:ApiError"])
+        api = json.loads(json.dumps(self.api))
+        api["mutationResults"][0]["resultSchema"] = "Operation"
+        name = "result:" + api["mutationResults"][0]["method"]
+        self.assertNotEqual(freeze.frozen_digests(api, self.table, self.record)[name], items[name])
+        for field, value in (("authority", "worker"), ("conditionalAuthorities", []), ("composedExceptions", [])):
+            table = json.loads(json.dumps(self.table))
+            row = next(row for row in table["operations"] if row["method"] == "release.execute")
+            row[field] = value
+            self.assertNotEqual(freeze.frozen_digests(self.api, table, self.record)["row:release.execute"],
+                                items["row:release.execute"], field)
 
     def test_a_declared_only_change_does_not_touch_the_frozen_digests(self):
         api = json.loads(json.dumps(self.api))
         api["$defs"]["principalMint"]["description"] = "changed before its first advertisement"
-        self.assertEqual(frozen_digests(api, self.table, self.record), self.record["digests"]["items"])
+        self.assertEqual(freeze.frozen_digests(api, self.table, self.record), self.record["digests"]["items"])
 
-    def test_later_freeze_records_only_add_to_earlier_ones(self):
-        records = [load_json(path) for _, path in freeze_records()]
-        self.assertTrue(records)
-        self.assertEqual(records[-1]["apiVersion"], self.api_version)
+    def test_later_freeze_records_keep_or_list_every_earlier_item(self):
+        records = [freeze.load_json(path) for path in freeze.record_paths()]
         for earlier, later in zip(records, records[1:]):
             for key in ("mutations", "reads", "defs", "tableSections"):
                 self.assertLessEqual(set(earlier["frozen"][key]), set(later["frozen"][key]), key)
             self.assertLessEqual(earlier["frozen"]["errorCatalog"].items(), later["frozen"]["errorCatalog"].items())
+            for name, digest in earlier["digests"]["items"].items():
+                with self.subTest(item=name, version=later["apiVersion"]):
+                    self.assertIn(name, later["digests"]["items"])
+                    if later["digests"]["items"][name] != digest:
+                        self.assertIn(name, later["widened"], "a changed earlier item must be listed as widened")
+        self.assertEqual(records[0]["widened"], {})
 
     def test_record_ships_as_a_package_resource(self):
         packaged = importlib.resources.files("starlings").joinpath("schemas", self.record_path.name)
         self.assertEqual(json.loads(packaged.read_text(encoding="utf-8")), self.record)
 
-    def test_docs_state_the_freeze_boundary(self):
+    def test_generator_never_replaces_an_existing_record(self):
+        self.assertEqual(freeze.main(), 1)
+
+    def test_docs_state_the_freeze_boundary_and_the_guard(self):
         text = " ".join((DOCS / "authority-api.md").read_text(encoding="utf-8").split())
         self.assertIn("## API v1 freeze (MS1 surface)", text)
         self.assertIn(f"`{self.record_path.name}`", text)
-        for phrase in ("runner socket", "toolchain custody", "check-execution", "reserved", "new major"):
+        self.assertIn(f"{len(self.frozen['defs'])} of the {len(self.api['$defs'])} `$defs` shapes", text)
+        self.assertIn(f"{len(self.frozen['mutations'])} mutations", text)
+        self.assertIn(f"{len(self.frozen['reads'])} reads", text)
+        for phrase in ("runner socket", "toolchain custody", "check-execution", "reserved", "new major",
+                       "`PINNED_RECORDS`", "`widened`", "<apiVersion>", "conditional authorities",
+                       "composed exceptions"):
             self.assertIn(phrase, text)
         self.assertNotIn("API v1 is not frozen", text)
         versioning = " ".join((DOCS / "versioning.md").read_text(encoding="utf-8").split())
         self.assertIn(f"`{self.record_path.name}`", versioning)
+
+
+class ValidatorTests(unittest.TestCase):
+    def test_validator_checks_the_keywords_it_claims(self):
+        defs = {"Item": {"type": "object", "additionalProperties": False, "required": ["id"],
+                         "properties": {"id": {"type": "string", "minLength": 1}}}}
+        schema = {"oneOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]}
+        self.assertEqual(freeze.validate(schema, {"id": "a"}, defs), [])
+        self.assertEqual(freeze.validate(schema, None, defs), [])
+        self.assertTrue(freeze.validate(schema, {"id": ""}, defs))
+        self.assertTrue(freeze.validate(schema, {"id": "a", "extra": 1}, defs))
+        self.assertTrue(freeze.validate({"type": "integer"}, True, defs))
+        self.assertTrue(freeze.validate({"enum": [1]}, True, defs))
+        with self.assertRaises(ValueError):
+            freeze.validate({"dependentRequired": {}}, {}, defs)
+
+
+def _service_context(roles=frozenset({"staging", "policy_role", "coordinator"})):
+    mode = ModeConfiguration.bootstrap({
+        "deploymentMode": "cooperative", "modeGeneration": "freeze-test",
+        "modeConfigurationDigest": "sha256:" + "f" * 64,
+    })
+    return AuthorityContext(mode, principal_id="freeze-principal", roles=roles, local_state_owner=True)
+
+
+class FrozenWireShapeLiveTests(unittest.TestCase):
+    """Run the real cooperative service and validate its results against the frozen wire shapes."""
+
+    MINIMUM = {
+        "capabilities.get", "resource.list", "operation.get", "release_window.get", "release.execute",
+        "authority.sync", "authority.publish", "authority.fence.get",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.api = freeze.load_json(freeze.SCHEMA_DIR / freeze.API_SCHEMA)
+        cls.defs = cls.api["$defs"]
+
+    def setUp(self):
+        self.validated = set()
+
+    def check(self, method, response, *, shape=None):
+        self.assertTrue(response.ok, (method, response.error))
+        shape = shape or freeze.result_schema(self.api, method)
+        self.assertEqual(freeze.validate(self.defs[shape], response.data, self.defs), [], (method, shape))
+        envelope = {"jsonrpc": "2.0", "id": 1, "result": {
+            "apiVersion": errors.API_VERSION, "schemaId": errors.SCHEMA_ID, "data": response.data}}
+        self.assertEqual(freeze.validate(self.defs["ApiResponse"], envelope, self.defs), [], method)
+        self.validated.add(method)
+        return response.data
+
+    def test_cooperative_release_and_mirror_results_match_the_frozen_shapes(self):
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        mirror.commit({"feature.txt": "release this\n"})
+        with mirror.context() as ctx:
+            upstream.sync(ctx, mirror.authority)
+            verifier.trust(ctx, str(mirror.authority), mirror.head("dev", mirror.authority), "review:policy")
+            signer.init(ctx.root)
+        context = mirror.context()
+        self.addCleanup(context.close)
+        service = AuthorityService(context, _service_context(), mirror.authority)
+
+        capabilities = self.check("capabilities.get", service.call(Request("capabilities.get")))
+        self.assertEqual(capabilities["apiVersion"], errors.API_VERSION)
+        fence = self.check("authority.fence.get", service.call(Request("authority.fence.get")))
+        self.check("authority.sync", service.submit(Request("authority.sync", {}, fence, "freeze-live-sync-0001")))
+
+        fence = self.check("authority.fence.get", service.call(Request("authority.fence.get")))
+        dry_run = Request("release.execute", {"releaseMode": "dry-run"}, fence, "freeze-live-dry-run-01")
+        accepted = service.accept_operation(dry_run)
+        self.check("release.execute", accepted, shape=freeze.lifecycle_bindings(self.api)["accepted"])
+        operation_id = accepted.data["operation"]["id"]
+        self.check("release.execute", service.get_operation(operation_id),
+                   shape=freeze.lifecycle_bindings(self.api)["pending"])
+        released = self.check("release.execute", service.execute_operation(operation_id))
+        self.check("operation.get", service.call(Request("operation.get", {"resourceId": operation_id})))
+        self.check("release_window.get", service.call(Request(
+            "release_window.get", {"windowId": released["releaseWindowId"]})))
+        self.check("plan.get", service.call(Request("plan.get", {"resourceId": released["planId"]})))
+        self.check("run.get", service.call(Request("run.get", {"resourceId": released["runId"]})))
+        self.check("receipt.get", service.call(Request("receipt.get", {"resourceId": released["receiptId"]})))
+        self.check("receipt.check", service.call(Request("receipt.check", {"receiptId": released["receiptId"]})))
+        self.check("artifact.read", service.call(Request("artifact.read", {"reference": released["resultArtifact"]})))
+        lanes = self.check("resource.list", service.call(Request(
+            "resource.list", {"batch": released["batch"], "resourceType": "lane"})))
+        self.assertTrue(lanes["items"])
+
+        fence = self.check("authority.fence.get", service.call(Request("authority.fence.get")))
+        promoted = self.check("release.execute", service.submit(Request(
+            "release.execute", {"releaseMode": "promote"}, fence, "freeze-live-promote-01")))
+        self.assertEqual(promoted["state"], "promoted")
+        fence = self.check("authority.fence.get", service.call(Request("authority.fence.get")))
+        published = self.check("authority.publish", service.submit(Request(
+            "authority.publish", {}, fence, "freeze-live-publish-01")))
+        self.assertEqual(published["publicationState"], "published")
+        self.assertLessEqual(self.MINIMUM, self.validated)
+
+    def test_staged_candidate_results_match_the_frozen_shapes(self):
+        policy = parse(policy_text())
+        policy["gates"]["staging"]["scope"] = "full"
+        fixture = Fixture(policy=render(policy))
+        self.addCleanup(fixture.close)
+        context = fixture.context()
+        self.addCleanup(context.close)
+        batches.prepare(context, "freeze-stage", ["lane-a"], fixture.authority)
+        assignment = batches.assign(context, "freeze-stage", "task-a", "lane-a", "worker-A", [])[1]
+        task_head = fixture.work(assignment["worktree"], {"feature.txt": "staged change\n"}, "task work")
+        batches.handoff(context, "freeze-stage", "task-a", task_head, "review:task-a", [])
+        batches.assemble(context, "freeze-stage", "lane-a")
+        batches.freeze(context, "freeze-stage", "lane-a")
+        service = AuthorityService(context, _service_context(), fixture.authority)
+        fence = {"resourceVersion": 0, "expectedRef": "refs/heads/dev", "expectedObjectId": fixture.head("dev")}
+        self.check("candidate.stage", service.submit(Request(
+            "candidate.stage", {"batch": "freeze-stage", "laneIds": ["lane-a"]}, fence, "freeze-live-stage-01")))
+        listed = self.check("resource.list", service.call(Request(
+            "resource.list", {"batch": "freeze-stage", "resourceType": "candidate"})))
+        self.assertTrue(listed["items"])
 
 
 if __name__ == "__main__":
