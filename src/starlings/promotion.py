@@ -108,12 +108,18 @@ def active_deployment_mode(store):
 
     Direct owner calls outside a service operation are the cooperative 0.2
     state-owner path. An enforced service always runs its owners inside an
-    audit operation carrying its mode.
+    audit operation carrying its mode, so a store that has recorded any
+    enforced operation never falls back to cooperative counting: outside an
+    enforced audit context for this store, including inside a cooperative
+    one, the call fails closed.
     """
     active = audit.current()
-    if active is not None and active[0] is store:
-        return active[1].mode
-    return "cooperative"
+    mode = active[1].mode if active is not None and active[0] is store else None
+    if mode == "enforced":
+        return mode
+    if audit.enforced_store(store):
+        raise audit.enforced_context_required()
+    return mode or "cooperative"
 
 
 def gate_approvals(c, plan_row, now, deployment_mode):

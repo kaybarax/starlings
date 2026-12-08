@@ -23,7 +23,7 @@ def service_context(principal="release-adapter-fixture"):
         "modeConfigurationDigest": "sha256:" + "a" * 64,
     })
     return AuthorityContext(
-        mode, principal_id=principal, roles=frozenset({"staging", "policy_role"}),
+        mode, principal_id=principal, roles=frozenset({"staging", "policy_role", "coordinator"}),
         local_state_owner=True,
     )
 
@@ -332,8 +332,8 @@ class PublicReleaseCliTests(unittest.TestCase):
         with mirror.context() as context:
             self.assertEqual(context.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
 
-    def test_public_cli_publishes_approved_release_with_normal_staging_role_and_all_flags(self):
-        mirror = self.make(approvals=1)
+    def test_public_cli_publishes_approved_release_with_staging_and_coordinator_roles_and_all_flags(self):
+        mirror = self.make(approvals=1, roles=["coordinator", "policy_role", "staging"])
         code, result = self.cli(
             mirror, "--publish", "--approve", "review:release",
             "--by", "caller-label-is-not-principal", "--timeout", "12",
@@ -376,8 +376,24 @@ class PublicReleaseCliTests(unittest.TestCase):
             self.assertEqual(context.store.connection.execute("SELECT count(*) FROM release_windows").fetchone()[0], 0)
             self.assertEqual(context.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
 
+    def test_public_cli_staging_only_publish_is_refused_before_a_release_window(self):
+        mirror = self.make(roles=["policy_role", "staging"])
+        upstream_main = mirror.head("main")
+        with mirror.context() as context:
+            journal_before = context.store.connection.execute("SELECT count(*) FROM authority_journal").fetchone()[0]
+        code, result = self.cli(mirror, "--publish")
+        self.assertEqual(code, batches.EXIT["blocked"], result)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["error"]["code"], "policy_denied")
+        self.assertEqual(self.operation(mirror), None)
+        self.assertEqual(mirror.head("main"), upstream_main)
+        with mirror.context() as context:
+            self.assertEqual(context.store.connection.execute("SELECT count(*) FROM release_windows").fetchone()[0], 0)
+            self.assertEqual(context.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
+            self.assertEqual(context.store.connection.execute("SELECT count(*) FROM authority_journal").fetchone()[0], journal_before)
+
     def test_public_cli_failed_check_preserves_owner_status_and_no_promotion(self):
-        mirror = self.make(checks={"unit": ["python3", "-c", "raise SystemExit(9)"]})
+        mirror = self.make(checks={"unit": ["python3", "-c", "raise SystemExit(9)"]}, roles=["coordinator", "policy_role", "staging"])
         code, result = self.cli(mirror, "--publish")
         self.assertEqual(code, batches.EXIT["failed"], result)
         self.assertEqual(result["status"], "failed")
@@ -435,7 +451,7 @@ class PublicReleaseCliTests(unittest.TestCase):
             self.assertEqual(context.store.connection.execute("SELECT count(*) FROM release_windows").fetchone()[0], 0)
 
     def test_public_cli_ambiguous_push_retains_durable_window_and_owner_truth(self):
-        mirror = self.make()
+        mirror = self.make(roles=["coordinator", "policy_role", "staging"])
         clone = mirror.root / "race-clone"
         git(mirror.root, "clone", "--quiet", "--branch", "dev", str(mirror.upstream), str(clone))
         (clone / "race.txt").write_text("conflicting upstream after push\n")

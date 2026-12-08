@@ -260,6 +260,11 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
             raise Failure("blocked", "untrusted-policy", f"no trusted policy for authority {authority_hint}; run starlings policy trust first")
         authority = upstream.location(ctx, authority_hint, create=False)
         _validate_trunk_batch(ctx, batch, authority, managed, trusted["digest"], policy)
+        if approve is not None:
+            # Trunk plans count only trusted-principal grants; a label approval
+            # recorded here could never satisfy the gate, so refuse it before
+            # the window opens. The service path binds its principal instead.
+            raise Failure("invalid", "label-approval-unsupported", "managed trunk release counts only trusted-principal approvals; a label approval is not accepted")
         if policy["authority"]["mode"] == "mirror" and mode not in ("publish", "dry-run"):
             raise Failure("blocked", "publish-mode-required", "mirror trunk release requires explicit --publish; use --dry-run to build and check without landing")
         if policy["authority"]["mode"] == "local-bare" and mode == "publish":
@@ -621,10 +626,7 @@ def _run_trunk_release(ctx, authority, policy, managed, batch, mode, approve, by
                                      allow_unprotected, _release_permit=permit, _service_fence=promotion_fence,
                                      _trunk_provider=policy["authority"]["mode"] == "mirror")
                 else:
-                    if approve is not None:
-                        identity = by or (policy.get("identity") or {}).get("name") or getpass.getuser()
-                        _, approval = step("approve", promotion.approve, ctx, plan["plan_id"], identity, 86400, approve)
-                        result["approval"] = {"approval_id": approval["approval_id"], "by": identity, "review": approve}
+                    # A direct label approval was refused before the window opened.
                     if service_approval is not None:
                         approval = service_approval(ctx, plan, permit, owner, seconds)
                         result["approval"] = {"approval_id": approval["approval_id"], "by": approval["by"], "review": approval["review"]}

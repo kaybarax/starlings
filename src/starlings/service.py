@@ -261,7 +261,41 @@ class AuthorityService:
             return "uid-0"
         return entry["authority"]
 
+    @staticmethod
+    def _composed_authorities(method, request=None):
+        """Role authorities a composed operation needs beyond its own row.
+
+        Read from the table's ``conditionalAuthorities`` entries marked
+        ``in_addition_to_row_authority``: ``release.execute`` with
+        ``releaseMode: "publish"`` reaches the coordinator-gated
+        ``authority.publish`` phase. The window-bound initial sync is a
+        documented staging exception (``composedExceptions``).
+        """
+        entry = _AUTHORITY_MATRIX.get(method)
+        if entry is None or not isinstance(request, Request) or type(request.arguments) is not dict:
+            return ()
+        required = []
+        for rule in entry.get("conditionalAuthorities", {}).values():
+            when = rule.get("when")
+            if (rule.get("composition") == "in_addition_to_row_authority" and type(when) is dict
+                    and when.get("argument") in request.arguments
+                    and request.arguments[when["argument"]] == when.get("equals")):
+                required.append(rule["authority"])
+        return tuple(required)
+
+    def _missing_composed_authority(self, method, request=None):
+        for authority in self._composed_authorities(method, request):
+            if authority not in self.authority_context.roles:
+                return authority
+        return None
+
     def _authorize(self, method, request=None):
+        decision, denial = self._authorize_row(method, request)
+        if denial is None and self._missing_composed_authority(method, request) is not None:
+            return None, ServiceError.create("policy_denied")
+        return decision, denial
+
+    def _authorize_row(self, method, request=None):
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None, ServiceError.create("unsupported")
@@ -284,8 +318,12 @@ class AuthorityService:
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None
-        decision, denial = self._authorize(method, request)
+        decision, denial = self._authorize_row(method, request)
         authority = self._required_authority(method, request)
+        composed = self._missing_composed_authority(method, request) if denial is None else None
+        if composed is not None:
+            # Report the composed role the caller lacks, not the satisfied row.
+            authority, decision, denial = composed, None, ServiceError.create("policy_denied")
         if decision == "not_enforced_cooperative":
             result = decision
         elif denial is not None:
@@ -537,18 +575,22 @@ class AuthorityService:
         if self.authority is None:
             return _failure("unsupported")
         release_authority_result = None
+        # A prepared provider phase exists only for a publishing release, so
+        # continuing it composes authority.publish under the same table rule.
+        provider_request = Request("release.execute", {"releaseMode": "publish"})
         if continue_provider:
-            release_authority_result, release_denial = self._authorize("release.execute")
+            release_authority_result, release_denial = self._authorize("release.execute", provider_request)
             if release_denial:
                 try:
-                    operation_id = self._record_denied("release.execute")
+                    operation_id = self._record_denied("release.execute", provider_request)
                 except audit.AuditFailure as exc:
                     return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
                 return Response(False, error=ServiceError.create(release_denial.code, resource_ref=operation_id))
         operation_id = "reconcile_" + secrets.token_hex(16)
         evaluations = [self._audit_evaluation("recovery.reconcile")]
         if continue_provider:
-            evaluations.append(self._audit_evaluation("release.execute"))
+            evaluations.append(self._audit_evaluation("release.execute", provider_request))
+            evaluations.append(self._audit_evaluation("authority.publish"))
         audit_context = audit.AuditContext(
             "corr_" + operation_id[10:], operation_id, "recovery.reconcile",
             self.authority_context.principal_id, self.authority_context.mode.deployment_mode,

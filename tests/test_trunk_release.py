@@ -73,6 +73,19 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         self.assertEqual(git(local, "rev-parse", "refs/heads/main"), before)
         self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM release_windows").fetchone()[0], 0)
 
+    def test_direct_label_approval_is_refused_before_opening_window(self):
+        # Trunk plans count only trusted-principal grants, so a label approval
+        # from the direct library path could never satisfy the gate.
+        ctx, local = self.prepare(approvals=1)
+        before = git(local, "rev-parse", "refs/heads/main")
+        with self.assertRaises(Failure) as refused:
+            release.release(ctx, str(local), "publish", approve="review:label", batch="trunk-batch")
+        self.assertEqual((refused.exception.status, refused.exception.code),
+                         ("invalid", "label-approval-unsupported"))
+        self.assertEqual(git(local, "rev-parse", "refs/heads/main"), before)
+        self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM release_windows").fetchone()[0], 0)
+        self.assertEqual(ctx.store.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+
     def test_mirror_release_runs_check_and_lands_through_one_provider_promotion(self):
         ctx, local = self.prepare()
         provider_before = git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main")
@@ -175,7 +188,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id="trunk-composition-service-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         service = AuthorityService(ctx, authority_context, local)
         expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
@@ -223,7 +236,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id="trunk-composition-stale-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         service = AuthorityService(ctx, authority_context, local)
         expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
@@ -332,7 +345,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id=f"{generation}-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         return AuthorityService(ctx, authority_context, local)
 
