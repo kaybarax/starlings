@@ -250,5 +250,49 @@ class PreFreezeContractTests(unittest.TestCase):
         self.assertIn("uid-to-role map", self.rows["role.grant"]["rationale"])
 
 
+class DesignDocumentConsistencyTests(unittest.TestCase):
+    """Documentation items from the design review that the freeze record relies on."""
+
+    @staticmethod
+    def doc(name):
+        return collapse((DOCS / name).read_text(encoding="utf-8"))
+
+    def test_threat_model_says_every_process_on_a_shared_uid_holds_its_mapped_roles(self):
+        text = self.doc("threat-model.md")
+        self.assertIn("Every process on a mapped client uid holds all the roles", text)
+        self.assertIn("raise that gate to `uid-0`", text)
+        self.assertIn("every process on that uid holds its mapped roles", text)
+
+    def test_versioning_lists_the_managed_selector_as_policy_schema_2(self):
+        text = self.doc("versioning.md")
+        self.assertIn("and the closed `[managed]` selector for managed-lane mode", text)
+        self.assertIn("| Managed-lane selector |", text)
+        self.assertIn('`topology = "trunk-only"`', text)
+
+    def test_architecture_authority_mode_matches_the_policy_vocabulary(self):
+        from starlings import policy
+        text = self.doc("authority-architecture.md")
+        self.assertNotIn("`managed-lane`)", text)
+        self.assertIn("project policy `authority.mode` (`mirror` or `local-bare`)", text)
+        for mode in ("mirror", "local-bare"):
+            self.assertIn(f"`{mode}`", text)
+        data = json.loads(json.dumps(policy.preset(policy.PRESETS[0])))
+        data["authority"] = {"mode": "managed-lane"}
+        with self.assertRaisesRegex(policy.PolicyError, "authority.mode"):
+            policy.validate(data)
+
+    def test_architecture_names_the_current_store_schema(self):
+        from starlings import store
+        text = self.doc("authority-architecture.md")
+        self.assertNotIn("schema-10 tables", text)
+        self.assertIn(f"schema-{store.SCHEMA_VERSION} tables", text)
+
+    def test_trunk_out_of_band_acceptance_carries_the_cooperative_qualifier(self):
+        text = self.doc("trunk-workflow.md")
+        self.assertNotIn("explicit uid-0 acceptance", text)
+        self.assertNotIn("explicit uid-0 out-of-band-history operation", text)
+        self.assertEqual(text.count("record-only `not_enforced_cooperative` in cooperative mode"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
