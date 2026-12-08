@@ -63,6 +63,7 @@ optional addition under the same rules as the release metadata above.
 - Policy schema 1 and the existing 0.2 mirror behavior remain supported through the documented migration path.
 - Supported Store schemas through 17 migrate forward to schema 18; unsupported future versions are not opened for writes.
 - Existing receipts are verified under their original schema and are never rewritten to appear current.
+- Authority API `1.0` is frozen for the MS1 surface listed in `src/starlings/schemas/authority-api-v1.0-freeze.json`; later API additions arrive as negotiated minor versions, and a narrowing change needs a new major (see [authority-api.md](authority-api.md)). The freeze does not make enforced mode available.
 - Existing hooks remain defense in depth in cooperative mode; hook presence is not evidence of a one-Mac security boundary.
 - Existing commands are preserved or receive an explicit migration/error path; no command silently switches authority mode.
 - Compatibility does not guarantee arbitrary third-party scripts that depend on undocumented output, internal database tables, or private implementation details.

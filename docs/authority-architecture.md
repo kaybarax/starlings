@@ -1,6 +1,6 @@
 # Authority service and client-port design
 
-**Status:** provisional design. The cooperative in-process service and client port are implemented behind the modules listed below; the socket transport, enforced mode and MCP adapter remain unimplemented, and API v1 is not frozen.
+**Status:** provisional design. The cooperative in-process service and client port are implemented behind the modules listed below; the socket transport, enforced mode and MCP adapter remain unimplemented. API v1.0 is frozen for the MS1 surface only (see "API v1 freeze" in [authority-api.md](authority-api.md)).
 
 ## Single implementation
 

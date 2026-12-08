@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://starlings.dev/schemas/authority-api-v1.json",
   "title": "Starlings Authority API v1",
-  "description": "Provisional schema contract; no implementation is implied.",
+  "description": "API 1.0. The items listed in authority-api-v1.0-freeze.json are frozen for the MS1 surface; every other declaration is a draft and implies no implementation.",
   "oneOf": [
     {
       "type": "object",

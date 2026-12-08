@@ -4,6 +4,7 @@
 
 ### Added
 
+- Authority API `1.0` is frozen for the MS1 surface. The new package resource `schemas/authority-api-v1.0-freeze.json` lists the frozen methods (the 41 the cooperative service advertises), shapes, error codes with their remediation actions and protected-operation table rows, and pins a SHA-256 digest of each. Declared methods the service does not advertise, the reserved methods, the internal runner socket and any check-execution or toolchain-custody report stay outside the frozen surface. See "API v1 freeze" in `docs/authority-api.md`.
 - Per-check `run --json` results (`data.checks[]`, and `runs[].run_checks[]` in the qualification index) carry the optional `failure_class` and `metrics.failure_class`: null unless a named infrastructure failure class (`runner_start_error`, `runner_supervision_error`, or the adapter-claimed `dependency_unavailable` under `[retry]`) applies.
 
 ### Changed
