@@ -291,7 +291,19 @@ class DesignDocumentConsistencyTests(unittest.TestCase):
         text = self.doc("trunk-workflow.md")
         self.assertNotIn("explicit uid-0 acceptance", text)
         self.assertNotIn("explicit uid-0 out-of-band-history operation", text)
-        self.assertEqual(text.count("record-only `not_enforced_cooperative` in cooperative mode"), 2)
+        qualifier = "record-only `not_enforced_cooperative` in cooperative mode"
+        locations = {
+            "staged-only provenance": "- **Staged-only provenance:**",
+            "parked remote advance": "If the remote trunk moves independently",
+        }
+        paragraphs = (DOCS / "trunk-workflow.md").read_text(encoding="utf-8").splitlines()
+        for name, start in locations.items():
+            with self.subTest(location=name):
+                matches = [line for line in paragraphs if line.startswith(start)]
+                self.assertEqual(len(matches), 1)
+                paragraph = matches[0]
+                self.assertIn("`history.accept_out_of_band` operation", paragraph)
+                self.assertIn(qualifier, paragraph)
 
 
 if __name__ == "__main__":
