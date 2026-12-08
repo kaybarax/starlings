@@ -1776,7 +1776,19 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
             record = complete(ctx, tx, row, observed)
             final = tx.execute("SELECT state FROM promotions WHERE id = ?", (promotion_id,)).fetchone()["state"]
         if record is None:
-            result["state"] = final
+            # Another coordinator reconciled this intent between our lease check
+            # and our ref transaction. If it recorded not-applied but the target
+            # now holds our commit, the journal contradicts the ref: record that
+            # honestly as ambiguous so the target parks for explicit resolution.
+            readback = gitops.resolve(Path(repository), target)
+            if final == "not-applied" and readback == new:
+                with ctx.store.transaction() as tx:
+                    if tx.execute("UPDATE promotions SET state = 'ambiguous', observed = ?, resolution = ?, finished = ? WHERE id = ? AND state = 'not-applied'",
+                                  (readback, "target-moved-after-not-applied", ctx.store.clock(), promotion_id)).rowcount:
+                        final = "ambiguous"
+            result.update({"state": final, "observed": readback})
+            if final == "ambiguous":
+                raise Failure("failed", "ambiguous-landing", f"promotion {promotion_id} was reconciled as not-applied by another coordinator, but {target} now holds its commit {new}; the promotion is recorded ambiguous; inspect and resolve it with starlings recover --resolve", result)
             raise Failure("stale", "lease-lost", f"promotion {promotion_id} was already reconciled as {final} by another coordinator; this worker did not finalize it", result)
         result.update({"state": "landed", "landed": {"commit": new, "tree": candidate["tree"], "parents": candidate["parents"]}, "promotion": record.to_dict(), "repeated": False})
         if gate == "staging":
