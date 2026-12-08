@@ -261,7 +261,34 @@ class AuthorityService:
             return "uid-0"
         return entry["authority"]
 
+    @staticmethod
+    def _composed_authorities(method, request=None):
+        """Role authorities a composed operation needs beyond its own row.
+
+        ``release.execute`` with ``releaseMode: "publish"`` reaches the
+        coordinator-gated ``authority.publish`` phase, so the caller must also
+        hold ``coordinator``. The window-bound initial sync is a documented
+        staging exception and adds no requirement here.
+        """
+        if (method == "release.execute" and isinstance(request, Request)
+                and type(request.arguments) is dict
+                and request.arguments.get("releaseMode") == "publish"):
+            return ("coordinator",)
+        return ()
+
+    def _missing_composed_authority(self, method, request=None):
+        for authority in self._composed_authorities(method, request):
+            if authority not in self.authority_context.roles:
+                return authority
+        return None
+
     def _authorize(self, method, request=None):
+        decision, denial = self._authorize_row(method, request)
+        if denial is None and self._missing_composed_authority(method, request) is not None:
+            return None, ServiceError.create("policy_denied")
+        return decision, denial
+
+    def _authorize_row(self, method, request=None):
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None, ServiceError.create("unsupported")
@@ -284,8 +311,12 @@ class AuthorityService:
         entry = _AUTHORITY_MATRIX.get(method)
         if entry is None:
             return None
-        decision, denial = self._authorize(method, request)
+        decision, denial = self._authorize_row(method, request)
         authority = self._required_authority(method, request)
+        composed = self._missing_composed_authority(method, request) if denial is None else None
+        if composed is not None:
+            # Report the composed role the caller lacks, not the satisfied row.
+            authority, decision, denial = composed, None, ServiceError.create("policy_denied")
         if decision == "not_enforced_cooperative":
             result = decision
         elif denial is not None:

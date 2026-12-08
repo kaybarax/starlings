@@ -310,7 +310,7 @@
     {
       "method": "release.execute",
       "authority": "staging",
-      "rationale": "The composed release operation invokes the shared staged-candidate, check, promotion and optional mirror-publication services; the wrapper adds no authority rules.",
+      "rationale": "The composed release operation invokes the shared staged-candidate, check, promotion and optional mirror-publication services; it adds no domain rules. Its publish phase composes authority.publish and therefore also requires coordinator.",
       "requestSchema": "release_execute",
       "traceArguments": {
         "ownerLabel": "Optional bounded CLI trace label; the durable operation ID remains the target lease owner and authenticated principal is fixed by the AuthorityContext."
@@ -321,7 +321,18 @@
           "scope": "single-operation",
           "audited": true,
           "modeRule": "An allow-unprotected request requires uid-0 in enforced mode; cooperative compatibility records the local-owner result as not_enforced_cooperative."
+        },
+        "releaseMode=publish": {
+          "authority": "coordinator",
+          "composition": "in_addition_to_row_authority",
+          "composedMethod": "authority.publish",
+          "checked": "before_acceptance",
+          "audited": true,
+          "rationale": "Non-weakening tightening under plan rule 7: the composed publish phase needs the same coordinator authority as standalone authority.publish, checked from the request before the release window opens. The default role set (coordinator, policy_role, staging) is unaffected."
         }
+      },
+      "composedExceptions": {
+        "authority.sync": "Deliberate exception: the initial sync a release performs runs inside its release window, under the window's write permit and the accepted release fence, and adds no authority beyond the release itself, so staging alone may run it. Standalone authority.sync still requires coordinator."
       }
     },
     {

@@ -188,7 +188,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id="trunk-composition-service-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         service = AuthorityService(ctx, authority_context, local)
         expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
@@ -236,7 +236,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id="trunk-composition-stale-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         service = AuthorityService(ctx, authority_context, local)
         expected = service.call(Request("authority.fence.get", {"trunkBatch": "trunk-batch"}))
@@ -345,7 +345,7 @@ class TrunkReleaseCompositionTests(unittest.TestCase):
         })
         authority_context = AuthorityContext(
             mode, principal_id=f"{generation}-principal",
-            roles=frozenset({"staging", "policy_role"}), local_state_owner=True,
+            roles=frozenset({"staging", "policy_role", "coordinator"}), local_state_owner=True,
         )
         return AuthorityService(ctx, authority_context, local)
 

@@ -12,7 +12,7 @@ from starlings import audit, service_authority, service_release, signer, upstrea
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 
 
-def _authority_context(principal="release-principal", roles=frozenset({"staging", "policy_role"})):
+def _authority_context(principal="release-principal", roles=frozenset({"staging", "policy_role", "coordinator"})):
     mode = ModeConfiguration.bootstrap({
         "deploymentMode": "cooperative", "modeGeneration": "release-test",
         "modeConfigurationDigest": "sha256:" + "e" * 64,
@@ -192,6 +192,52 @@ class ServiceReleaseFoundationTests(unittest.TestCase):
         self.assertEqual(service.context.store.connection.execute(
             "SELECT count(*) FROM release_windows",
         ).fetchone()[0], 1)
+
+    def _scoped(self, service, roles, principal):
+        return AuthorityService(
+            service.context, _authority_context(principal=principal, roles=frozenset(roles)),
+            service.authority,
+        )
+
+    def test_staging_only_publish_is_refused_before_the_window_opens(self):
+        # MS0-X2 N2 option B: the composed publish phase needs coordinator.
+        mirror, context, service = self.make()
+        staging_only = self._scoped(service, {"staging", "policy_role"}, "staging-only")
+        request = self.request(staging_only, mode="publish", key="release-n2-publish-denied")
+        tables = ("release_windows", "authority_journal", "promotions")
+
+        def counts():
+            return {table: context.store.connection.execute(
+                f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables}
+
+        before = counts()
+        refused = staging_only.submit(request)
+        self.assertFalse(refused.ok)
+        self.assertEqual(refused.error.code, "policy_denied")
+        self.assertEqual(counts(), before)
+        self.assertEqual((before["release_windows"], before["promotions"]), (0, 0))
+        self.assertEqual(mirror.head("main"), request.expected["expectedUpstreamReleaseObjectId"])
+        evaluation = staging_only._audit_evaluation(request.method, request)
+        self.assertEqual((evaluation["requiredAuthority"], evaluation["result"]),
+                         ("coordinator", "denied_role"))
+
+    def test_staging_and_coordinator_publish_succeeds(self):
+        mirror, context, service = self.make()
+        publisher = self._scoped(service, {"staging", "policy_role", "coordinator"}, "publisher")
+        published = publisher.submit(self.request(publisher, mode="publish", key="release-n2-publish-allowed"))
+        self.assertTrue(published.ok, published.error)
+        self.assertEqual(published.data["state"], "published")
+        self.assertEqual(mirror.head("main"), published.data["commit"])
+
+    def test_staging_only_non_publish_release_is_unchanged(self):
+        # The window-bound initial sync stays a deliberate staging exception.
+        mirror, context, service = self.make()
+        staging_only = self._scoped(service, {"staging", "policy_role"}, "staging-only")
+        promoted = staging_only.submit(self.request(staging_only, mode="promote", key="release-n2-promote-staging"))
+        self.assertTrue(promoted.ok, promoted.error)
+        self.assertEqual(mirror.head("main", mirror.authority), promoted.data["commit"])
+        self.assertEqual(context.store.connection.execute(
+            "SELECT count(*) FROM authority_journal WHERE operation='publish'").fetchone()[0], 0)
 
     def test_promote_then_publish_reuses_verified_landing_and_confirms_remote_progress(self):
         mirror, context, service = self.make()

@@ -161,6 +161,24 @@ class PreFreezeContractTests(unittest.TestCase):
                 self.assertIn(milestone, availability)
                 self.assertIn(f"`{method}`", text)
 
+    # N2 (option B): composed publish needs coordinator; the window-bound sync does not.
+
+    def test_release_publish_composes_the_coordinator_authority(self):
+        row = self.rows["release.execute"]
+        self.assertEqual(row["authority"], "staging")
+        rule = row["conditionalAuthorities"]["releaseMode=publish"]
+        self.assertEqual(rule["authority"], "coordinator")
+        self.assertEqual(rule["composition"], "in_addition_to_row_authority")
+        self.assertEqual(rule["composedMethod"], "authority.publish")
+        self.assertEqual(rule["checked"], "before_acceptance")
+        self.assertEqual(self.rows["authority.publish"]["authority"], rule["authority"])
+        exception = row["composedExceptions"]["authority.sync"]
+        self.assertIn("release window", exception)
+        self.assertIn("staging", exception)
+        text = collapse((DOCS / "authority-api.md").read_text(encoding="utf-8"))
+        self.assertIn("`releaseMode: \"publish\"`", text)
+        self.assertNotIn("Still open before the freeze", text)
+
     # T8: the uid-to-role map is root-owned startup configuration under role.grant.
 
     def test_uid_map_change_names_role_grant_and_no_api_mutation(self):
