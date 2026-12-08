@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Per-check `run --json` results (`data.checks[]`, and `runs[].run_checks[]` in the qualification index) carry the optional `failure_class` and `metrics.failure_class`: null unless a named infrastructure failure class (`runner_start_error`, `runner_supervision_error`, or the adapter-claimed `dependency_unavailable` under `[retry]`) applies.
+
+### Changed
+
+- First use on a fresh state root now needs the operator startup record `starlings-service.json` in the private state directory and then `starlings signer init`, before `starlings release` or `policy trust`; Starlings no longer creates that state implicitly. The refusals name the record, `docs/local-service-bootstrap.md` and `starlings signer init`. State created by an earlier 0.2.0 install keeps working without a record. See "Plug it into a project" in the README and `docs/compatibility.md`.
+- `approve --by` keeps its 0.2 counting in cooperative mode: for a CI gate under a schema-1 policy, distinct labels count toward the gate's `approvals`, so `approvals = 2` is met by two differently labelled approvals. They are recorded as `legacy-label` approvals with `identity_kind` and `enforcement: "not_enforced_cooperative"` in the result and in the audit record, and are never identity proof. Approval-only plans, managed trunk plans, schema-2 policies and enforced mode record and count only trusted principals; label approvals recorded in cooperative mode do not count once the authority runs in enforced mode. A label equal to the authenticated principal's name is refused.
+
 ## 0.2.0 (unreleased)
 
 Starlings can now be plugged into a project with a `starlings.toml` and one check command, with no project-side driver code.
@@ -15,12 +26,8 @@ Starlings can now be plugged into a project with a `starlings.toml` and one chec
 - `requires_starlings = ">=x.y"` in the policy.
 - Default state directory `~/.local/state/starlings/projects/<project>` and default mirror authority `authority.git` inside it.
 
-- Per-check `run --json` results (`data.checks[]`, and `runs[].run_checks[]` in the qualification index) carry the optional `failure_class` and `metrics.failure_class`: null unless a named infrastructure failure class (`runner_start_error`, `runner_supervision_error`, or the adapter-claimed `dependency_unavailable` under `[retry]`) applies.
-
 ### Changed
 
-- First use on a fresh state root now needs the operator startup record `starlings-service.json` in the private state directory and then `starlings signer init`, before `starlings release` or `policy trust`; Starlings no longer creates that state implicitly. The refusals name the record, `docs/local-service-bootstrap.md` and `starlings signer init`. State created by an earlier 0.2.0 install keeps working without a record. See "Plug it into a project" in the README and `docs/compatibility.md`.
-- `approve --by` keeps its 0.2 counting in cooperative mode: for a CI gate under a schema-1 policy, distinct labels count toward the gate's `approvals`, so `approvals = 2` is met by two differently labelled approvals. They are recorded as `legacy-label` approvals with `identity_kind` and `enforcement: "not_enforced_cooperative"` in the result and in the audit record, and are never identity proof. Approval-only plans, managed trunk plans, schema-2 policies and enforced mode record and count only trusted principals.
 - The `STARLINGS_COMMIT_NAME` and `STARLINGS_COMMIT_EMAIL` environment variables, which existed only on an unreleased branch, are replaced by `[identity]`.
 - `batch prepare` accepts the policy bytes from the caller, so `starlings release` uses the policy at the staging head rather than the working directory.
 

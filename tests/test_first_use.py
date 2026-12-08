@@ -33,19 +33,28 @@ def readme_section(text, heading):
 
 
 def first_use_steps(section):
-    """Return the ordered startup-record and `starlings` steps of the setup block."""
+    """Return the README setup block as ordered shell chunks and `starlings` steps.
+
+    Consecutive non-`starlings` lines (mkdir/chmod, the `cat >` heredoc that
+    writes the startup record, `chmod 600`) form one shell chunk that the test
+    executes verbatim, with placeholders filled, so every setup line matters.
+    """
     blocks = [block for block in SH_BLOCK.findall(section) if "starlings-service.json" in block]
     if len(blocks) != 1:
         raise AssertionError("expected exactly one README setup block that writes starlings-service.json")
-    steps = []
+    steps, chunk = [], []
     for raw in blocks[0].splitlines():
         line = raw.strip()
-        if line.startswith("{"):
-            steps.append(("record", line))
-            continue
-        tokens = shlex.split(line, comments=True) if line and not line.startswith("#") else []
+        tokens = shlex.split(line, comments=True) if line and not line.startswith(("#", "{")) else []
         if tokens and tokens[0] == "starlings":
+            if chunk:
+                steps.append(("shell", "\n".join(chunk) + "\n"))
+                chunk = []
             steps.append(("cli", tokens[1:]))
+        elif line:
+            chunk.append(raw)
+    if chunk:
+        steps.append(("shell", "\n".join(chunk) + "\n"))
     return steps
 
 
@@ -112,14 +121,15 @@ class _PublicCLICase(unittest.TestCase):
         values = {key: value for key, value in values.items() if key != "<state>"}
         outcomes = []
         for kind, payload in steps:
-            if kind == "record":
-                # README: mkdir -p <state-dir> && chmod 700, then write the record mode 0600.
-                state.mkdir(parents=True, exist_ok=True)
-                state.chmod(0o700)
-                record = state / "starlings-service.json"
-                record.write_text(substitute(payload, values) + "\n", encoding="utf-8")
-                record.chmod(0o600)
-                json.loads(record.read_text(encoding="utf-8"))
+            if kind == "shell":
+                # Run the README's own setup lines under an ordinary umask, so a
+                # missing `chmod 700` or `chmod 600` leaves unsafe modes behind.
+                proc = subprocess.run(
+                    ["/bin/bash", "-c", "set -e\numask 022\n" + substitute(payload, values)],
+                    cwd=project, env=env or self.env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"README setup lines failed: {proc.stderr}")
+                outcomes.append(("shell", proc.returncode, None))
                 continue
             argv = [substitute(token, values) for token in payload]
             code, envelope = self.starlings(argv, project, env)
@@ -127,14 +137,31 @@ class _PublicCLICase(unittest.TestCase):
             want = expected.get(key, 0)
             self.assertEqual(code, want, f"README step `starlings {' '.join(payload)}` exited {code}: {envelope}")
             outcomes.append((key, code, envelope))
+        record = state / "starlings-service.json"
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700, "README must leave the state directory mode 0700")
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600, "README must leave the startup record mode 0600")
+        json.loads(record.read_text(encoding="utf-8"))
         return outcomes
+
+    def assert_setup_lines(self, steps, state_placeholder):
+        """The README writes the record with its modes before the first command."""
+        self.assertEqual(steps[0][0], "shell", "the startup record must be written before any command")
+        setup = steps[0][1]
+        expected = [
+            f"mkdir -p {state_placeholder}", f"chmod 700 {state_placeholder}",
+            f"cat > {state_placeholder}/starlings-service.json", '"deploymentMode":"cooperative"',
+            f"chmod 600 {state_placeholder}/starlings-service.json",
+        ]
+        positions = [setup.find(item) for item in expected]
+        self.assertNotIn(-1, positions, f"README setup lines are missing one of {expected}")
+        self.assertEqual(positions, sorted(positions), "README setup lines are out of order")
 
 
 class FirstUseTests(_PublicCLICase):
     def test_plug_it_into_a_project_order_on_fresh_default_state(self):
         steps = first_use_steps(readme_section(README.read_text(encoding="utf-8"), "Plug it into a project"))
         commands = [" ".join(argv[:2]) for kind, argv in steps if kind == "cli"]
-        self.assertEqual(steps[0][0], "record", "the startup record must be written before any command")
+        self.assert_setup_lines(steps, "<state-dir>")
         self.assertIn("signer init", commands)
         self.assertIn("release --publish", commands)
 
@@ -171,6 +198,7 @@ class FirstUseTests(_PublicCLICase):
         usage = readme_section(README.read_text(encoding="utf-8"), "Usage")
         steps = first_use_steps(usage)
         commands = [" ".join(argv[:2]) for kind, argv in steps if kind == "cli"]
+        self.assert_setup_lines(steps, "<private-state-dir>")
         self.assertLess(commands.index("signer init"), commands.index("policy trust"))
 
         project = self.example_project()
@@ -215,6 +243,16 @@ class FirstUseRefusalTests(_PublicCLICase):
                 self.assertNotIn(str(self.root), message)
 
         state.mkdir(mode=0o700)
+        for argv, code_name in ((release, "invalid"), (trust, "service_configuration")):
+            with self.subTest(step="empty state directory", command=argv[0]):
+                code, envelope = self.starlings(argv, project, env)
+                self.assertEqual((code, envelope["error"]["code"]), (2, code_name))
+                message = envelope["error"]["message"]
+                self.assertIn("has no operator startup record starlings-service.json", message)
+                self.assertIn("docs/local-service-bootstrap.md", message)
+                self.assertIn("starlings signer init", message)
+                self.assertNotIn(str(self.root), message)
+
         record = state / "starlings-service.json"
         record.write_text(json.dumps({
             "authority": str(authority), "cooperativeRoles": ["coordinator", "policy_role", "staging"],
@@ -239,6 +277,18 @@ class FirstUseRefusalTests(_PublicCLICase):
             message = envelope["error"]["message"]
             self.assertIn("starlings-service.json", message)
             self.assertIn("docs/local-service-bootstrap.md", message)
+
+        record.write_text(json.dumps({
+            "authority": str(authority), "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+            "deploymentMode": "cooperative", "modeGeneration": "first-use-v1", "schema": 2,
+        }), encoding="utf-8")
+        record.chmod(0o644)
+        with self.subTest(step="unsafe record mode"):
+            code, envelope = self.starlings(trust, project, env)
+            self.assertEqual((code, envelope["error"]["code"]), (2, "service_configuration"))
+            message = envelope["error"]["message"]
+            self.assertIn("create or fix the operator startup record starlings-service.json", message)
+            self.assertIn("mode 0600", message)
 
 
 if __name__ == "__main__":

@@ -43,9 +43,14 @@ class BootstrapError(ValueError):
 
 # Refusals name the missing first-use step without echoing private paths.
 _SETUP_HINT = (
-    "create the operator startup record starlings-service.json (mode 0600) in the "
-    "private state directory (mode 0700) as described in docs/local-service-bootstrap.md, "
-    "then run `starlings signer init`"
+    "create or fix the operator startup record starlings-service.json (operator-owned, "
+    "mode 0600, no symlinks) in the private state directory (operator-owned, mode 0700) "
+    "as described in docs/local-service-bootstrap.md, then run `starlings signer init` "
+    "if the state store does not exist yet"
+)
+_MISSING_RECORD = (
+    "local service configuration is required: the state directory has no operator "
+    "startup record starlings-service.json; " + _SETUP_HINT
 )
 _STORE_HINT = (
     "existing private Starlings state is required: run `starlings signer init` to create "
@@ -92,7 +97,8 @@ def _private_state_paths(state_dir):
         _fail()
     database = root / "starlings.db"
     if not _private_file(database):
-        _fail(_STORE_HINT)
+        record = root / CONFIG_NAME
+        _fail(_STORE_HINT if record.exists() or record.is_symlink() else _MISSING_RECORD)
     for name in ("mirrors", "worktrees"):
         item = root / name
         try:
@@ -255,7 +261,7 @@ def _startup_bundle(state_dir, version, ledger, *, allow_missing_authority=False
             ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None,
             roles=frozenset({"policy_role"}),
         )
-    _fail("local service configuration is required for this authority; " + _SETUP_HINT)
+    _fail(_MISSING_RECORD)
 
 
 _AUTHORITY_SCOPED_COMMANDS = frozenset({
