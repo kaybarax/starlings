@@ -106,9 +106,28 @@ def append(store, context, event, *, connection=None, **fields):
     return payload
 
 
+def enforced_store(store):
+    """Whether this state has recorded an operation under an enforced authority."""
+    return store.connection.execute(
+        "SELECT 1 FROM operations WHERE service_mode='enforced' LIMIT 1"
+    ).fetchone() is not None
+
+
+def enforced_context_required():
+    from .batches import Failure
+
+    return Failure(
+        "blocked", "enforced-context-required",
+        "this state is bound to an enforced authority; protected owner work runs only inside its audited enforced service operation",
+    )
+
+
 @contextmanager
 def scope(store, *, method, principal_id="cooperative-state-owner", mode="cooperative", generation="legacy", configuration_digest=None, operation_id=None, correlation_id=None, expected=None):
     """Persist intent before dispatch and outcome before returning to a client."""
+    if mode == "cooperative" and enforced_store(store):
+        # A cooperative owner path must not run against enforced state.
+        raise enforced_context_required()
     from importlib.resources import files
     matrix = json.loads(files("starlings").joinpath("schemas/protected-operations-v1.json").read_text(encoding="utf-8"))
     entry = next((item for item in matrix["operations"] if item["method"] == method), None)
