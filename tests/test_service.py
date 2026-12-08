@@ -304,9 +304,14 @@ class AuthorityServiceTests(unittest.TestCase):
         self.context.store.connection.execute("DELETE FROM leases WHERE resource = ?", (window["_lease"]["resource"],))
         abandoned = coordinator.call(Request("recovery.reconcile", arguments, expected))
         self.assertTrue(abandoned.ok, abandoned.error)
+        # The abandoned operation never froze inputs, journalled nothing and
+        # recorded no ref write, and both protected refs are unchanged: the
+        # durable state proves nothing was applied, so the window closes.
         self.assertEqual((abandoned.data["state"], abandoned.data["outcome"], abandoned.data["version"]),
-                         ("ambiguous", "ambiguous", 2))
-        self.assertIsNotNone(release_windows.active(self.context.store, authority, target))
+                         ("closed", "reconciled", 2))
+        self.assertEqual(abandoned.data["evidence"]["resolution"], "not-applied")
+        self.assertFalse(abandoned.data["evidence"]["inputsFrozen"])
+        self.assertIsNone(release_windows.active(self.context.store, authority, target))
 
     def test_immediate_errors_use_owned_versioned_messages_and_remediations(self):
         results = (

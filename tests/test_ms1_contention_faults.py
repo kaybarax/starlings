@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from fixtures import Fixture, git, policy_text
-from starlings import audit, batches, gitops, release as release_flow, release_windows, staging_queue
+from starlings import audit, batches, gitops, promotion, release as release_flow, release_windows, staging_queue
 from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
 from test_release import ReleaseCase
 from test_service_quality import policy_text as quality_policy, service_context as quality_service_context
@@ -288,6 +288,153 @@ class MS132ContentionFaultTests(ReleaseCase):
         self.assertEqual(reconcile_context.store.connection.execute(
             "SELECT state FROM authority_journal WHERE id = ?", (publish["id"],),
         ).fetchone()[0], "intent")
+
+        # A dispatched push is genuinely ambiguous: repeating the request gives
+        # the same answer and the next release stays refused.
+        ambiguous = release_windows.get(reconcile_context.store, window["id"])
+        again = reconcile_client.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window["id"],
+             "requestDigest": request_digest, "inputDigest": input_digest,
+             "evidenceRef": "test:cli-midpublish-repeat"},
+            {"resourceVersion": ambiguous["version"], "expectedRef": target, "expectedObjectId": expected_head},
+        ))
+        self.assertTrue(again.ok, again.error)
+        self.assertEqual((again.data["state"], again.data["outcome"]), ("ambiguous", "ambiguous"))
+
+        # Documented operator procedure (docs/release-runbook.md): complete the
+        # journalled publication so the upstream shows its exact postcondition,
+        # then reconcile. Recovery closes the window only from that observation.
+        with mirror.context() as inspect:
+            journalled = json.loads(inspect.store.connection.execute(
+                "SELECT details FROM authority_journal WHERE id = ?", (publish["id"],),
+            ).fetchone()[0])
+        hook.unlink()
+        git(mirror.authority, "push", "--quiet", "--atomic", str(mirror.upstream), *journalled["refspecs"])
+        if journalled["publish_staging"]:
+            git(mirror.authority, "update-ref", "refs/heads/dev", local_release, upstream_before["dev"])
+        closed = reconcile_client.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window["id"],
+             "requestDigest": request_digest, "inputDigest": input_digest,
+             "evidenceRef": "test:cli-midpublish-operator-completed-push"},
+            {"resourceVersion": ambiguous["version"], "expectedRef": target, "expectedObjectId": expected_head},
+        ))
+        self.assertTrue(closed.ok, closed.error)
+        self.assertEqual((closed.data["state"], closed.data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(closed.data["evidence"]["resolution"], "published")
+        self.assertIsNone(release_windows.active_for_authority(reconcile_context.store, str(mirror.authority)))
+        reconcile_context.close()
+        # The killed process's target leases expire on the same (injected)
+        # clock; the next release is then admitted and finds nothing to do.
+        with mirror.context(clock=lambda: reconcile_after) as next_context:
+            status, admitted = release_flow.release(next_context, None, "publish")
+        self.assertEqual(status, "ok", admitted)
+        self.assertIn(admitted["state"], ("nothing-to-release", "published"))
+        self.assertEqual(mirror.head("main"), local_release)
+
+
+class CheckPhaseSigkillTests(ReleaseCase):
+    def test_cli_sigkill_during_checks_is_reconciled_not_applied_and_next_release_admitted(self):
+        marker = Path(tempfile.mkdtemp()) / "check-started"
+        self.addCleanup(lambda: marker.unlink(missing_ok=True))
+        # The first run blocks (and is killed); a later run passes at once.
+        block = ["python3", "-c",
+                 f"import pathlib, sys, time; p = pathlib.Path({str(marker)!r}); "
+                 "sys.exit(0) if p.exists() else (p.write_text('1'), time.sleep(300))"]
+        mirror = self.make(checks={"unit": block})
+        mirror.commit({"feature.txt": "killed during the check phase\n"})
+        self.ready(mirror)
+        service_record = mirror.state / "starlings-service.json"
+        service_record.write_text(json.dumps({
+            "schema": 2, "authority": str(mirror.authority.resolve()),
+            "deploymentMode": "cooperative", "modeGeneration": "check-phase-sigkill-fixture-v1",
+            "cooperativeRoles": ["coordinator", "policy_role", "staging"],
+        }, sort_keys=True, separators=(",", ":")) + "\n")
+        service_record.chmod(0o600)
+        upstream_before = {branch: mirror.head(branch) for branch in ("main", "dev")}
+        authority_before = {branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")}
+        home = mirror.root / "cli-home"
+        home.mkdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "STARLINGS_"))}
+        env.update({
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "STARLINGS_STATE_DIR": str(mirror.state), "HOME": str(home),
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+        })
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-m", "starlings", "--json", "release", "--publish"],
+            cwd=mirror.project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            wait_for(lambda: marker.exists() or process.poll() is not None)
+            if process.poll() is not None:
+                stdout, stderr = process.communicate(timeout=30)
+                self.fail(f"CLI exited before the check barrier: {process.returncode}; {stdout!r}; {stderr!r}")
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=30)
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate(timeout=30)
+        # The check runner puts checks in their own process group; end it too.
+        subprocess.run(["pkill", "-KILL", "-f", str(marker)], check=False)
+
+        with mirror.context() as inspect:
+            window = release_windows.active_for_authority(inspect.store, str(mirror.authority))
+            self.assertIsNotNone(window)
+            frozen = release_windows.frozen_inputs(inspect.store, window["id"])
+            self.assertEqual(frozen["inputs"]["mode"], "publish")
+            self.assertEqual(inspect.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
+            batch_name = inspect.store.connection.execute(
+                "SELECT batch FROM plans WHERE id = ?", (frozen["inputs"]["plan"]["id"],)).fetchone()["batch"]
+            binding = release_windows._window_binding(inspect.store, window)
+            expiries = [row["expires"] for row in inspect.store.connection.execute(
+                "SELECT expires FROM leases").fetchall()]
+            later = max(expiries) + 1
+        self.assertEqual({branch: mirror.head(branch, mirror.authority) for branch in ("main", "dev")}, authority_before)
+
+        reconcile_context = mirror.context(clock=lambda: later)
+        self.addCleanup(reconcile_context.close)
+        client = InProcessClient(AuthorityService(
+            reconcile_context,
+            AuthorityContext(
+                ModeConfiguration.bootstrap({
+                    "deploymentMode": "cooperative", "modeGeneration": "1",
+                    "modeConfigurationDigest": "sha256:" + "a" * 64,
+                }),
+                principal_id="check-phase-coordinator", roles=frozenset({"coordinator"}),
+            ),
+            mirror.authority,
+        ))
+        reconciled = client.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window["id"],
+             "requestDigest": window["request_digest"], "inputDigest": frozen["digest"],
+             "evidenceRef": "test:cli-check-phase-sigkill"},
+            {"resourceVersion": window["version"], "expectedRef": window["target"],
+             "expectedObjectId": authority_before["main"]},
+        ))
+        self.assertTrue(reconciled.ok, reconciled.error)
+        self.assertEqual((reconciled.data["state"], reconciled.data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(reconciled.data["evidence"]["resolution"], "not-applied")
+        self.assertEqual(set(reconciled.data["evidence"]["observedRefs"]), {"refs/heads/main", "refs/heads/dev"})
+        self.assertEqual(len(binding["protectedTargets"]), 2)
+        reconcile_context.close()
+        self.assertEqual({branch: mirror.head(branch) for branch in ("main", "dev")}, upstream_before)
+
+        # The killed run is recovered as interrupted (never signed), then the
+        # next release is admitted on the same clock and publishes.
+        with mirror.context(clock=lambda: later) as next_context:
+            status, recovered = promotion.recover(next_context, batch_name)
+            self.assertEqual(status, "ok", recovered)
+            status, released = release_flow.release(next_context, None, "publish")
+        self.assertEqual(status, "ok", released)
+        self.assertEqual(released["state"], "published")
 
 
 class MS132ClientProcessFaultTests(ReleaseCase):

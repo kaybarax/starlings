@@ -261,16 +261,22 @@ class TrunkServiceFenceTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((closed["state"], closed["outcome"]), ("closed", "reconciled"))
 
-    def test_public_recovery_keeps_noop_ambiguous_without_durable_gate_event(self):
+    def test_public_recovery_never_claims_noop_landing_without_durable_gate_event(self):
         context, service, window, event = self._interrupted_noop_service(after_proof=False)
         self.assertIsNone(event)
         recovered = self._reconcile_noop_window(context, service, window, "missing-gate-proof")
         self.assertTrue(recovered.ok, recovered.error)
-        self.assertEqual(recovered.data["outcome"], "ambiguous")
+        # Without the gate event the no-op release is never reported as
+        # landed. Nothing was written, so the window closes as not-applied
+        # and a new release must prove the gate again.
+        self.assertEqual(recovered.data["outcome"], "reconciled")
+        self.assertEqual(recovered.data["evidence"]["resolution"], "not-applied")
+        self.assertNotIn("noOp", recovered.data["evidence"])
+        self.assertNotIn("gateProof", recovered.data["evidence"])
         current = context.store.connection.execute(
             "SELECT state,outcome FROM release_windows WHERE id=?", (window["id"],),
         ).fetchone()
-        self.assertEqual((current["state"], current["outcome"]), ("ambiguous", None))
+        self.assertEqual((current["state"], current["outcome"]), ("closed", "reconciled"))
 
     def test_public_recovery_reconciles_approval_only_noop_from_canonical_authorization(self):
         context, service, window, event = self._interrupted_noop_service(
