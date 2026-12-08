@@ -2168,7 +2168,9 @@ class AuthorityService:
         if "legacyLabel" in request.arguments:
             label = request.arguments["legacyLabel"]
             if (request.method != "approval.create" or type(label) is not str or not label.strip()
-                    or len(label) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in label)):
+                    or len(label) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in label)
+                    or label == self.authority_context.principal_id):
+                # A label may not reuse the authenticated principal's name.
                 return _failure("invalid_request")
         if set(request.expected) != {"expectedRef", "expectedHead"}:
             return _failure("invalid_request")

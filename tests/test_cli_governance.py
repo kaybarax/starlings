@@ -563,6 +563,43 @@ class CliGovernanceTests(unittest.TestCase):
         self.assertEqual((approval_denied.exception.status, approval_denied.exception.code),
                          ("blocked", "policy_denied"))
 
+    def test_legacy_label_is_ignored_for_approval_only_plans_and_needs_policy_role(self):
+        fixture, context, client, plan = self._approval_fixture()
+        self.assertEqual(plan["selection"], "approval-only")
+        status, approval = approve(
+            client, plan_id=plan["plan_id"], expires_in=3600, review="review:only", label="alice",
+        )
+        self.assertEqual((status, approval["by"], approval["identity_kind"]),
+                         ("ok", "governance-operator", "trusted-principal"))
+        self.assertNotIn("enforcement", approval)
+        rows = context.store.connection.execute(
+            "SELECT by_identity, identity_kind FROM approvals WHERE plan_id=?", (plan["plan_id"],),
+        ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("governance-operator", "trusted-principal")])
+
+        no_policy_role = InProcessClient(AuthorityService(
+            context, cooperative_context(roles=("staging",), local_state_owner=False), fixture.authority,
+        ))
+        with self.assertRaises(batches.Failure) as denied:
+            approve(no_policy_role, plan_id=plan["plan_id"], expires_in=3600, label="bob")
+        self.assertEqual((denied.exception.status, denied.exception.code), ("blocked", "policy_denied"))
+        self.assertEqual(context.store.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],),
+        ).fetchone()[0], 1)
+
+    def test_legacy_label_equal_to_the_principal_is_refused(self):
+        _, context, client, plan = self._approval_fixture()
+        fence = client.call(Request("approval.create.fence.get", {"resourceId": plan["plan_id"]})).data
+        response = client.submit(Request("approval.create", {
+            "resourceId": plan["plan_id"], "candidateId": fence["candidateId"], "gate": fence["gate"],
+            "expiresIn": 3600, "legacyLabel": "governance-operator",
+        }, {"expectedRef": fence["expectedRef"], "expectedHead": fence["expectedHead"]}, "label-equals-principal"))
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error.code, "invalid_request")
+        self.assertEqual(context.store.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE plan_id=?", (plan["plan_id"],),
+        ).fetchone()[0], 0)
+
     def test_public_policy_stage_approve_and_revoke_commands_use_trusted_factory(self):
         policy = preset("each-lane-release")
         policy["project"] = "fixture-project"

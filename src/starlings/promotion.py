@@ -103,6 +103,38 @@ def legacy_label_counts(deployment_mode, plan_row):
     return not _trunk_is_plan(plan_row)
 
 
+def active_deployment_mode(store):
+    """The service mode bound to the active audit operation, if any.
+
+    Direct owner calls outside a service operation are the cooperative 0.2
+    state-owner path. An enforced service always runs its owners inside an
+    audit operation carrying its mode.
+    """
+    active = audit.current()
+    if active is not None and active[0] is store:
+        return active[1].mode
+    return "cooperative"
+
+
+def gate_approvals(c, plan_row, now, deployment_mode):
+    """Live approvals that count toward a CI gate's ``approvals`` threshold.
+
+    Legacy labels count only where :func:`legacy_label_counts` allows them;
+    otherwise only trusted-principal grants count. Each recorded name counts
+    once, so a label equal to a principal ID cannot count twice.
+    """
+    labels = legacy_label_counts(deployment_mode, plan_row)
+    counted, names = [], set()
+    for row in live_approvals(c, plan_row["id"], now):
+        if not labels and row["identity_kind"] != "trusted-principal":
+            continue
+        if row["by_identity"] in names:
+            continue
+        names.add(row["by_identity"])
+        counted.append(row)
+    return counted
+
+
 def approve(ctx, plan_id, by, expires_in, review=None):
     check_text(by, "--by")
     if review is not None:
@@ -580,10 +612,11 @@ def _trunk_live_approval_rows(connection, plan_row, candidate, required, authors
 
 
 def _trunk_ci_approval_rows(connection, plan_row, required, now):
-    rows = live_approvals(connection, plan_row["id"], now)
+    # Trunk plans never count legacy labels: only trusted-principal grants.
     unique, identities = [], set()
-    for row in rows:
-        if row["candidate_id"] == plan_row["candidate_id"] and row["by_identity"] not in identities:
+    for row in live_approvals(connection, plan_row["id"], now):
+        if (row["identity_kind"] == "trusted-principal" and row["candidate_id"] == plan_row["candidate_id"]
+                and row["by_identity"] not in identities):
             unique.append(row)
             identities.add(row["by_identity"])
     if len(unique) < required:
@@ -1664,7 +1697,8 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
         if status == "stale":
             raise Failure("stale", "stale-receipt", "receipt is stale: " + "; ".join(checked["reasons"]) + "; nothing was written", result)
         required = required_approvals(plan_row)
-        approvals = [row["id"] for row in live_approvals(c, plan_id, ctx.store.clock())]
+        mode = active_deployment_mode(ctx.store)
+        approvals = [row["id"] for row in gate_approvals(c, plan_row, ctx.store.clock(), mode)]
         consumed = consumed_approvals(ctx, Receipt.from_dict(json.loads(receipt["record"])))
         result["approvals"] = {"required": required, "live": approvals, "consumed": [item["id"] for item in consumed]}
         if len(approvals) < required:
@@ -1680,7 +1714,7 @@ def promote(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
             trusted = current_trust(tx, plan_row["authority"])
             if trusted is None or trusted["digest"] != json.loads(plan_row["record"])["policy_digest"]:
                 raise Failure("stale", "stale-receipt", "the plan's policy is no longer trusted; nothing was written", result)
-            approvals = [row["id"] for row in live_approvals(tx, plan_id, ctx.store.clock())]
+            approvals = [row["id"] for row in gate_approvals(tx, plan_row, ctx.store.clock(), mode)]
             result["approvals"]["live"] = approvals
             gone = dead_approvals(tx, plan_id, consumed, ctx.store.clock())
             if gone:
@@ -1796,7 +1830,7 @@ def restore(ctx, plan_id, receipt_id, owner=None, seconds=600, allow_unprotected
         if status != "valid":
             raise Failure("invalid" if status == "invalid" else "failed" if status == "failed" else "stale", f"{status}-receipt" if status != "failed" else "receipt-failed", f"receipt {receipt_id} is {status}: " + "; ".join(checked["reasons"]) + "; nothing was written", result)
         required = required_approvals(plan_row)
-        approvals = [item["id"] for item in live_approvals(c, plan_id, ctx.store.clock())]
+        approvals = [item["id"] for item in gate_approvals(c, plan_row, ctx.store.clock(), active_deployment_mode(ctx.store))]
         if len(approvals) < required:
             raise Failure("blocked", "approval-required", f"the release gate requires {required} live approval(s) for plan {plan_id}; {len(approvals)} found; nothing was written", result)
         reasons, verify, found = sources(c, b, plan_row, candidate)

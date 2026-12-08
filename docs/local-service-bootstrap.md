@@ -101,7 +101,10 @@ and a repeated label is the same approval. The label is audited with an
 identity proof and needs the same `approval.create` role as any approval.
 Elsewhere (enforced mode, approval-only and trunk plans, schema-2 policies)
 the label is ignored and the fixed principal is recorded, so those gates
-still need distinct trusted principals.
+still need distinct trusted principals. Promotion and publication count
+approvals by the same rule, using the mode of the active service operation:
+outside that cooperative case only trusted-principal grants count, and each
+recorded name counts once. A label equal to the principal ID is refused.
 
 ## Shared startup consumer contract
 

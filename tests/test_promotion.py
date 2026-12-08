@@ -858,6 +858,58 @@ class PromotionCLITests(PromotionCase):
         self.assertEqual((code, landed["data"]["state"]), (0, "landed"), landed)
         self.assertEqual(f.head("main"), plan["candidate"]["commit"])
 
+    def test_cooperative_label_approvals_do_not_count_once_mode_is_enforced(self):
+        from starlings import audit
+
+        f = self.make(gated_policy(approvals=2))
+        self.ready(f)
+        self.staged(f)
+        plan, run = self.release(f)
+        pid, rid = plan["plan_id"], run["receipt_id"]
+        with f.context() as ctx:
+            tv.ok(self, promotion.approve(ctx, pid, "alice", 600, "review:alice"))
+            tv.ok(self, promotion.approve(ctx, pid, "bob", 600, "review:bob"))
+            plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (pid,)).fetchone()
+            now = ctx.store.clock()
+            self.assertEqual(len(promotion.gate_approvals(ctx.store.connection, plan_row, now, "cooperative")), 2)
+            self.assertEqual(promotion.gate_approvals(ctx.store.connection, plan_row, now, "enforced"), [])
+            # The same label approvals, counted by an operation running in
+            # enforced mode, no longer meet the gate.
+            with self.assertRaises(batches.Failure) as blocked:
+                with audit.scope(ctx.store, method="promotion.promote", principal_id="enforced-principal",
+                                 mode="enforced", generation="enforced-test",
+                                 configuration_digest="sha256:" + "d" * 64):
+                    self.assertEqual(promotion.active_deployment_mode(ctx.store), "enforced")
+                    promotion.promote(ctx, pid, rid)
+            self.assertEqual((blocked.exception.status, blocked.exception.code), ("blocked", "approval-required"))
+            self.assertEqual(promotion.active_deployment_mode(ctx.store), "cooperative")
+        self.assertNotEqual(f.head("main"), plan["candidate"]["commit"])
+        landed = self.promote(f, pid, rid)
+        self.assertEqual(landed["state"], "landed")
+
+    def test_a_name_counts_once_across_label_and_principal_approvals(self):
+        f = self.make(gated_policy(approvals=2))
+        self.ready(f)
+        self.staged(f)
+        plan, run = self.release(f)
+        pid, rid = plan["plan_id"], run["receipt_id"]
+        with f.context() as ctx:
+            tv.ok(self, promotion.approve(ctx, pid, "carol", 600, "review:label"))
+            now = ctx.store.clock()
+            grant = Approval(pid, plan["candidate"]["id"], "carol", "review:principal", now, now + 600)
+            with ctx.store.transaction() as tx:
+                tx.execute(
+                    "INSERT INTO approvals(id,plan_id,candidate_id,by_identity,review,granted_at,expires_at,revoked_at,record,identity_kind) "
+                    "VALUES (?,?,?,?,?,?,?,NULL,?,'trusted-principal')",
+                    (grant.id, pid, plan["candidate"]["id"], "carol", "review:principal", now, now + 600,
+                     json.dumps(grant.to_dict(), sort_keys=True)),
+                )
+            plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id=?", (pid,)).fetchone()
+            counted = promotion.gate_approvals(ctx.store.connection, plan_row, ctx.store.clock(), "cooperative")
+            self.assertEqual([row["by_identity"] for row in counted], ["carol"])
+        blocked = self.promote(f, pid, rid, "blocked")
+        self.assertEqual(blocked.code, "approval-required")
+
     def test_legacy_labels_never_count_in_enforced_mode_or_for_approval_only_plans(self):
         from dataclasses import replace
         from starlings.service import AuthorityContext, AuthorityService, InProcessClient, ModeConfiguration, Request
