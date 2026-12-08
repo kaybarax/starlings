@@ -54,6 +54,13 @@ built-in demo and qualification drivers write their explicit cooperative
 records only inside fresh tool-owned state; they refuse to adopt existing
 state or replace an existing startup record.
 
+First use on a fresh state root is therefore: create the state directory and
+this record, run `starlings signer init` to create the state store, then run
+`release` or `policy trust`. Starlings creates neither the record nor roles on
+a fresh root. A missing or invalid record refuses with a message that names
+`starlings-service.json`, this document and `starlings signer init`; a missing
+store refuses with a message that names `starlings signer init`.
+
 This in-process entry point supports only `cooperative`. An explicit
 `enforced` record fails closed because this build has no authenticated local
 service connector. It never falls back to cooperative mode. Future socket
@@ -84,6 +91,20 @@ migration rule, not an implemented public `role.grant` endpoint; durable
 multi-principal minting remains later milestone work.
 
 CLI `--by` and `--owner` values are not used to create authority or identity.
+The `approve --by` value is forwarded as `approval.create` `legacyLabel`. In
+cooperative mode, for a CI-gate plan under a schema-1 policy outside a managed
+trunk, the service records it as a `legacy-label` approval that counts toward
+the gate's `approvals` threshold as in 0.2: distinct labels count separately
+and a repeated label is the same approval. The label is audited with an
+`approval.create.legacy-label` evaluation whose result is
+`not_enforced_cooperative` and which stores only a label digest; it is never
+identity proof and needs the same `approval.create` role as any approval.
+Elsewhere (enforced mode, approval-only and trunk plans, schema-2 policies)
+the label is ignored and the fixed principal is recorded, so those gates
+still need distinct trusted principals. Promotion and publication count
+approvals by the same rule, using the mode of the active service operation:
+outside that cooperative case only trusted-principal grants count, and each
+recorded name counts once. A label equal to the principal ID is refused.
 
 ## Shared startup consumer contract
 

@@ -48,12 +48,23 @@ of pathless enforced-mode CLI parity.
   never acts as principal, authority, or lease token. Audit events reference
   the operation ID and request digest; the literal label stays in the durable
   accepted request and result rather than being duplicated in audit events.
-- `approval.create` always records the authenticated service principal. The
-  CLI's legacy `--by` label cannot assert identity. For configured task,
-  staging, or release CI gates, the owner accepts a trusted-principal grant
-  only when the accepted `approval.create` evaluation authorizes that principal.
-  Approval-only plans retain their author-independence rule. A release-window
-  permit is separately required when a composed release needs it.
+- `approval.create` records the authenticated service principal, except for
+  one restored 0.2 compatibility case. The CLI forwards its legacy `--by`
+  label as the optional `legacyLabel` argument, which can never assert
+  identity. In cooperative mode, for a CI-gate plan under a schema-1 policy
+  outside a managed trunk, the service passes the label to the retained 0.2
+  owner `promotion.approve`, which records an `identity_kind='legacy-label'`
+  approval; distinct labels count toward the gate's `approvals` threshold as
+  they did in 0.2. Before that write the service appends an audit
+  `dispatch-intent` with an `approval.create.legacy-label` evaluation whose
+  result is `not_enforced_cooperative` and which carries only a label digest.
+  The `approval.create` role check is unchanged. In every other case (enforced
+  mode, approval-only plans, trunk plans, schema-2 policies) the label is
+  ignored: for configured task, staging, or release CI gates, the owner accepts
+  a trusted-principal grant only when the accepted `approval.create`
+  evaluation authorizes that principal, and approval-only plans retain their
+  author-independence rule. A release-window permit is separately required
+  when a composed release needs it.
 - `approval.revoke` forwards `owner` and `leaseSeconds` to the existing revoke
   owner. `authority.sync/publish/discard` already forward those arguments; their
   bounded regular summaries remain pathless while the full cooperative result

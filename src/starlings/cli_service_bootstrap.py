@@ -41,7 +41,24 @@ class BootstrapError(ValueError):
     """Safe local-service startup failure."""
 
 
-def _fail(message="local service configuration is required or invalid"):
+# Refusals name the missing first-use step without echoing private paths.
+_SETUP_HINT = (
+    "create or fix the operator startup record starlings-service.json (operator-owned, "
+    "mode 0600, no symlinks) in the private state directory (operator-owned, mode 0700) "
+    "as described in docs/local-service-bootstrap.md, then run `starlings signer init` "
+    "if the state store does not exist yet"
+)
+_MISSING_RECORD = (
+    "local service configuration is required: the state directory has no operator "
+    "startup record starlings-service.json; " + _SETUP_HINT
+)
+_STORE_HINT = (
+    "existing private Starlings state is required: run `starlings signer init` to create "
+    "the state store in the state directory (see docs/local-service-bootstrap.md), then retry"
+)
+
+
+def _fail(message="local service configuration is required or invalid; " + _SETUP_HINT):
     raise BootstrapError(message)
 
 
@@ -80,13 +97,14 @@ def _private_state_paths(state_dir):
         _fail()
     database = root / "starlings.db"
     if not _private_file(database):
-        _fail("existing private Starlings state is required; run the documented setup first")
+        record = root / CONFIG_NAME
+        _fail(_STORE_HINT if record.exists() or record.is_symlink() else _MISSING_RECORD)
     for name in ("mirrors", "worktrees"):
         item = root / name
         try:
             child = item.lstat()
         except OSError:
-            _fail("existing private Starlings state is required; run the documented setup first")
+            _fail(_STORE_HINT)
         if (not stat.S_ISDIR(child.st_mode) or stat.S_ISLNK(child.st_mode)
                 or child.st_uid != os.geteuid() or stat.S_IMODE(child.st_mode) & 0o077):
             _fail()
@@ -243,7 +261,7 @@ def _startup_bundle(state_dir, version, ledger, *, allow_missing_authority=False
             ModeConfiguration.bootstrap(None, existing_legacy_schema1=True), None,
             roles=frozenset({"policy_role"}),
         )
-    _fail("local service configuration is required for this authority")
+    _fail(_MISSING_RECORD)
 
 
 _AUTHORITY_SCOPED_COMMANDS = frozenset({

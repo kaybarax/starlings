@@ -16,7 +16,9 @@ Cooperative mode is the local 0.2-style model. Starlings runs as the invoking us
 
 An open release window serializes Starlings-owned integration commands through the shared state lease/admission path. This does not prevent another same-user process from writing Git refs directly or changing the provider; mirror-mode external movement is detected and parked at sync when provenance is enrolled.
 
-**Do not claim:** separation of agents from credentials or state; resistance to a same-user malicious process; enforced reviewer independence; protection of the signing key from candidate checks; or provider-side prevention. Treat cooperative mode as weaker than enforced mode.
+As in 0.2, a schema-1 CI gate's `approvals` count can be met in cooperative mode by distinct `approve --by` labels. A label is a caller-supplied name, stored as a `legacy-label` approval and audited `not_enforced_cooperative`; `approvals = N` then shows that N differently labelled approvals were recorded, not that N distinct people or principals approved. Approval-only plans, managed trunk plans, schema-2 policies and enforced mode count only trusted principals; label approvals recorded in cooperative mode do not count once the authority runs in enforced mode.
+
+**Do not claim:** separation of agents from credentials or state; resistance to a same-user malicious process; enforced reviewer independence or distinct approvers behind cooperative approval labels; protection of the signing key from candidate checks; or provider-side prevention. Treat cooperative mode as weaker than enforced mode.
 
 ## Enforced mode on one Mac
 

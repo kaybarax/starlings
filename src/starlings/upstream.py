@@ -233,10 +233,10 @@ def landed_release(ctx, authority, policy, commit, release_head, staging_head):
         status, checked = assess(ctx, row["receipt_id"])
         if checked.get("outcome") != "passed":
             continue
-        from .promotion import live_approvals, required_approvals
+        from .promotion import active_deployment_mode, gate_approvals, required_approvals
         plan_row = ctx.store.connection.execute("SELECT * FROM plans WHERE id = ?", (row["plan_id"],)).fetchone()
         required = required_approvals(plan_row)
-        live = live_approvals(ctx.store.connection, row["plan_id"], ctx.store.clock())
+        live = gate_approvals(ctx.store.connection, plan_row, ctx.store.clock(), active_deployment_mode(ctx.store))
         if len(live) < required:
             # Do not classify a no-longer-authorized promotion as publishable.
             # Returning None lets sync report it as ahead and lets discard set

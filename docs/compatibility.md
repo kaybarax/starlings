@@ -6,6 +6,10 @@ This statement describes how the planned API, policy and managed-lane work relat
 
 An existing schema-1 policy retains its required `authority.mode`: mirror policies keep the existing 0.2 mirror workflow, and local-bare policies remain local-bare. Upgrading Starlings alone does not enable managed lanes, change branch publication, or alter staging and release semantics. Managed-lane behavior is an explicit, versioned opt-in. A policy migration preserves the original authority mode, upstream, branch names, checks, limits, approvals, and opaque binding values.
 
+**Versioned compatibility change: first use on a fresh state root.** In 0.2.0, the first `starlings release` or `policy trust` on an absent state root created the private state implicitly. The current source keeps the reviewed local-service setup design instead: a fresh state root receives no implicit startup configuration or cooperative roles (see the local cooperative startup row in [versioning.md](versioning.md#versioned-surfaces)). Before first use the operator writes the startup record `starlings-service.json` (startup-record schema 1 or 2, described in [local-service-bootstrap.md](local-service-bootstrap.md#operator-startup-record)) in a mode-0700 state directory and then runs `starlings signer init`, which creates the state store. Until both exist, `release` and `policy trust` exit 2 with their existing error codes (`invalid` and `service_configuration`), and the message names the startup record, that document and `starlings signer init`. The new first-use order is shown in the README and in [operations.md](operations.md#one-command-release). This applies to every new mirror or local-bare project, including one with a schema-1 policy. Existing 0.2.0 state (store schema 6 or its exact documented migration prefix) is unaffected: its first mutation uses the one-time legacy bridge and needs no record.
+
+Gate `approvals` keep their 0.2 meaning for schema-1 CI gates in cooperative mode: distinct `approve --by` labels count toward the threshold, and a repeated label is the same approval. The labels are recorded as `legacy-label` approvals and audited `not_enforced_cooperative`; they are not identity proof (see [operations.md](operations.md#approvals-promotion-and-recovery)). Approval-only plans, managed trunk plans, schema-2 policies and enforced mode count only distinct trusted principals. The service API carries the label as the additive optional `approval.create` argument `legacyLabel`.
+
 Schema-1 opaque port bindings remain usable where their existing contract is accepted. Because Starlings cannot compare a structured base and head plan for an opaque binding, weakening detection is reported as unsupported. Unsupported is not equivalent to passed and does not manufacture a `test-weakening` result. The operator may retain the old behavior or provide a supported explicit binding through ordinary policy review. Changing the binding or its protected contract remains a protected policy change.
 
 Schema 2 introduces the `[port]` binding and managed-lane mode keys. The exact key names and validation are defined by the policy schema shipped with the implementation. Unknown schema versions, malformed values, a missing required authority mode, or a managed-lane key under an incompatible schema fail closed with an actionable diagnostic. No mode is inferred from a branch name or remote configuration.
@@ -41,6 +45,18 @@ envelope and its existing result fields, but this comparison does not establish
 that every external consumer accepts unknown `data` keys. Removing a field,
 changing its type or meaning, or making an optional field required changes the
 output contract and requires versioning.
+
+Per-check run results likewise carry the optional key `failure_class`: each
+`starlings run --json` `data.checks[]` entry has `failure_class` and
+`metrics.failure_class`, and the qualification index embeds the same entries
+as `runs[].run_checks[]`. The value is null unless a named infrastructure
+failure class of the MS1-28 retry classification applies:
+`runner_start_error` or `runner_supervision_error` (observed by Starlings) or
+`dependency_unavailable` (claimed by a project adapter under an explicit
+`[retry]` policy, see [check-adapter.md](check-adapter.md#explicit-retry-extension)).
+It is present, and null for ordinary passed or failed checks, even without
+`[retry]`. The published 0.2.0 run result does not contain it; it is an
+optional addition under the same rules as the release metadata above.
 
 ## Compatibility guarantees and limits
 

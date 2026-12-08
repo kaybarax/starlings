@@ -2159,12 +2159,19 @@ class AuthorityService:
             return _failure("invalid_request")
         if require_key and request.idempotency_key is None:
             return _failure("invalid_request", f"{request.method} requires an idempotency key")
-        allowed = {"resourceId", "candidateId", "gate", "reviewRef", "expiresIn", "reason", "owner", "leaseSeconds"}
+        allowed = {"resourceId", "candidateId", "gate", "reviewRef", "expiresIn", "reason", "owner", "leaseSeconds", "legacyLabel"}
         required = {"resourceId", "candidateId", "gate"}
         if set(request.arguments) - allowed or not required.issubset(request.arguments):
             return _failure("invalid_request")
         if request.method == "approval.create" and {"owner", "leaseSeconds"}.intersection(request.arguments):
             return _failure("invalid_request")
+        if "legacyLabel" in request.arguments:
+            label = request.arguments["legacyLabel"]
+            if (request.method != "approval.create" or type(label) is not str or not label.strip()
+                    or len(label) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in label)
+                    or label == self.authority_context.principal_id):
+                # A label may not reuse the authenticated principal's name.
+                return _failure("invalid_request")
         if set(request.expected) != {"expectedRef", "expectedHead"}:
             return _failure("invalid_request")
         args, expected = request.arguments, request.expected
@@ -2230,6 +2237,42 @@ class AuthorityService:
                     return _failure("stale_candidate")
         return None
 
+    def _legacy_label_counts(self, args):
+        """Route a CLI `--by` label to the 0.2 label owner only where it may count.
+
+        Elsewhere (enforced mode, approval-only and trunk plans, schema-2
+        policies) the label is ignored and the authenticated principal is
+        recorded exactly as without it.
+        """
+        if "legacyLabel" not in args:
+            return False
+        plan_row = self.context.store.connection.execute(
+            "SELECT * FROM plans WHERE id=?", (args["resourceId"],),
+        ).fetchone()
+        return plan_row is not None and promotion.legacy_label_counts(
+            self.authority_context.mode.deployment_mode, plan_row,
+        )
+
+    def _audit_legacy_label(self, operation, plan_id, label):
+        """Record that a caller-supplied label, not an identity, will count."""
+        mode = self.authority_context.mode
+        audit.append(
+            self.context.store, operation, "dispatch-intent",
+            expected={
+                "planId": plan_id, "approvalIdentityKind": "legacy-label",
+                "labelDigest": "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest(),
+            },
+            authority_evaluations=(*operation.authority_evaluations, {
+                "rule": "approval.create.legacy-label",
+                "mode": mode.deployment_mode,
+                "requiredAuthority": "trusted-principal",
+                "result": "not_enforced_cooperative",
+                "identitySource": "legacy-label",
+                "modeGeneration": mode.generation,
+                "modeConfigurationDigest": mode.digest,
+            }),
+        )
+
     def _approval(self, request, authority_result):
         validation = self._validate_approval_request(request)
         if validation is not None:
@@ -2251,7 +2294,14 @@ class AuthorityService:
         if type(plan_id) is not str:
             return _failure("stale_candidate")
         try:
-            if request.method == "approval.create":
+            if request.method == "approval.create" and self._legacy_label_counts(args):
+                self._audit_legacy_label(operation, plan_id, args["legacyLabel"])
+                status, result = promotion.approve(
+                    self.context, args["resourceId"], args["legacyLabel"],
+                    args.get("expiresIn", 86400), args.get("reviewRef"),
+                )
+                result = {**result, "identity_kind": "legacy-label", "enforcement": "not_enforced_cooperative"}
+            elif request.method == "approval.create":
                 status, result = promotion.approve_principal(
                     self.context, args["resourceId"], self.authority_context.principal_id,
                     args.get("expiresIn", 86400), args.get("reviewRef"), owner=operation.operation_id,

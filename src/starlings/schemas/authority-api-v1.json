@@ -5238,6 +5238,12 @@
         "reason": {
           "type": "string",
           "minLength": 1
+        },
+        "legacyLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional approval.create compatibility label (CLI approve --by). Only in cooperative mode, for a CI-gate plan under a schema-1 policy outside a managed trunk, it is recorded as a legacy-label approval that counts toward the gate as in 0.2 and is audited not_enforced_cooperative; it is never identity proof. Otherwise it is ignored and the authenticated principal is recorded. approval.revoke rejects it."
         }
       }
     },

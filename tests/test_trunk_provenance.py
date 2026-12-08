@@ -176,7 +176,7 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
                 )
         return ctx, repository, window, inputs, output, plan_row, candidate, auth, promoted
 
-    def _create_ci_landed(self, *, duplicate_principal=False):
+    def _create_ci_landed(self, *, duplicate_principal=False, legacy_label=False):
         policy = parse(self.mirror.policy)
         policy["authority"] = {"mode": "local-bare"}
         policy["gates"]["release"]["approvals"] = 2
@@ -221,7 +221,9 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
                 request = Request(
                     "approval.create",
                     {"resourceId": plan_id, "candidateId": candidate_value["id"],
-                     "gate": "release", "reviewRef": review, "expiresIn": 86400},
+                     "gate": "release", "reviewRef": review, "expiresIn": 86400,
+                     # A trunk plan ignores a legacy label: the principal is recorded.
+                     **({"legacyLabel": "label-for-" + principal.replace(":", "-")} if legacy_label else {})},
                     {"expectedRef": candidate_value["target"], "expectedHead": candidate_value["commit"]},
                     key,
                 )
@@ -544,6 +546,19 @@ class TrunkHistoricalProvenanceTests(unittest.TestCase):
             "SELECT receipt_id FROM promotions WHERE id='promotion-ci-fixture-1'",
         ).fetchone()[0], target=candidate["target"], historical=True)
         self.assertEqual((status, check["outcome"]), ("evidence-valid", "passed"))
+        result = provenance.verify_landed_release_edge(
+            ctx, repository, str(self.mirror.upstream), candidate["target"], candidate["base"], candidate["commit"],
+        )
+        self.assertEqual(result[0], candidate["target"])
+
+    def test_ci_trunk_plan_ignores_legacy_labels_and_records_trusted_principals(self):
+        ctx, repository, candidate = self._create_ci_landed(legacy_label=True)
+        rows = ctx.store.connection.execute(
+            "SELECT by_identity, identity_kind FROM approvals ORDER BY by_identity",
+        ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [
+            ("independent:one", "trusted-principal"), ("independent:two", "trusted-principal"),
+        ])
         result = provenance.verify_landed_release_edge(
             ctx, repository, str(self.mirror.upstream), candidate["target"], candidate["base"], candidate["commit"],
         )
