@@ -2810,13 +2810,13 @@ class AuthorityService:
         batch, resource_type = request.arguments["batch"], request.arguments["resourceType"]
         if type(batch) is not str or not batch:
             return _failure("invalid_request", "batch must be a nonempty string")
-        if resource_type not in ("lane", "assignment", "candidate"):
+        if resource_type not in ("lane", "candidate"):
             return _failure("unsupported", f"resource type {resource_type!r} is not supported")
         try:
             status, data = batches.status(self.context, batch)
         except batches.Failure:
             return _failure("invalid_request", "resource query was rejected by the current owner")
-        keys = {"lane": "lanes", "assignment": "tasks", "candidate": "candidates"}
+        keys = {"lane": "lanes", "candidate": "candidates"}
         return Response(True, {"resourceType": resource_type, "items": data[keys[resource_type]]})
 
 
