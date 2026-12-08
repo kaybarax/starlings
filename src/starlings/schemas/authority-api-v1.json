@@ -6219,7 +6219,7 @@
           "minLength": 32,
           "maxLength": 512,
           "pattern": "^[A-Za-z0-9_-]+$",
-          "description": "Optional session-principal credential minted by principal.session.mint. Accepted only on a connection from the minting peer uid; binds that connection's immutable context to the session principal and its minted roles. An invalid, expired or revoked token refuses the handshake with expired_authority."
+          "description": "Optional session-principal credential minted by principal.session.mint. Accepted only on a connection from the minting peer uid; binds that connection's immutable context to the session principal and its minted roles. Any token the server does not accept (invalid, expired, minted under an earlier configuration generation or on another peer uid) refuses the handshake with expired_authority."
         }
       }
     },

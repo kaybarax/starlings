@@ -265,16 +265,23 @@ class AuthorityService:
     def _composed_authorities(method, request=None):
         """Role authorities a composed operation needs beyond its own row.
 
-        ``release.execute`` with ``releaseMode: "publish"`` reaches the
-        coordinator-gated ``authority.publish`` phase, so the caller must also
-        hold ``coordinator``. The window-bound initial sync is a documented
-        staging exception and adds no requirement here.
+        Read from the table's ``conditionalAuthorities`` entries marked
+        ``in_addition_to_row_authority``: ``release.execute`` with
+        ``releaseMode: "publish"`` reaches the coordinator-gated
+        ``authority.publish`` phase. The window-bound initial sync is a
+        documented staging exception (``composedExceptions``).
         """
-        if (method == "release.execute" and isinstance(request, Request)
-                and type(request.arguments) is dict
-                and request.arguments.get("releaseMode") == "publish"):
-            return ("coordinator",)
-        return ()
+        entry = _AUTHORITY_MATRIX.get(method)
+        if entry is None or not isinstance(request, Request) or type(request.arguments) is not dict:
+            return ()
+        required = []
+        for rule in entry.get("conditionalAuthorities", {}).values():
+            when = rule.get("when")
+            if (rule.get("composition") == "in_addition_to_row_authority" and type(when) is dict
+                    and when.get("argument") in request.arguments
+                    and request.arguments[when["argument"]] == when.get("equals")):
+                required.append(rule["authority"])
+        return tuple(required)
 
     def _missing_composed_authority(self, method, request=None):
         for authority in self._composed_authorities(method, request):

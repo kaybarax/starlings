@@ -85,14 +85,17 @@ connection is immutable for that connection's lifetime.
    roles or service mode. A method can declare a target field in its request
    schema. For example, `delegation.mint` uses `arguments.principalId` to identify
    the recipient of the grant. The caller still needs coordinator authority.
-   If the handshake carried a `sessionToken`, the server validates it against
-   its stored digest, expiry and revocation and requires that it was minted on
-   a connection from the same peer uid. A valid token replaces the account
-   principal with the session principal and its minted roles for the rest of
-   the connection; minted roles are always a subset of the minting caller's
-   roles and never include `coordinator` or `distinct_approver_role`, which
-   only `role.grant` (uid 0) can assign. An invalid token refuses the handshake
-   with `expired_authority` and never falls back to the account context.
+   If the handshake carried a `sessionToken`, the server checks it against
+   its stored digest and expiry, and requires that it was minted on a
+   connection from the same peer uid under the current configuration
+   generation; any generation change, including a map change, invalidates
+   earlier sessions. A valid token replaces the account principal with the
+   session principal and its minted roles for the rest of the connection;
+   minted roles are always a subset of the minting caller's roles and never
+   include `coordinator` or `distinct_approver_role`, which only `role.grant`
+   (uid 0) can assign. Any token the server does not accept refuses the
+   handshake with `expired_authority` and never falls back to the account
+   context.
 6. Every dispatch then evaluates the same protected-operation table under the
    enforced `modeRules`: `uid-0` rows require the recorded peer uid to equal
    0, role rows require the role in the context, and the evaluation records

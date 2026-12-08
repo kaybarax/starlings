@@ -24,7 +24,7 @@
       "note": "Never satisfied by a role, principal label, delegation or configuration value. ST-D27 assigns policy trust, signer init and rotation, bypass flags, role grants, upgrade, restore, cooperative-state import, provenance baseline, out-of-band acceptance, authority discard and deputy-claim approval to this level."
     },
     "coordinator": {
-      "holder": "A minted principal holding the coordinator role; minting itself is coordinator-authorized and audited.",
+      "holder": "A principal holding the coordinator role. The role is assigned only through role.grant (uid-0) or the root-owned uid-to-role map; principal.session.mint cannot mint it.",
       "satisfaction": "The authenticated context role set contains coordinator.",
       "grantable": true,
       "note": "ST-D27 assigns session-principal minting and single-operation delegation minting to this role."
@@ -254,7 +254,10 @@
         "mintedRoles": "subset_of_authenticated_caller_roles",
         "presentation": "handshake.sessionToken",
         "boundTo": "minting_peer_uid",
-        "rule": "A coordinator may mint a session principal only with roles from mintableRoles that its own authenticated context already holds. coordinator and distinct_approver_role are granted only through role.grant (uid-0). The one-time sessionToken is accepted only in the handshake of a connection from the peer uid that minted it and binds that connection's immutable context; no request field can claim or switch the session principal."
+        "rule": "A coordinator may mint a session principal only with roles from mintableRoles that its own authenticated context already holds. coordinator and distinct_approver_role are granted only through role.grant (uid-0). A session is bound to the peer uid and the configuration generation under which it was minted; any configuration generation change, including a uid-to-role map change, invalidates every earlier session, so minted roles can never outlive the account roles they were a subset of. expiresAt may be at most maxLifetimeSeconds after the mint; a later value is invalid_request. The sessionToken appears only in the successful mint response: it is never written to the operation handle, terminal result, audit record or result artifact, the service keeps only its digest, and an idempotent retry of the mint returns the operation without the token, so a client that lost the acknowledgement mints a new session. The token is presented only in the handshake of a connection from the minting peer uid and binds that connection's immutable context; no request field can claim or switch the session principal. Any token the server does not accept (invalid, expired, from an earlier generation or another uid) refuses the handshake with expired_authority. Explicit session revocation is not part of v1; it may be added later as an additive minor version.",
+        "generationBound": true,
+        "maxLifetimeSeconds": 86400,
+        "tokenDisclosure": "mint_response_only"
       }
     },
     {
@@ -328,7 +331,11 @@
           "composedMethod": "authority.publish",
           "checked": "before_acceptance",
           "audited": true,
-          "rationale": "Non-weakening tightening under plan rule 7: the composed publish phase needs the same coordinator authority as standalone authority.publish, checked from the request before the release window opens. The default role set (coordinator, policy_role, staging) is unaffected."
+          "rationale": "A tightening, not a weakening: the composed publish phase needs the same coordinator authority as standalone authority.publish, checked from the request before the release window opens. The default role set (coordinator, policy_role, staging) is unaffected.",
+          "when": {
+            "argument": "releaseMode",
+            "equals": "publish"
+          }
         }
       },
       "composedExceptions": {

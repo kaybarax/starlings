@@ -7,9 +7,11 @@ JSON documents, not a JSON Schema validator.
 
 import json
 from pathlib import Path
+import re
 import unittest
 
 from starlings import operations
+from starlings.service import AuthorityService, Request
 from starlings.cooperative_bootstrap import COOPERATIVE_ROLE_VOCABULARY
 
 
@@ -47,6 +49,18 @@ class PreFreezeContractTests(unittest.TestCase):
         grantable = {name for name, entry in self.matrix["authorities"].items() if entry["grantable"]}
         self.assertEqual(set(role["enum"]), grantable)
 
+    def test_socket_map_doc_lists_the_same_role_vocabulary(self):
+        text = collapse((DOCS / "socket-authorization.md").read_text(encoding="utf-8"))
+        match = re.search(r"closed role vocabulary shared with the cooperative startup record: (.*?)\.", text)
+        self.assertIsNotNone(match)
+        listed = set(re.findall(r"`([a-z_]+)`", match.group(1)))
+        self.assertEqual(listed, set(self.defs["Role"]["enum"]))
+
+    def test_coordinator_holder_says_it_is_not_mintable(self):
+        holder = self.matrix["authorities"]["coordinator"]["holder"]
+        self.assertIn("role.grant", holder)
+        self.assertIn("cannot mint", holder)
+
     def test_principal_and_admin_roles_use_the_closed_vocabulary(self):
         self.assertEqual(self.defs["Principal"]["properties"]["roles"]["items"], {"$ref": "#/$defs/Role"})
         self.assertEqual(self.defs["admin"]["properties"]["role"], {"$ref": "#/$defs/Role"})
@@ -73,6 +87,26 @@ class PreFreezeContractTests(unittest.TestCase):
         self.assertEqual(constraints["presentation"], "handshake.sessionToken")
         self.assertEqual(constraints["boundTo"], "minting_peer_uid")
         self.assertEqual(self.rows["role.grant"]["authority"], "uid-0")
+
+    def test_session_lifetime_generation_and_disclosure_rules_are_explicit(self):
+        constraints = self.rows["principal.session.mint"]["constraints"]
+        self.assertIs(constraints["generationBound"], True)
+        self.assertEqual(constraints["maxLifetimeSeconds"], 86400)
+        self.assertEqual(constraints["tokenDisclosure"], "mint_response_only")
+        rule = constraints["rule"]
+        for phrase in ("never written to the operation handle, terminal result, audit record or result artifact",
+                       "returns the operation without the token", "expired_authority",
+                       "configuration generation", "additive minor version"):
+            self.assertIn(phrase, rule)
+        api = collapse((DOCS / "authority-api.md").read_text(encoding="utf-8"))
+        socket = collapse((DOCS / "socket-authorization.md").read_text(encoding="utf-8"))
+        description = self.defs["HandshakeParams"]["properties"]["sessionToken"]["description"]
+        for text in (api, socket, description):
+            self.assertNotIn("revoked token", text)
+            self.assertNotIn("expired or revoked session", text)
+        self.assertNotIn("revocation and requires", socket)
+        self.assertIn("at most 24 hours after the mint", api)
+        self.assertIn("lost the acknowledgement mints a new session", api)
 
     def test_session_principal_is_presented_once_in_the_handshake(self):
         params = self.defs["HandshakeParams"]
@@ -178,6 +212,33 @@ class PreFreezeContractTests(unittest.TestCase):
         text = collapse((DOCS / "authority-api.md").read_text(encoding="utf-8"))
         self.assertIn("`releaseMode: \"publish\"`", text)
         self.assertNotIn("Still open before the freeze", text)
+
+    def test_service_composed_authorities_follow_the_table(self):
+        rows = self.matrix["operations"]
+        composed = {
+            (row["method"], key): rule["authority"]
+            for row in rows for key, rule in row.get("conditionalAuthorities", {}).items()
+            if rule.get("composition") == "in_addition_to_row_authority"
+        }
+        self.assertEqual(composed, {("release.execute", "releaseMode=publish"): "coordinator"})
+        self.assertEqual(self.rows["release.execute"]["conditionalAuthorities"]["releaseMode=publish"]["when"],
+                         {"argument": "releaseMode", "equals": "publish"})
+        for mode in ("dry-run", "promote", "publish"):
+            request = Request("release.execute", {"releaseMode": mode})
+            expected = ("coordinator",) if mode == "publish" else ()
+            self.assertEqual(AuthorityService._composed_authorities("release.execute", request), expected, mode)
+        self.assertEqual(AuthorityService._composed_authorities("release.execute", Request("release.execute")), ())
+
+    def test_shipped_contract_text_uses_neutral_wording(self):
+        shipped = [
+            (SCHEMA_DIR / "protected-operations-v1.json").read_text(encoding="utf-8"),
+            (SCHEMA_DIR / "authority-api-v1.json").read_text(encoding="utf-8"),
+            (DOCS / "authority-api.md").read_text(encoding="utf-8"),
+            (DOCS / "socket-authorization.md").read_text(encoding="utf-8"),
+        ]
+        for text in shipped:
+            for marker in ("plan rule", "option B", "MS0-X2"):
+                self.assertNotIn(marker, text)
 
     # T8: the uid-to-role map is root-owned startup configuration under role.grant.
 
