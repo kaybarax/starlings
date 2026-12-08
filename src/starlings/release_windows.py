@@ -5,7 +5,10 @@ writes. An opaque in-process permit lets the release operation perform its own
 expected-value, journaled writes. This is request-bound command authority only;
 it is not an OS or same-process security boundary and cannot stop direct Git or
 provider writes. Those remain detection-only and are parked by provenance
-verification. Queueing and abandoned-window reconciliation are later work.
+verification. Stage requests queue behind an active window. An abandoned window
+is reconciled only through the coordinator `recovery.reconcile` service path
+(`starlings recover --window`), which closes it from durable journal and ref
+state or records it ambiguous; it never infers an outcome it cannot prove.
 """
 
 from __future__ import annotations
