@@ -371,6 +371,7 @@ class PublicReleaseCliTests(unittest.TestCase):
         self.assertEqual(code, batches.EXIT["blocked"], result)
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["error"]["code"], "policy_denied")
+        self.assertIn("`starlings release --dry-run` needs the `staging` role", result["error"]["message"])
         self.assertEqual(self.operation(mirror), None)
         with mirror.context() as context:
             self.assertEqual(context.store.connection.execute("SELECT count(*) FROM release_windows").fetchone()[0], 0)
@@ -385,6 +386,12 @@ class PublicReleaseCliTests(unittest.TestCase):
         self.assertEqual(code, batches.EXIT["blocked"], result)
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["error"]["code"], "policy_denied")
+        message = result["error"]["message"]
+        self.assertIn("release stopped at authorization [policy_denied]", message)
+        self.assertIn("`starlings release --publish` needs the `staging` and `coordinator` roles", message)
+        self.assertIn("grants no `coordinator` role", message)
+        self.assertIn("BLOCKED (exit 5)", message)
+        self.assertEqual(result["error"]["data"]["missing_roles"], ["coordinator"])
         self.assertEqual(self.operation(mirror), None)
         self.assertEqual(mirror.head("main"), upstream_main)
         with mirror.context() as context:
