@@ -17,4 +17,4 @@ Logs are in [`logs/`](logs/). The offline wheel build passed in the implementati
 
 ## Scope and approval reference
 
-This records local integration evidence only. The canonical task status remains for coordinator review. PC-003 authorizes MS1 Track A to proceed sequentially; the local task and evidence do not alter that approval's gates.
+This records local integration evidence only. The canonical task status remains for coordinator review; this local evidence does not change the approval gates that govern the milestone.

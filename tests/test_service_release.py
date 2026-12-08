@@ -200,7 +200,7 @@ class ServiceReleaseFoundationTests(unittest.TestCase):
         )
 
     def test_staging_only_publish_is_refused_before_the_window_opens(self):
-        # MS0-X2 N2 option B: the composed publish phase needs coordinator.
+        # The composed publish phase needs the coordinator role.
         mirror, context, service = self.make()
         staging_only = self._scoped(service, {"staging", "policy_role"}, "staging-only")
         request = self.request(staging_only, mode="publish", key="release-n2-publish-denied")
