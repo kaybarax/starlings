@@ -63,6 +63,26 @@ starlings demo --directory <empty-dir>
 - Leases expire: an expired lease can be taken over, and the previous owner's later write is refused. Recovery skips work whose lease is still live.
 - Crash leftovers are inspectable: `.starlings-*` init tempfiles, run worktrees and job directories under the state root, and guest containers named `starlings-<run>-<check>`.
 
+### Clearing a stuck release window
+
+A `release` that is killed (SIGKILL, SIGHUP, out of memory, power loss) or that parks on a pending run leaves its durable release window open, and every later `release`, `stage`, sync, promote and publish on that authority is refused with `release-window-active` or `release-window-replay` until the window is reconciled. This is the one supported way to clear it:
+
+1. Find the window: `starlings --json inspect release-window --active`.
+2. Wait until the dead release's leases have expired (the window lease and its staging and release target leases; at most the release's `--lease-seconds`, default 600). Recovery refuses a live owner.
+3. Reconcile it with the coordinator role: `starlings recover --window WINDOW_ID --evidence-ref REF`, where `REF` names your own record of the incident. You do not choose the outcome; Starlings derives it:
+   - **not-applied** (window closed, `reconciled`): the journal, promotions, audit and refs prove the release wrote nothing. Every journal row of the release is a completed sync, it dispatched no push and no ref transaction, no promotion on the staging or release target is `intent` or `ambiguous`, no promotion of its plan landed during the window, and both protected refs equal the values frozen with the release inputs (or, if it never froze them, the values its own completed sync wrote, or it recorded no write to them at all). This covers a release killed during sync, prepare, plan or checks, a killed dry run, and a pending run.
+   - **landed** or **published** (window closed, `reconciled`): the journal and the observed local and upstream refs prove that outcome.
+   - **ambiguous** (window still held): anything else. Run the same command again after following the matching step below; the classification is repeated from fresh observations each time.
+4. Run the next `release`.
+
+When the window stays ambiguous:
+
+- **An unresolved promotion** (`ambiguous-landing` on the target): run `starlings recover <batch>`, and if it parks, `starlings recover <batch> --resolve <promotion-id> --as landed|not-applied` after inspecting the ref. Then repeat step 3.
+- **A publication that was dispatched but not confirmed** (a `publish` journal row in `intent` or `ambiguous`): Starlings cannot prove that a dispatched push did not land, so it never records "not published". Complete the journalled publication instead: push exactly the journal row's `refspecs` to the upstream in one atomic push (`git push --atomic <upstream> <refspec>...`), and when the policy sets `publish_staging`, set the authority staging branch to the same commit with `git update-ref refs/heads/<staging> <commit> <old>`. Then repeat step 3; it closes as `published` once the upstream shows the journalled postcondition.
+- **A prepared managed-trunk provider phase**: `starlings recover --window WINDOW_ID --evidence-ref REF --continue-provider`.
+
+No supported path exists in this version for any other ambiguous window: protected refs that moved away from their frozen values outside the journal, a replaced window lease binding, or a hook-protected authority on which the publication step above cannot set the staging branch. Leave the window in place (it fails closed) and escalate; do not edit the state database by hand. An audited, coordinator-gated operator resolution for such windows is planned for authority API 1.1.
+
 ## Supported profiles
 
 | Profile | Status |

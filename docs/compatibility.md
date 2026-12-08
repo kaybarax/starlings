@@ -32,6 +32,15 @@ A migration or upgrade does not silently change the protected ref set or accept 
 
 Existing 0.2 commands retain their names and meanings when those meanings remain applicable. In particular, the current `release`, `authority sync`, `authority publish`, and `authority discard` flows keep their mirror semantics under the default policy. New service, API or managed-lane operations are additive and explicitly selected. If an old command cannot safely preserve its semantics in a new mode, it returns a clear compatibility error rather than silently performing a different operation.
 
+The CLI additions since 0.2.0 are these, each explicitly selected:
+
+- new commands `enqueue BATCH --lane LANE --assignment TASK`, `inspect operation HANDLE` and `inspect release-window`, `provenance baseline` and `provenance accept-history`, and `test-weakening approve|revoke`;
+- `recover --window WINDOW_ID --evidence-ref REF` (with optional `--continue-provider`), beside the unchanged `recover BATCH` and `recover BATCH --resolve PROMOTION_ID --as landed|not-applied`;
+- `--batch` on `release` and on `authority sync`, selecting one exact registered batch for a managed trunk-only policy (never inferred);
+- `promote --receipt` is now optional: it is still given for every CI-gated plan, and omitted only for an approval-only plan, which 0.2.0 did not have.
+
+One existing command gains an authorization rule: `release --publish` needs the `coordinator` role in addition to `staging`, the same role standalone `authority publish` needs. A startup record whose `cooperativeRoles` grant `staging` without `coordinator` is refused with `policy_denied` (exit 5) before any release window opens, and the message names the missing role. Releases without `--publish`, and the default roles (`coordinator`, `policy_role`, `staging`), are unchanged. `release --approve` records the authenticated service principal; `--by` remains accepted as a legacy label only.
+
 Human-readable help may gain options. Machine-readable JSON keeps a declared output schema version. The current release `data` object permits the documented optional additions below while preserving its existing fields. Adding a required field, removing a field, changing a field's type or requiredness, or changing its meaning is a versioned contract change; clients that require an unknown version fail closed. CLI and MCP clients both call the same authority API in enforced mode and must receive equivalent policy decisions.
 
 For the current CLI `--json` schema-1 envelope, the current development

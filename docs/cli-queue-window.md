@@ -24,9 +24,14 @@ starlings recover --window WINDOW_ID --evidence-ref REF
 The service reads the stored window fence, frozen input digest, target version,
 and observed target head before reconciling from durable journal and reference
 state. The operator does not supply a requested outcome. A proven outcome
-returns a closed, reconciled window. If the evidence is inconclusive, the
-command returns `parked` with an ambiguous window; that window continues to
-hold the release queue until it can be safely reconciled.
+returns a closed, reconciled window: `not-applied` when the release provably
+wrote nothing (the usual result after a release killed before it promoted, a
+killed dry run or a pending run), or `landed` or `published` when the journal
+and observed refs prove that. If the evidence is inconclusive, the command
+returns `parked` with an ambiguous window; that window continues to hold the
+release queue until it can be safely reconciled. The exact rule and what to do
+for a window that stays ambiguous are in
+[Clearing a stuck release window](release-runbook.md#clearing-a-stuck-release-window).
 
 The existing batch forms remain available:
 
