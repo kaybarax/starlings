@@ -575,18 +575,22 @@ class AuthorityService:
         if self.authority is None:
             return _failure("unsupported")
         release_authority_result = None
+        # A prepared provider phase exists only for a publishing release, so
+        # continuing it composes authority.publish under the same table rule.
+        provider_request = Request("release.execute", {"releaseMode": "publish"})
         if continue_provider:
-            release_authority_result, release_denial = self._authorize("release.execute")
+            release_authority_result, release_denial = self._authorize("release.execute", provider_request)
             if release_denial:
                 try:
-                    operation_id = self._record_denied("release.execute")
+                    operation_id = self._record_denied("release.execute", provider_request)
                 except audit.AuditFailure as exc:
                     return Response(False, error=ServiceError.create("parked_conflict", resource_ref=exc.operation_id))
                 return Response(False, error=ServiceError.create(release_denial.code, resource_ref=operation_id))
         operation_id = "reconcile_" + secrets.token_hex(16)
         evaluations = [self._audit_evaluation("recovery.reconcile")]
         if continue_provider:
-            evaluations.append(self._audit_evaluation("release.execute"))
+            evaluations.append(self._audit_evaluation("release.execute", provider_request))
+            evaluations.append(self._audit_evaluation("authority.publish"))
         audit_context = audit.AuditContext(
             "corr_" + operation_id[10:], operation_id, "recovery.reconcile",
             self.authority_context.principal_id, self.authority_context.mode.deployment_mode,

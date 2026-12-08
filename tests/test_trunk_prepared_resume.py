@@ -197,6 +197,19 @@ class TrunkPreparedResumeTests(unittest.TestCase):
         self.assertEqual(json.loads(current["details"])["dispatchState"], "prepared")
         self.assertEqual(git(self.fixture.mirror.upstream, "rev-parse", "refs/heads/main"), provider_old)
 
+    def test_continuation_audit_names_the_composed_publish_authority(self):
+        service, window, _journal = self._interrupt_in_process()
+        mismatch = self._recover(service, window, input_digest="0" * 64)
+        self.assertFalse(mismatch.ok)
+        intents = [json.loads(row["record"]) for row in self.ctx.store.connection.execute(
+            "SELECT record FROM audit_events WHERE event='intent' AND operation_id LIKE 'reconcile_%' "
+            "ORDER BY created,id").fetchall()]
+        self.assertTrue(intents)
+        rules = {item["rule"]: item for item in intents[-1]["authorityEvaluations"]}
+        self.assertEqual(rules["authority.publish"]["requiredAuthority"], "coordinator")
+        self.assertEqual(rules["authority.publish"]["result"], "authorized_role")
+        self.assertIn("release.execute", rules)
+
     def test_dispatching_marker_and_legacy_intent_cannot_be_continued(self):
         service, window, journal = self._interrupt_in_process()
         provider_old = json.loads(journal["details"])["expectedProviderOld"]
