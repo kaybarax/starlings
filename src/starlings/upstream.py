@@ -185,6 +185,40 @@ def has_commit(authority, commit):
     return gitops.git(authority, "cat-file", "-e", commit + "^{commit}", ok=(0, 1, 128)).returncode == 0
 
 
+# Managed lane branches. The managed-lane operations decide what to publish
+# and how to explain what they read; these helpers are the only network Git
+# commands they use.
+
+def lane_branch_heads(authority, url, branches):
+    """Read upstream heads for the given branch names; an absent branch maps to None."""
+    if not branches:
+        return {}
+    wanted = {f"refs/heads/{branch}": branch for branch in branches}
+    found = {branch: None for branch in branches}
+    for line in git(authority, "ls-remote", "--", url, *wanted).splitlines():
+        sha, separator, ref = line.partition("\t")
+        if not separator or ref not in wanted or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) or found[wanted[ref]] is not None:
+            raise Failure("failed", "upstream-readback", "the upstream returned an invalid or duplicate read-back for a lane branch")
+        found[wanted[ref]] = sha
+    return found
+
+
+def fetch_lane_branches(authority, url, branches):
+    """Bring upstream lane branch objects in under refs/upstream/, which no lane operation reads as a tip."""
+    if branches:
+        git(authority, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--", url,
+            *(f"+refs/heads/{branch}:refs/upstream/{branch}" for branch in branches))
+
+
+def push_lane_branches(authority, url, updates):
+    """Push lane tips with one atomic, non-forced push; ``updates`` is ``[(branch, commit)]``.
+
+    Returns the porcelain outcome; a rejected push changes nothing upstream.
+    """
+    pushed = run(authority, "push", "--atomic", "--porcelain", "--", url, *(f"{commit}:refs/heads/{branch}" for branch, commit in updates))
+    return {"status": pushed.returncode, "output": redact(pushed.stdout.strip()), "error": redact(pushed.stderr.strip())}
+
+
 def ahead(authority, ours, theirs):
     return bool(ours) and ours != theirs and not gitops.is_ancestor(authority, ours, theirs)
 

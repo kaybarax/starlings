@@ -20,7 +20,7 @@ import secrets
 
 from . import gitops, provenance
 from .batches import Failure, check_name, check_object, check_text, default_owner, invalid
-from .policy import lane_mode, managed_topology
+from .policy import effective_targets, lane_mode, managed_topology
 from .store import LeaseHeld, LeaseLost, RequestConflict
 
 
@@ -695,3 +695,121 @@ def handoff(ctx, authority, batch, lane, task, head):
 def _handoff_view(row):
     return {"handoff_id": row["id"], "assignment_id": row["assignment_id"], "lane_id": row["lane_id"], "task": row["task"],
             "head": row["head"], "start_tip": row["start_tip"], "batch": row["batch"]}
+
+
+# Published lane branches (``[authority] mode = "mirror"`` with managed lanes).
+LANE_BRANCH_PREFIX = "lanes/"
+
+
+def lane_branch(name):
+    return LANE_BRANCH_PREFIX + name
+
+
+def last_publication(c, lane_id):
+    return c.execute("SELECT * FROM lane_publications WHERE lane_id = ? ORDER BY seq DESC LIMIT 1", (lane_id,)).fetchone()
+
+
+def _record_publication(c, lane_id, branch, tip, remote_before, now):
+    last = last_publication(c, lane_id)
+    c.execute("INSERT INTO lane_publications(lane_id, seq, branch, tip, remote_before, recorded) VALUES (?, ?, ?, ?, ?, ?)",
+              (lane_id, (last["seq"] if last is not None else 0) + 1, branch, tip, remote_before, now))
+
+
+def _require_mirror_publication(gov):
+    if gov.mode.publication != "mirror":
+        return False
+    targets = effective_targets(gov.policy)
+    clash = [target for target in targets if target == LANE_BRANCH_PREFIX.rstrip("/") or target.startswith(LANE_BRANCH_PREFIX)]
+    if clash:
+        raise Failure("blocked", "lane-branch-collision", f"the policy targets {', '.join(clash)} collide with the published lane branch namespace {LANE_BRANCH_PREFIX}")
+    return True
+
+
+def _lanes_with_tips(c, gov):
+    return [row for row in c.execute("SELECT * FROM lane_identities WHERE authority = ? ORDER BY name", (str(gov.authority),)).fetchall()
+            if current_tip(c, row["id"]) is not None]
+
+
+def _hold_lanes(ctx, gov, rows, owner, seconds, skipped):
+    held = []
+    for row in sorted(rows, key=lambda item: item["id"]):
+        try:
+            held.append((row, lane_lease(ctx, gov, row["id"], owner, seconds)))
+        except Failure as exc:
+            skipped.append({"lane": row["name"], "reason": exc.code, "message": exc.message})
+    return held
+
+
+def publish_lanes(ctx, authority, *, owner=None, seconds=600):
+    """Publish managed lane tips as upstream branches ``lanes/<name>``, through the authority only.
+
+    Only the recorded lane tip is published, by one atomic non-forced push of
+    every lane whose upstream branch still holds the value the authority last
+    published there. Every publication is recorded. With a local-bare
+    authority lanes are authority refs only and nothing is pushed.
+    """
+    from . import upstream
+
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    if not _require_mirror_publication(gov):
+        return "ok", {"publication": gov.mode.publication, "published": [], "current": [], "skipped": [],
+                      "note": "managed lanes of a local-bare authority are authority refs only; nothing is published"}
+    url = gov.policy["authority"]["upstream"]
+    c = ctx.store.connection
+    skipped, current, published, parked = [], [], [], []
+    held = _hold_lanes(ctx, gov, _lanes_with_tips(c, gov), owner, seconds, skipped)
+    try:
+        ready = []
+        for row, lease in sorted(held, key=lambda item: item[0]["name"]):
+            try:
+                reconcile(ctx, gov, [lease], row)
+            except Failure as exc:
+                skipped.append({"lane": row["name"], "reason": exc.code, "message": exc.message})
+                continue
+            park = open_park(c, row["id"])
+            if park is not None:
+                skipped.append({"lane": row["name"], "reason": "lane-parked", "park": park_view(park)})
+                continue
+            ready.append((row, lease))
+        remote = upstream.lane_branch_heads(gov.authority, url, [lane_branch(row["name"]) for row, _ in ready])
+        updates, recovered = [], []
+        for row, lease in ready:
+            branch = lane_branch(row["name"])
+            tip = current_tip(c, row["id"])["tip"]
+            last = last_publication(c, row["id"])
+            expected = last["tip"] if last is not None else None
+            observed = remote[branch]
+            if observed == tip:
+                if expected != tip:
+                    # The push landed before its record: the branch holds the
+                    # authority's own recorded tip.
+                    recovered.append((row, branch, tip, expected))
+                current.append({"lane": row["name"], "branch": branch, "tip": tip})
+            elif observed == expected:
+                updates.append((row, branch, tip, observed))
+            else:
+                parked.append(explain_lane_movement(ctx, gov, row, branch, observed, expected))
+        if updates:
+            ctx.hook("managed-lane-before-push", {"authority": str(gov.authority), "branches": [branch for _, branch, _, _ in updates]})
+            outcome = upstream.push_lane_branches(gov.authority, url, [(branch, tip) for _, branch, tip, _ in updates])
+            if outcome["status"] != 0:
+                raise Failure("stale", "publish-refused", "the upstream refused the lane branch push; nothing was published or recorded",
+                              {"push": outcome, "branches": [branch for _, branch, _, _ in updates]})
+        with ctx.store.transaction() as tx:
+            now = _now(ctx)
+            for row, branch, tip, before in recovered + updates:
+                _record_publication(tx, row["id"], branch, tip, before, now)
+        published = [{"lane": row["name"], "branch": branch, "tip": tip, "remote_before": before} for row, branch, tip, before in updates]
+        for row, branch, tip, before in recovered:
+            current[[item["lane"] for item in current].index(row["name"])]["recovered"] = True
+    finally:
+        _release(ctx, [lease for _, lease in held])
+    return "ok", {"publication": "mirror", "published": published, "current": current, "skipped": skipped, "parked": parked}
+
+
+def explain_lane_movement(ctx, gov, row, branch, observed, expected):
+    """Park a lane whose upstream branch moved without the authority and say how it moved."""
+    park = park_lane(ctx, row["id"], "external-movement", {"branch": branch, "expected": expected, "observed": observed,
+                                                           "explanation": "the upstream lane branch moved without the authority"})
+    return {"lane": row["name"], "branch": branch, "expected": expected, "observed": observed, "park": park_view(park)}

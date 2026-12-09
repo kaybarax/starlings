@@ -3,8 +3,8 @@
 import copy
 import unittest
 
-from fixtures import Fixture, git, policy_text
-from starlings import batches, managed_lanes, principals, verifier
+from fixtures import Fixture, Mirror, git, policy_text
+from starlings import batches, managed_lanes, principals, upstream, verifier
 from starlings.policy import parse, render
 from starlings.service import AuthorityContext, ModeConfiguration
 
@@ -256,6 +256,89 @@ class AssignmentTests(ManagedCase):
         self.lanes("docs")
         status, failure = self.refused("assign_task", "b1", "docs", "t9", principal="worker-1")
         self.assertEqual((status, failure.code), ("blocked", "lane-not-in-batch"))
+
+
+MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}
+
+
+class ManagedMirrorCase(ManagedCase):
+    """A mirror authority following a local bare upstream, trusting a managed-lane policy."""
+
+    def setUp(self):
+        self.fixture = Mirror(extra=copy.deepcopy(MANAGED))
+        self.addCleanup(self.fixture.close)
+        self.authority = str(self.fixture.authority)
+        self.sync()
+        with self.fixture.context() as ctx:
+            self.trust = verifier.trust(ctx, self.authority, self.fixture.head("dev"), "review:lanes")[1]
+
+    def sync(self, hook=None):
+        with self.fixture.context(hook) as ctx:
+            return upstream.sync(ctx)
+
+    def upstream_branch(self, lane):
+        return self.fixture.head(managed_lanes.lane_branch(lane))
+
+    def move_target(self, path="shared.txt", content="moved\n"):
+        head = self.fixture.commit({path: content})
+        self.assertEqual(self.sync()[0], "ok")
+        return head
+
+    def publications(self, lane_id):
+        with self.fixture.context() as ctx:
+            return [dict(row) for row in ctx.store.connection.execute("SELECT * FROM lane_publications WHERE lane_id = ? ORDER BY seq", (lane_id,))]
+
+
+class PublicationTests(ManagedMirrorCase):
+    def test_managed_lane_branches_are_published_through_the_authority(self):
+        ids = self.lanes("ledger", "reports")
+        pinned = self.ok("open_batch", "b1", ["ledger", "reports"])["pinned_head"]
+        self.assertIsNone(self.upstream_branch("ledger"))
+        pushes = []
+        published = self.ok("publish_lanes", hook=lambda point, info: pushes.append(info) if point == "managed-lane-before-push" else None)
+        self.assertEqual(published["publication"], "mirror")
+        self.assertEqual([(item["lane"], item["branch"], item["tip"], item["remote_before"]) for item in published["published"]],
+                         [("ledger", "lanes/ledger", pinned, None), ("reports", "lanes/reports", pinned, None)])
+        self.assertEqual([info["branches"] for info in pushes], [["lanes/ledger", "lanes/reports"]])
+        for name in ids:
+            self.assertEqual(self.upstream_branch(name), pinned)
+        # Nothing new to publish: no push, nothing recorded.
+        again = self.ok("publish_lanes")
+        self.assertEqual((again["published"], [item["lane"] for item in again["current"]]), ([], ["ledger", "reports"]))
+        self.assertEqual(len(self.publications(ids["ledger"])), 1)
+        # A lane tip the authority moved is published as a fast-forward of the last publication.
+        self.ok("end_batch", "b1")
+        second = self.move_target()
+        self.ok("open_batch", "b2", ["ledger"])
+        moved = self.ok("publish_lanes")
+        self.assertEqual([(item["lane"], item["tip"], item["remote_before"]) for item in moved["published"]], [("ledger", second, pinned)])
+        self.assertEqual(self.upstream_branch("ledger"), second)
+        self.assertEqual(self.upstream_branch("reports"), pinned)
+        self.assertEqual([(row["seq"], row["tip"], row["remote_before"]) for row in self.publications(ids["ledger"])],
+                         [(1, pinned, None), (2, second, pinned)])
+
+    def test_a_refused_push_publishes_and_records_nothing(self):
+        ids = self.lanes("ledger")
+        self.ok("open_batch", "b1", ["ledger"])
+        elsewhere = self.fixture.commit({"other.txt": "elsewhere\n"}, branch="main")
+
+        def refuse(point, info):
+            # Another writer creates the branch between the read and the push.
+            if point == "managed-lane-before-push":
+                git(self.fixture.seed, "push", "--quiet", str(self.fixture.upstream), f"{elsewhere}:refs/heads/lanes/ledger")
+
+        status, failure = self.refused("publish_lanes", hook=refuse)
+        self.assertEqual((status, failure.code), ("stale", "publish-refused"))
+        self.assertEqual(self.publications(ids["ledger"]), [])
+
+    def test_a_local_bare_authority_publishes_nothing(self):
+        case = ManagedCase("run")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.lanes("ledger")
+        case.ok("open_batch", "b1", ["ledger"])
+        published = case.ok("publish_lanes")
+        self.assertEqual((published["publication"], published["published"]), ("authority", []))
 
 
 if __name__ == "__main__":

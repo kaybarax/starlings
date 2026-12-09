@@ -380,6 +380,25 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
   `refs/starlings/@tasks/<lane>/<task>`. A task already included in its lane
   takes no further handoff.
 
+### Publication
+
+- With `publication = "mirror"` (managed lanes under a mirror authority),
+  `publish_lanes` publishes each lane's recorded tip as the upstream branch
+  `lanes/<lane name>`. Agents never push lane branches; the authority does,
+  with one atomic, non-forced push of every lane whose upstream branch still
+  holds the value the authority last published there (or is absent before the
+  first publication). Each publication is recorded in `lane_publications`
+  with the remote value it replaced. A refused push publishes and records
+  nothing (`publish-refused`). A branch that already holds the authority's
+  recorded tip without a record (a push that landed before its record) is
+  recorded as recovered.
+- A policy whose targets are `lanes` or start with `lanes/` would collide
+  with the published lane branches and is refused (`lane-branch-collision`).
+- With a local-bare authority (`publication = "authority"`) the lane refs are
+  authority refs only and `publish_lanes` pushes nothing.
+- The network commands (`ls-remote`, `fetch`, `push`) are in `upstream.py`
+  (`lane_branch_heads`, `fetch_lane_branches`, `push_lane_branches`).
+
 ### Operation tables
 
 Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`
