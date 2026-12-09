@@ -60,11 +60,12 @@ MAX_SESSION_ROLES = 5
 
 
 class PrincipalError(ValueError):
-    """A refused principal operation; ``code`` is a stable API error code."""
+    """A refused principal operation; ``code`` is a stable API error code and ``reason`` an optional stable refusal reason (for example ``self-review``)."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, reason=None):
         super().__init__(message)
         self.code = code
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -391,7 +392,7 @@ def _attribute(store, context, actor, *, kind, lane_id, task, head, verdict=None
             )
             recorded = dict(connection.execute("SELECT * FROM lane_attributions WHERE id = ?", (attribution_id,)).fetchone())
     if refusal is not None:
-        raise PrincipalError("policy_denied", refusal[1])
+        raise PrincipalError("policy_denied", refusal[1], refusal[0])
     return recorded
 
 
