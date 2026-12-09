@@ -318,3 +318,24 @@ launcher; they are recorded and checked, not enforced against a misbehaving
 coordinator. The `principal.session.mint` method is declared in the API
 contract but not advertised in `supportedMethods`; exposing it is an API
 minor-version change. Session revocation is not part of this schema.
+
+## Managed-lane operations
+
+**Implemented** in `starlings.managed_lanes` as in-process operations (tests
+in `tests/test_managed_lanes.py`). **Design:** the CLI and API surface for
+them. Every operation first requires that the authority's trusted policy opts
+in to managed lanes; otherwise it refuses with `untrusted-policy` or
+`not-managed-lanes` and writes nothing.
+
+### Lane identity and ownership
+
+- `create_lane` records a lane with an opaque, permanent ID (`lane_` and 32
+  hexadecimal digits) and its first owner. The name is unique per authority;
+  an identical repeat returns the same lane and a different one is refused as
+  `lane-exists`. A lane is looked up by ID or name, never by harness label.
+- `set_owner` reassigns a lane to another principal and harness label by
+  appending to the ownership history. The lane ID, tip history, assignments,
+  reviews and provenance stay attached to the lane ID.
+- `lanes_for_harness` answers "the lanes of a harness" as a query over current
+  owners and active assignments. One harness may run many lanes; a harness
+  may run none.
