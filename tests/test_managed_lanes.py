@@ -3,7 +3,7 @@
 import copy
 import unittest
 
-from fixtures import Fixture, policy_text
+from fixtures import Fixture, git, policy_text
 from starlings import batches, managed_lanes, principals, verifier
 from starlings.policy import parse, render
 from starlings.service import AuthorityContext, ModeConfiguration
@@ -44,6 +44,24 @@ class ManagedCase(unittest.TestCase):
         status, data = self.call(name, *args, **kwargs)
         self.assertEqual(status, "ok", getattr(data, "message", data))
         return data
+
+    def refused(self, name, *args, **kwargs):
+        status, failure = self.call(name, *args, **kwargs)
+        self.assertIsInstance(failure, batches.Failure, f"{name} unexpectedly returned {status}")
+        return status, failure
+
+    def lanes(self, *names, harness="harness-a"):
+        return {name: self.ok("create_lane", name, owner=f"principal-{name}", harness=harness)["lane_id"] for name in names}
+
+    def ref(self, lane):
+        return git(self.fixture.authority, "rev-parse", "--verify", "--quiet", managed_lanes.lane_ref(lane), check=False) or None
+
+    def tips(self, lane_id):
+        with self.fixture.context() as ctx:
+            return [dict(row) for row in ctx.store.connection.execute("SELECT * FROM lane_tips WHERE lane_id = ? ORDER BY seq", (lane_id,))]
+
+    def move_target(self, path="shared.txt", content="moved\n"):
+        return self.fixture.external_commit("dev", path, content)
 
 
 class LaneIdentityTests(ManagedCase):
@@ -103,6 +121,74 @@ class LaneIdentityTests(ManagedCase):
                 managed_lanes.create_lane(ctx, str(fixture.authority), "ledger", owner="principal-a")
             self.assertEqual((raised.exception.status, raised.exception.code), ("blocked", "not-managed-lanes"))
             self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM lane_identities").fetchone()[0], 0)
+
+
+class RollingBatchTests(ManagedCase):
+    def test_every_lane_in_a_batch_starts_from_one_pinned_shared_head(self):
+        ids = self.lanes("ledger", "reports", "shared")
+        pinned = self.fixture.head("dev")
+        moved = []
+
+        def hook(point, info):
+            # The target moves after the head is pinned and before any lane is written.
+            if point == "managed-batch-pinned" and not moved:
+                moved.append(self.move_target())
+
+        opened = self.ok("open_batch", "b1", ["ledger", "reports", "shared"], hook=hook)
+        self.assertEqual(opened["pinned_head"], pinned)
+        self.assertNotEqual(self.fixture.head("dev"), pinned)
+        self.assertEqual(self.fixture.head("dev"), moved[0])
+        self.assertEqual([item["joined_tip"] for item in opened["lanes"]], [pinned] * 3)
+        self.assertEqual([item["lane"] for item in opened["joined"]], ["ledger", "reports", "shared"])
+        for name, lane_id in ids.items():
+            with self.subTest(lane=name):
+                self.assertEqual(self.ref(name), pinned)
+                [tip] = self.tips(lane_id)
+                self.assertEqual((tip["tip"], tip["previous_tip"], tip["cause"], tip["batch"]), (pinned, None, "initialize", "b1"))
+        repeated = self.ok("open_batch", "b1", ["shared", "ledger", "reports"])
+        self.assertTrue(repeated["repeated"])
+        self.assertEqual(repeated["pinned_head"], pinned)
+
+    def test_a_lane_joining_later_starts_from_the_pinned_head_not_the_moved_target(self):
+        self.lanes("ledger")
+        pinned = self.ok("open_batch", "b1", ["ledger"])["pinned_head"]
+        self.move_target()
+        late = self.lanes("reports")["reports"]
+        joined = self.ok("join_lane", "b1", "reports")
+        self.assertEqual((joined["tip"], joined["pinned_head"], joined["carried"]), (pinned, pinned, False))
+        self.assertEqual(self.ref("reports"), pinned)
+        self.assertEqual(self.tips(late)[0]["tip"], pinned)
+
+    def test_one_open_batch_per_authority_and_integrated_lanes_restart_from_the_next_pinned_head(self):
+        ids = self.lanes("ledger", "reports")
+        first = self.ok("open_batch", "b1", ["ledger", "reports"])["pinned_head"]
+        status, failure = self.refused("open_batch", "b2", ["ledger"])
+        self.assertEqual((status, failure.code), ("conflict", "batch-open"))
+        ended = self.ok("end_batch", "b1")
+        self.assertIsNotNone(ended["ended"])
+        self.assertEqual({item["readiness"] for item in ended["carried"]}, {"reset"})
+        second_head = self.move_target()
+        second = self.ok("open_batch", "b2", ["ledger", "reports"])
+        self.assertEqual(second["pinned_head"], second_head)
+        for name, lane_id in ids.items():
+            with self.subTest(lane=name):
+                self.assertEqual(self.ref(name), second_head)
+                self.assertEqual([(row["seq"], row["tip"], row["cause"], row["batch"]) for row in self.tips(lane_id)],
+                                 [(1, first, "initialize", "b1"), (2, second_head, "refresh", "b2")])
+        # The lane ID and its history are the same lane across batches.
+        self.assertEqual({item["lane_id"] for item in second["lanes"]}, set(ids.values()))
+
+    def test_an_authority_lane_ref_moved_outside_the_record_parks_the_lane(self):
+        ids = self.lanes("ledger")
+        self.ok("open_batch", "b1", ["ledger"])
+        self.ok("end_batch", "b1")
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("ledger"), self.move_target())
+        status, failure = self.refused("open_batch", "b2", ["ledger"])
+        self.assertEqual((status, failure.code), ("blocked", "lane-diverged"))
+        self.assertEqual(failure.data["park"]["reason"], "lane-diverged")
+        self.assertEqual(len(self.tips(ids["ledger"])), 1)
+        with self.fixture.context() as ctx:
+            self.assertIsNone(ctx.store.connection.execute("SELECT 1 FROM managed_lane_batches WHERE name = 'b2'").fetchone())
 
 
 if __name__ == "__main__":

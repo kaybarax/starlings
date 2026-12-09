@@ -340,6 +340,29 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
   owners and active assignments. One harness may run many lanes; a harness
   may run none.
 
+### Lane tips and rolling batches
+
+- A managed lane's tip is held in the authority at
+  `refs/starlings/@lanes/<lane name>`, a namespace no batch name can reach.
+  The recorded tip (`lane_tips`) is the truth and the ref its projection.
+  Every tip change records an intent, moves the refs in one `update-ref
+  --stdin` transaction that verifies each expected old tip, then appends the
+  tips and removes the intents. A refused transaction writes nothing; an
+  interrupted one is finished or dropped from the intent under the lane
+  lease. A lane ref that differs from the record without an intent to explain
+  it parks the lane as `lane-diverged`.
+- `open_batch` reads the integration target head once (the staging branch,
+  or the trunk under trunk-only), records it as the batch's pinned head and
+  brings every named lane in from that head: a new lane is initialized at it,
+  an integrated lane moves to it (cause `refresh`), and a lane carrying
+  unintegrated work keeps its tip and is recorded as carried; it must refresh
+  from the pinned head before it can become ready. `join_lane` adds a lane to
+  an open batch from the same pinned head, even after the target has moved.
+  There is at most one open batch per authority.
+- `end_batch` applies the lifecycle rules above (`lanes.batch_end`) to the
+  recorded state, ends the batch and clears open readiness with reason
+  `batch-ended`; lanes, tips, assignments and parks carry.
+
 ### Operation tables
 
 Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`
