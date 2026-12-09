@@ -8,9 +8,13 @@ journal, promotions and refs that nothing was written, close the window as
 the refs contradict the frozen inputs the window must stay ambiguous.
 """
 
+import json
+import secrets
+import unittest
 from unittest.mock import patch
 
-from starlings import gitops, release_windows
+from fixtures import Fixture, git, policy_text
+from starlings import audit, gitops, release_windows, upstream
 from starlings.service import AuthorityContext, AuthorityService, ModeConfiguration, Request
 from test_release import ReleaseCase
 
@@ -23,7 +27,7 @@ def _die(*_args, **_kwargs):
     raise Died("process killed")
 
 
-class WindowNotAppliedTests(ReleaseCase):
+class WindowCase(ReleaseCase):
     def kill_release(self, mirror, mode, **patches):
         """Run a release that dies at the patched step, without its handler writing."""
         targets = {"run": "starlings.runner.run", "plan": "starlings.verifier.plan",
@@ -92,6 +96,7 @@ class WindowNotAppliedTests(ReleaseCase):
         self.ready(mirror)
         return mirror, {branch: mirror.head(branch) for branch in ("main", "dev")}
 
+class WindowNotAppliedTests(WindowCase):
     def test_publish_killed_in_check_phase_closes_not_applied(self):
         mirror, before = self.prepared("killed during checks\n")
         self.kill_release(mirror, "publish", run=True)
@@ -220,3 +225,145 @@ class ReleaseStopReportingTests(ReleaseCase):
             refused = self.release(mirror, "publish", "stale")
         self.assertEqual(refused.code, "lease-lost")
         run.assert_not_called()
+
+
+class WriteEvidenceKeepsWindowAmbiguousTests(WindowCase):
+    """Durable evidence of a possible write must keep a killed window ambiguous."""
+
+    def killed(self, text):
+        mirror, _ = self.prepared(text)
+        self.kill_release(mirror, "publish", run=True)
+        with mirror.context() as ctx:
+            window = release_windows.active_for_authority(ctx.store, str(mirror.authority))
+        return mirror, window
+
+    def add_git_event(self, mirror, window, operation, refs):
+        with mirror.context() as ctx:
+            ctx.store.connection.execute(
+                "INSERT INTO audit_events(id, correlation_id, operation_id, event, record, created) VALUES (?,?,?,?,?,?)",
+                ("audit_" + secrets.token_hex(8), window["correlation_id"], window["operation_id"], "git",
+                 json.dumps({"event": "git", "operation": operation, "refs": refs}), ctx.store.clock()))
+            ctx.store.connection.commit()
+
+    def add_journal(self, mirror, operation, state, details):
+        with mirror.context() as ctx:
+            now = ctx.store.clock() + 1
+            ctx.store.connection.execute(
+                "INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES (?,?,?,?,?,?)",
+                ("authority-" + secrets.token_hex(8), operation, state, json.dumps(details), now, now))
+            ctx.store.connection.commit()
+
+    def assert_stays_ambiguous(self, mirror):
+        data, active, _ = self.reconcile(mirror)
+        self.assertEqual((data["state"], data["outcome"]), ("ambiguous", "ambiguous"), data)
+        self.assertIsNotNone(active)
+
+    def test_audited_push_without_a_journal_row_stays_ambiguous(self):
+        mirror, window = self.killed("audited push\n")
+        self.add_git_event(mirror, window, "push", [])
+        self.assert_stays_ambiguous(mirror)
+
+    def test_audited_stdin_ref_transaction_stays_ambiguous(self):
+        mirror, window = self.killed("stdin ref transaction\n")
+        self.add_git_event(mirror, window, "update-ref", [])
+        self.assert_stays_ambiguous(mirror)
+
+    def test_unattributed_journal_row_after_open_stays_ambiguous(self):
+        mirror, _ = self.killed("unattributed journal row\n")
+        self.add_journal(mirror, "publish", "intent", {"authority": str(mirror.authority)})
+        self.assert_stays_ambiguous(mirror)
+
+    def test_publish_intent_bound_only_by_correlation_stays_ambiguous(self):
+        mirror, window = self.killed("correlation-bound publish\n")
+        self.add_journal(mirror, "publish", "intent", {
+            "authority": str(mirror.authority), "operationId": "another-operation",
+            "correlationId": window["correlation_id"]})
+        self.assert_stays_ambiguous(mirror)
+
+    def test_unresolved_row_from_another_operation_after_open_stays_ambiguous(self):
+        mirror, _ = self.killed("another operation's intent\n")
+        self.add_journal(mirror, "publish", "intent", {
+            "authority": str(mirror.authority), "operationId": "another-operation",
+            "correlationId": "another-correlation"})
+        self.assert_stays_ambiguous(mirror)
+
+    def test_completed_row_from_another_operation_does_not_block_the_proof(self):
+        mirror, _ = self.killed("another operation's completed sync\n")
+        self.add_journal(mirror, "sync", "complete", {
+            "authority": str(mirror.authority), "operationId": "another-operation",
+            "correlationId": "another-correlation", "branch": "main", "new": "0" * 40})
+        data, active, _ = self.reconcile(mirror)
+        self.assertEqual((data["state"], data["evidence"]["resolution"]), ("closed", "not-applied"), data)
+        self.assertIsNone(active)
+
+
+class TrunkSyncWindowTests(unittest.TestCase):
+    """A managed trunk window whose own sync moved the trunk can be proved."""
+
+    def setUp(self):
+        self.fixture = Fixture(policy=policy_text())
+        self.addCleanup(self.fixture.close)
+        self.context = self.fixture.context()
+        self.addCleanup(self.context.close)
+        self.authority = str(self.fixture.authority)
+        self.target = "refs/heads/main"
+
+    def synced_window(self, operation):
+        """Open a trunk window and run a journalled trunk-style sync of main."""
+        old = gitops.ref_value(self.fixture.authority, self.target)
+        new = git(self.fixture.authority, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "provider trunk")
+        with audit.scope(self.context.store, method="release.execute", operation_id=operation,
+                         correlation_id="corr-" + operation) as scope:
+            window = release_windows.begin(
+                self.context.store, self.authority, self.target, operation_id=scope.operation_id,
+                correlation_id=scope.correlation_id, request_digest="c" * 64, seconds=120,
+                protected_targets=(f"target:{self.authority}:{self.target}",),
+            )
+            journal_id = upstream.journal(self.context, "sync", "intent", {
+                "authority": self.authority, "topology": "trunk-only", "targetRef": self.target,
+                "old": old, "new": new, "expected_upstream_heads": {"main": new},
+            })
+            self.assertTrue(gitops.update_ref(self.fixture.authority, self.target, new, old))
+            upstream.journal(self.context, "sync", "complete", {
+                "authority": self.authority, "topology": "trunk-only", "targetRef": self.target,
+                "old": old, "new": new,
+            }, journal_id)
+        expiry = self.context.store.connection.execute(
+            "SELECT expires FROM leases WHERE resource = ?", (window["_lease"]["resource"],),
+        ).fetchone()["expires"]
+        self.context.store.clock = lambda: expiry + 1
+        return window, old, new
+
+    def reconcile(self, window):
+        service = AuthorityService(self.context, AuthorityContext(
+            ModeConfiguration.bootstrap({
+                "deploymentMode": "cooperative", "modeGeneration": "1",
+                "modeConfigurationDigest": "sha256:" + "a" * 64,
+            }),
+            principal_id="coordinator-1", roles=frozenset({"coordinator"}),
+        ), self.fixture.authority)
+        current = release_windows.get(self.context.store, window["id"])
+        return service.call(Request(
+            "recovery.reconcile",
+            {"resourceType": "release-window", "windowId": window["id"],
+             "requestDigest": window["request_digest"], "inputDigest": None,
+             "evidenceRef": "test:trunk-sync-window"},
+            {"resourceVersion": current["version"], "expectedRef": self.target,
+             "expectedObjectId": gitops.ref_value(self.fixture.authority, self.target)},
+        ))
+
+    def test_completed_trunk_sync_by_the_window_is_proved_not_applied(self):
+        window, old, new = self.synced_window("trunk-sync-window")
+        self.assertNotEqual(old, new)
+        response = self.reconcile(window)
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual((response.data["state"], response.data["outcome"]), ("closed", "reconciled"))
+        self.assertEqual(response.data["evidence"]["resolution"], "not-applied")
+        self.assertEqual(response.data["evidence"]["observedRefs"], {self.target: new})
+
+    def test_trunk_moved_after_its_sync_stays_ambiguous(self):
+        window, old, new = self.synced_window("trunk-sync-moved")
+        self.assertTrue(gitops.update_ref(self.fixture.authority, self.target, old, new))
+        response = self.reconcile(window)
+        self.assertTrue(response.ok, response.error)
+        self.assertEqual((response.data["state"], response.data["outcome"]), ("ambiguous", "ambiguous"))

@@ -835,9 +835,12 @@ class AuthorityService:
         All of these must hold, or the window stays ambiguous:
 
         * every authority journal row bound to the window's operation or
-          correlation is a complete ``sync`` for this authority (no publish,
-          trunk-provider, discard or unfinished sync), and no unbound row for
-          this authority was written after the window opened;
+          correlation is a complete ``sync`` for this authority (staging and
+          release rows name a ``branch``; managed trunk-only rows name a
+          ``targetRef``); there is no publish, trunk-provider, discard or
+          unfinished sync; and no row for this authority dated after the
+          window opened is unattributed or, from any other operation,
+          unresolved;
         * the operation dispatched no ``push`` and no ``update-ref --stdin``
           transaction (the form only promotion, restore and discard use);
         * no promotion on a protected target is ``intent`` or ``ambiguous``;
@@ -881,15 +884,25 @@ class AuthorityService:
                 bound = (details.get("operationId") == operation_id
                          or details.get("correlationId") == correlation_id)
                 if not bound:
-                    if (details.get("authority") == authority and "operationId" not in details
-                            and journal["created"] >= window["opened"]):
+                    # Any unattributed row, and any unresolved row from another
+                    # operation, for this authority since the window opened
+                    # may record a write; do not rely on admission alone.
+                    if (details.get("authority") == authority and journal["created"] >= window["opened"]
+                            and ("operationId" not in details or journal["state"] != "complete")):
                         return None
                     continue
                 if (journal["operation"] != "sync" or journal["state"] != "complete"
-                        or details.get("authority") != authority
-                        or type(details.get("branch")) is not str or type(details.get("new")) is not str):
+                        or details.get("authority") != authority or type(details.get("new")) is not str):
                     return None
-                synced[f"refs/heads/{details['branch']}"] = details["new"]
+                if details.get("topology") == "trunk-only":
+                    synced_ref = details.get("targetRef")
+                    if type(synced_ref) is not str or not synced_ref.startswith("refs/heads/"):
+                        return None
+                elif type(details.get("branch")) is str:
+                    synced_ref = f"refs/heads/{details['branch']}"
+                else:
+                    return None
+                synced[synced_ref] = details["new"]
             touched = set()
             for event in connection.execute(
                     "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'", (operation_id,)):
