@@ -625,5 +625,65 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertTrue(lanes)
 
 
+
+class LandingReleaseTrialTests(LaneCliCase):
+    """Public CLI only: lanes feed staging (an atomic group, then one lane through its landing batch) and releases go to main."""
+
+    def test_lanes_feed_staging_and_release_to_main(self):
+        pinned = self.open("alpha", "beta", "gamma")
+        for lane in ("alpha", "beta", "gamma"):
+            self.mint(f"worker-{lane}", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.mint("staging-s", ["staging"])
+        for lane in ("alpha", "beta", "gamma"):
+            self.task(lane, f"t-{lane}", f"worker-{lane}", {f"{lane}.txt": f"{lane} 1\n"})
+            self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
+        # Lanes feed staging: alpha and beta land together as a group, published upstream through the authority.
+        self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
+        candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
+        self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
+        self.assertEqual(self.ok("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])["state"], "applied")
+        self.assertEqual(self.ok("lanes", "group", "publish", candidate["candidate_id"])["state"], "applied")
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), candidate["commit"])
+        # One command releases staging to main under [lanes]: sync, prepare, plan, run, check, promote and publish.
+        self.ok("signer", "init")
+        main = self.fixture.head("main", self.fixture.upstream)
+        released = self.ok("release", "--publish")
+        release_head = self.fixture.head("main", self.fixture.upstream)
+        self.assertNotEqual(release_head, main)
+        self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/heads/main"), release_head)
+        self.assertEqual(git(self.fixture.authority, "rev-list", "--parents", "-n", "1", release_head).split()[1:], [main, candidate["commit"]])
+        self.assertTrue(released)
+        # One lane lands alone: refreshed onto the moved target, staged, then landed through its landing batch.
+        integration = git(self.fixture.authority, "rev-parse", "refs/heads/dev")
+        self.assertEqual(integration, self.fixture.head("dev", self.fixture.upstream))
+        self.assertEqual(self.ok("lanes", "refresh", "b1", "gamma", token=self.sessions["staging-s"])["kind"], "clean")
+        self.ok("lanes", "ready", "b1", "gamma", token=self.sessions["staging-s"])
+        staged = self.ok("lanes", "stage", "b1", token=self.sessions["staging-s"])["staged"]
+        self.assertEqual((staged["lane"], staged["target_head"]), ("gamma", integration))
+        authority = str(self.fixture.authority)
+        prepared = self.ok("batch", "prepare", "land-gamma", "--lanes", "gamma", "--authority", authority)
+        self.assertEqual((prepared["landing"]["stage_id"], prepared["base"]), (staged["stage_id"], integration))
+        landed = self.ok("stage", "land-gamma", "--lanes", "gamma")
+        target = git(self.fixture.authority, "rev-parse", "refs/heads/dev")
+        self.assertEqual(landed["candidates"][0]["commit"], target)
+        status = self.ok("lanes", "status")
+        self.assertEqual([(lane["lane"], lane["state"]) for lane in status["lanes"]],
+                         [("alpha", "integrated"), ("beta", "integrated"), ("gamma", "integrated")])
+        self.assertNotEqual(pinned, target)
+        # The landing is on the authority only: the one-command release follows the upstream and refuses an authority ahead of it.
+        status_name, error = self.refused("release")
+        self.assertEqual((status_name, error["code"]), ("blocked", "staging-ahead"))
+        # The release chain releases the authority's staging to main.
+        self.ok("batch", "prepare", "r-gamma", "--lanes", "release", "--authority", authority)
+        plan = self.ok("plan", "r-gamma", "--gate", "release")
+        self.assertEqual(plan["candidate"]["parents"], [release_head, target])
+        run = self.ok("run", plan["plan_id"])
+        self.assertEqual(self.ok("check", run["receipt_id"])["status"], "valid")
+        promoted = self.ok("promote", plan["plan_id"], "--receipt", run["receipt_id"])
+        self.assertEqual(promoted["state"], "landed")
+        self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/heads/main"), plan["candidate"]["commit"])
+
+
 if __name__ == "__main__":
     unittest.main()
