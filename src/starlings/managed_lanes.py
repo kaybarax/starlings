@@ -1847,3 +1847,122 @@ def _record_external_author(ctx, principals, context, row, head):
         if exc.code == "idempotency_conflict":
             return
         raise Failure("blocked", "accept-author-refused", f"the accepting coordinator could not be recorded as author of {head}: {exc}") from exc
+
+
+# Landing a single staged lane.
+#
+# A staged lane lands on the integration target through a 0.2 batch prepared
+# for exactly that stage, its landing batch: ``batch prepare <batch> --lanes
+# <lane>`` pins the stage's target head as the batch base and the staged tip
+# as the batch lane's frozen tip, and the unchanged batch machinery does the
+# rest. ``stage`` writes an ungated target under the same target lease,
+# release-window, park, provenance and hook guards as any batch stage; a
+# gated target gets a pending candidate that only ``plan``, ``run``,
+# ``check`` and ``promote`` can land. The functions below are the one
+# attachment point between the two models: they bind a landing batch to its
+# open lane stage and end that stage ``landed`` in the transaction that
+# records the landing.
+
+
+def landing_source(ctx, authority, lane, digest):
+    """The open stage a landing batch for ``lane`` would land, or None when ``lane`` names no managed lane.
+
+    Refuses unless the authority trusts the managed-lane policy being
+    prepared (``digest``), the integration target is the staging branch of
+    the staging and release pair, the lane has an open stage, and the stage
+    is still current: the lane is unparked, its recorded tip and its
+    authority ref hold the staged tip, and the target still holds the staged
+    target head.
+    """
+    c = ctx.store.connection
+    row = c.execute("SELECT * FROM lane_identities WHERE authority = ? AND (id = ? OR name = ?)",
+                    (str(authority), lane, lane)).fetchone()
+    if row is None:
+        return None
+    gov = governing(ctx, authority)
+    if managed_topology(gov.policy) is not None:
+        raise Failure("blocked", "trunk-promotion-required", "a managed trunk target is written only by the release promotion path; a single staged lane cannot land on it",
+                      {"lane": row["name"], "target_ref": gov.target_ref})
+    if digest != gov.digest:
+        raise Failure("blocked", "untrusted-policy", f"a landing batch must be prepared under the trusted policy of {gov.authority}; the policy being prepared has digest {digest}, the trusted one {gov.digest}",
+                      {"batch_digest": digest, "trusted_digest": gov.digest})
+    staged = open_stage(c, row["id"])
+    if staged is None:
+        raise Failure("blocked", "not-staged", f"managed lane {row['name']!r} has no open stage; mark it ready and stage it with starlings lanes stage first", {"lane": row["name"]})
+    reasons, _, _ = landing_reasons(c, gov.authority, row["name"], staged["tip"], staged["target_head"], gov.digest)
+    if reasons:
+        raise Failure("stale", "stale-source", "; ".join(reasons) + "; nothing was written", {"lane": row["name"], "stage": _stage_view(staged)})
+    target_head = _target_head(gov)
+    if target_head != staged["target_head"]:
+        raise Failure("stale", "target-moved", f"{gov.target_ref} moved to {target_head} since lane {row['name']!r} was staged against {staged['target_head']}; "
+                      "refresh the lane with starlings lanes refresh and land the refreshed stage",
+                      {"lane": row["name"], "stage": _stage_view(staged), "target_head": target_head})
+    return {"lane": row["name"], "lane_id": row["id"], "stage_id": staged["id"], "tip": staged["tip"],
+            "target_head": staged["target_head"], "target_ref": gov.target_ref, "lane_ref": lane_ref(row["name"])}
+
+
+def landing_reasons(c, authority, lane, tip, target_head, digest):
+    """Why a landing batch can no longer land ``tip`` of ``lane`` on ``target_head`` (empty when it still can).
+
+    Returns ``(reasons, verify, found)``: ``verify`` holds the ``(ref,
+    value)`` lines the landing ref transaction must check (the authority lane
+    ref at the staged tip) and ``found`` the observed sources. Callers run it
+    under the integration target's lease, which a refresh of the stage needs
+    too, so the stage cannot be replaced while it is held.
+    """
+    from .verifier import current_trust
+
+    reasons, verify, found = [], [], {}
+    trusted = current_trust(c, str(authority))
+    if trusted is None or trusted["digest"] != digest:
+        reasons.append(f"the trusted policy of {authority} is no longer the policy {digest} the landing batch was prepared under")
+    row = c.execute("SELECT * FROM lane_identities WHERE authority = ? AND name = ?", (str(authority), lane)).fetchone()
+    if row is None:
+        reasons.append(f"managed lane {lane!r} is unknown to {authority}")
+        return reasons, verify, found
+    staged = open_stage(c, row["id"])
+    found[f"stage:{lane}"] = staged["id"] if staged is not None else None
+    if staged is None or staged["tip"] != tip or staged["target_head"] != target_head:
+        reasons.append(f"managed lane {lane!r} has no open stage of tip {tip} against target head {target_head}")
+    park = open_park(c, row["id"])
+    if park is not None:
+        reasons.append(f"managed lane {lane!r} is parked ({park['reason']})")
+    recorded = current_tip(c, row["id"])
+    if recorded is None or recorded["tip"] != tip:
+        reasons.append(f"managed lane {lane!r} recorded tip is {recorded['tip'] if recorded else None}, not the staged tip {tip}")
+    ref = lane_ref(lane)
+    observed = gitops.ref_value(Path(authority), ref)
+    found[ref] = observed
+    verify.append((ref, tip))
+    if observed != tip:
+        reasons.append(f"{ref} in the authority is {observed}, not the staged tip {tip}")
+    return reasons, verify, found
+
+
+def landing_authors(ctx, b, lane, tip):
+    """The author principals of the work a landing batch adds, for an approval-only gate.
+
+    The rule is the group candidate's (``stage_groups.group_authors``): every
+    commit the lane adds over the batch base must be covered by a recorded
+    author or be a merge the authority made; otherwise the candidate is
+    unattributed and refused.
+    """
+    from . import stage_groups
+
+    row = ctx.store.connection.execute("SELECT id FROM lane_identities WHERE authority = ? AND name = ?", (b["authority"], lane)).fetchone()
+    if row is None:
+        raise Failure("blocked", "attribution-required", f"managed lane {lane!r} of landing batch {b['name']!r} is unknown")
+    value = {"members": [{"laneId": row["id"], "tip": tip}], "target_head": b["base"]}
+    authors, unattributed = stage_groups.group_authors(ctx.store, Path(b["authority"]), value)
+    if unattributed or not authors:
+        raise Failure("blocked", "attribution-required", f"the work managed lane {lane!r} adds over {b['base']} is not fully covered by recorded authors")
+    return tuple(sorted({item["principalId"] for item in authors}))
+
+
+def end_landed_stage(tx, b, lane, tip, now):
+    """End the open stage a landing batch landed as ``landed``, inside the caller's landing transaction."""
+    tx.execute(
+        "UPDATE lane_stages SET ended = ?, end_reason = 'landed' WHERE ended IS NULL AND tip = ? AND target_head = ? "
+        "AND lane_id = (SELECT id FROM lane_identities WHERE authority = ? AND name = ?)",
+        (now, tip, b["base"], b["authority"], lane),
+    )

@@ -11,7 +11,7 @@ import tomllib
 
 from . import gitops, signer, topology
 from .adapters import host as adapters_host
-from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs, refuse_trusted_managed_lanes
+from .batches import Failure, check_object, check_text, default_owner, identity, invalid, landing_lane, load_batch, managed_batch_kind, refs, refuse_trusted_managed_lanes
 from .contracts import ApprovalPlan, BoundApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, RetryBoundPlan, RetryPlan, plan_from_dict
 from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
@@ -613,6 +613,12 @@ def approval_authors(ctx, b, gate, candidate, frozen):
         row = c.execute("SELECT assembly FROM candidates WHERE id=?", (candidate.id,)).fetchone()
         if row is None:
             raise Failure("blocked", "attribution-required", "staging candidate has no canonical assembly attribution")
+        if managed_batch_kind(c, b) == "landing":
+            # The landing batch of one managed lane: its authors are the lane's
+            # recorded author principals of the work it adds.
+            from . import managed_lanes
+            own = landing_lane(c, b)
+            return managed_lanes.landing_authors(ctx, b, own["name"], own["frozen"])
         assembly = json.loads(row["assembly"])
         if assembly.get("resolutions"):
             raise Failure("blocked", "attribution-required", "staging candidate contains a resolution without canonical resolver principal attribution")
@@ -690,7 +696,7 @@ def plan(ctx, batch, gate, candidate_id=None, *, release_permit=None):
     trusted = current_trust(c, b["authority"])
     if trusted is None:
         raise Failure("blocked", "untrusted-policy", f"no trusted policy for authority {b['authority']}; run starlings policy trust first")
-    refuse_trusted_managed_lanes(ctx, b, f"{gate} planning")
+    refuse_trusted_managed_lanes(ctx, b, f"{gate} planning", allow={"staging": ("landing",), "release": ("release",)}.get(gate, ()))
     if trusted["digest"] != b["policy_digest"]:
         raise Failure("blocked", "untrusted-policy", f"batch {batch!r} recorded policy digest {b['policy_digest']} but the trusted policy for {b['authority']} is {trusted['digest']}", {"batch_digest": b["policy_digest"], "trusted_digest": trusted["digest"]})
     policy = trusted_policy(ctx, trusted["digest"])
