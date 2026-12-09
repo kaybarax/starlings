@@ -311,16 +311,23 @@ def write_tips(ctx, gov, leases, moves, *, batch, operation_id=None):
 def reconcile(ctx, gov, leases, row):
     """Finish or drop an in-flight tip write, then require the ref to match the recorded tip.
 
-    A lane ref that differs from the record and is not explained by an intent
-    was moved by something other than the authority: the lane is parked as
-    ``lane-diverged`` and the caller stops.
+    Only a caller holding the lane lease (``leases`` non-empty) may finish or
+    drop a recorded intent. A caller without it never writes an intent's
+    outcome: it reports the write as in flight (``blocked/write-in-flight``)
+    and leaves the intent to the next lease holder. A lane ref that differs
+    from the record and is not explained by an intent was moved by something
+    other than the authority: the lane is parked as ``lane-diverged`` and the
+    caller stops.
     """
     c = ctx.store.connection
     ref = lane_ref(row["name"])
+    # Read the intent before the ref: a writer records its intent before it moves the ref.
+    intent = c.execute("SELECT * FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone()
     actual = gitops.ref_value(gov.authority, ref)
     actions = []
-    intent = c.execute("SELECT * FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone()
     if intent is not None:
+        if not leases:
+            raise _in_flight(row, intent)
         if actual == intent["new_tip"]:
             with ctx.store.transaction() as tx:
                 _check_leases(ctx, tx, leases)
@@ -334,6 +341,14 @@ def reconcile(ctx, gov, leases, row):
             actions.append({"lane": row["name"], "action": "dropped", "tip": actual})
     tip = current_tip(c, row["id"])
     recorded = tip["tip"] if tip is not None else None
+    if actual != recorded and not leases:
+        # A leaseless reader may have read no intent just before a writer
+        # recorded one and moved the ref: read the intent, then the record, again.
+        again = c.execute("SELECT * FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone()
+        if again is not None:
+            raise _in_flight(row, again)
+        tip = current_tip(c, row["id"])
+        recorded = tip["tip"] if tip is not None else None
     if actual != recorded:
         park = park_lane(ctx, row["id"], "lane-diverged", {
             "ref": ref, "recorded": recorded, "observed": actual,
@@ -342,6 +357,11 @@ def reconcile(ctx, gov, leases, row):
         raise Failure("blocked", "lane-diverged", f"{ref} is {actual} but the recorded lane tip is {recorded}; the lane is parked and nothing was written",
                       {"lane": row["name"], "park": park_view(park)})
     return actions
+
+
+def _in_flight(row, intent):
+    return Failure("blocked", "write-in-flight", f"lane {row['name']!r} has a tip write in flight; only its lane lease holder may finish or drop it",
+                   {"lane": row["name"], "intent": {"old_tip": intent["old_tip"], "new_tip": intent["new_tip"], "cause": intent["cause"]}})
 
 
 def open_batch_row(c, authority):
@@ -437,10 +457,13 @@ def open_batch(ctx, authority, batch, lanes, *, owner=None, seconds=600):
         raise invalid("--lanes: each lane may be named once")
     _target_unparked(ctx, gov)
     for row in rows:
-        # Refuse a diverged lane before recording the batch. A lane with an
-        # in-flight write is reconciled under its lease when it joins.
-        if c.execute("SELECT 1 FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone() is None:
+        # Refuse a diverged lane before recording the batch, without writing.
+        # A lane with an in-flight write is reconciled under its lease when it joins.
+        try:
             reconcile(ctx, gov, [], row)
+        except Failure as exc:
+            if exc.code != "write-in-flight":
+                raise
     pinned = gitops.resolve(gov.authority, gov.target_ref)
     if pinned is None:
         raise invalid(f"authority has no integration target {gov.target_ref}")
@@ -603,26 +626,33 @@ def assign_task(ctx, authority, batch, lane, task, *, principal, harness=None, o
         existing = c.execute(
             "SELECT a.* FROM lane_assignments a JOIN lane_identities i ON i.id = a.lane_id WHERE i.authority = ? AND a.task = ? "
             "AND NOT EXISTS (SELECT 1 FROM lane_assignments s WHERE s.supersedes = a.id)", (str(gov.authority), task)).fetchone()
-        if existing is not None:
-            if (existing["lane_id"], existing["principal_id"], existing["harness"]) == (row["id"], principal, harness):
-                return "ok", _assignment_view(existing, worktree, branch, repeated=True)
-            raise Failure("conflict", "claimed", f"task {task!r} is already assigned to {existing['principal_id']!r} in lane {existing['lane_id']}")
-        _unparked(c, row)
-        reconcile(ctx, gov, [lease], row)
-        start = current_tip(c, row["id"])["tip"]
-        assignment_id = "asg_" + secrets.token_hex(16)
-        with ctx.store.transaction() as tx:
-            _check_leases(ctx, tx, [lease])
-            tx.execute("INSERT INTO lane_assignments(id, lane_id, task, principal_id, harness, start_tip, supersedes, created) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
-                       (assignment_id, row["id"], task, principal, harness, start, _now(ctx)))
-            created = tx.execute("SELECT * FROM lane_assignments WHERE id = ?", (assignment_id,)).fetchone()
+        repeated = existing is not None
+        if repeated:
+            if included_handoff(c, existing["lane_id"], task) is not None:
+                # Task names are unique per authority: an included task is never reassigned.
+                raise Failure("conflict", "task-included", f"task {task!r} was already included in lane {existing['lane_id']}; task names are unique per authority")
+            if (existing["lane_id"], existing["principal_id"], existing["harness"]) != (row["id"], principal, harness):
+                raise Failure("conflict", "claimed", f"task {task!r} is already assigned to {existing['principal_id']!r} in lane {existing['lane_id']}")
+            created, start = existing, existing["start_tip"]
+        else:
+            _unparked(c, row)
+            reconcile(ctx, gov, [lease], row)
+            start = current_tip(c, row["id"])["tip"]
+            assignment_id = "asg_" + secrets.token_hex(16)
+            with ctx.store.transaction() as tx:
+                _check_leases(ctx, tx, [lease])
+                tx.execute("INSERT INTO lane_assignments(id, lane_id, task, principal_id, harness, start_tip, supersedes, created) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                           (assignment_id, row["id"], task, principal, harness, start, _now(ctx)))
+                created = tx.execute("SELECT * FROM lane_assignments WHERE id = ?", (assignment_id,)).fetchone()
     finally:
         _release(ctx, [lease])
-    mirror = mirror_path(ctx, gov)
-    gitops.fetch(mirror, gov.authority, f"+{lane_ref(row['name'])}:refs/remotes/authority-lanes/{row['name']}")
-    worktree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    gitops.add_worktree(mirror, worktree, branch, start)
-    return "ok", _assignment_view(created, worktree, branch)
+    # Also on a repeat, so an assignment recorded before a crash still gets its worktree.
+    if not worktree.exists():
+        mirror = mirror_path(ctx, gov)
+        gitops.fetch(mirror, gov.authority, f"+{lane_ref(row['name'])}:refs/remotes/authority-lanes/{row['name']}")
+        worktree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gitops.add_worktree(mirror, worktree, branch, start)
+    return "ok", _assignment_view(created, worktree, branch, repeated=repeated)
 
 
 def reassign_task(ctx, authority, lane, task, *, principal, harness=None, reason):
@@ -798,6 +828,9 @@ def publish_lanes(ctx, authority, *, owner=None, seconds=600):
             if outcome["status"] != 0:
                 raise Failure("stale", "publish-refused", "the upstream refused the lane branch push; nothing was published or recorded",
                               {"push": outcome, "branches": [branch for _, branch, _, _ in updates]})
+            # Record the value each push actually replaced, as the upstream reported it.
+            replaced = outcome.get("replaced", {})
+            updates = [(row, branch, tip, replaced.get(branch, before)) for row, branch, tip, before in updates]
         with ctx.store.transaction() as tx:
             now = _now(ctx)
             for row, branch, tip, before in recovered + updates:
@@ -842,13 +875,16 @@ def explain_lane_movement(ctx, gov, row, branch, observed, expected):
     return {"lane": row["name"], "branch": branch, "expected": expected, "observed": observed, **movement, "park": park_view(park)}
 
 
-def verify_lanes(ctx, authority):
+def verify_lanes(ctx, authority, *, owner=None, seconds=600):
     """Check every managed lane against what the authority recorded, parking and explaining any difference.
 
-    The authority lane ref must equal the recorded tip (or be explained by an
-    in-flight write). With mirror publication each upstream lane branch must
-    hold the tip the authority last published there, or the authority's own
-    current tip (a publication that landed before its record). Any other
+    Each lane is checked under its lane lease, so an in-flight write is
+    finished or dropped only by a lease holder; a lane whose lease another
+    operation holds is reported under ``deferred`` and checked on the next
+    sync. The authority lane ref must equal the recorded tip. With mirror
+    publication each upstream lane branch must hold the tip the authority
+    last published there, or the authority's own current tip (a publication
+    that landed before its record, recorded here under the lease). Any other
     value is movement the authority did not make: the lane is parked as
     ``external-movement`` with how it moved, including a merge into the lane
     branch such as a provider pull-request merge. Independent lanes are not
@@ -856,42 +892,50 @@ def verify_lanes(ctx, authority):
     """
     from . import upstream
 
+    owner = owner or default_owner()
     gov = governing(ctx, authority)
     c = ctx.store.connection
-    rows = _lanes_with_tips(c, gov)
-    verified, parked = [], []
-    for row in rows:
-        if c.execute("SELECT 1 FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone() is not None:
-            verified.append({"lane": row["name"], "state": "write-in-flight"})
-            continue
-        try:
-            reconcile(ctx, gov, [], row)
-        except Failure as exc:
-            parked.append({"lane": row["name"], "ref": lane_ref(row["name"]), "kind": exc.code, **exc.data["park"]["detail"], "park": exc.data["park"]})
-    if _require_mirror_publication(gov):
-        candidates = [row for row in rows if row["name"] not in {item["lane"] for item in parked}]
-        remote = upstream.lane_branch_heads(gov.authority, gov.policy["authority"]["upstream"], [lane_branch(row["name"]) for row in candidates])
-        recovered = []
-        for row in candidates:
-            branch = lane_branch(row["name"])
-            last = last_publication(c, row["id"])
-            expected = last["tip"] if last is not None else None
-            tip = current_tip(c, row["id"])["tip"]
-            observed = remote[branch]
-            if observed == expected:
-                verified.append({"lane": row["name"], "branch": branch, "state": "published" if observed else "unpublished", "tip": observed})
-            elif observed == tip:
-                recovered.append((row, branch, tip, expected))
-                verified.append({"lane": row["name"], "branch": branch, "state": "published", "tip": tip, "recovered": True})
-            else:
-                parked.append(explain_lane_movement(ctx, gov, row, branch, observed, expected))
-        if recovered:
-            with ctx.store.transaction() as tx:
-                for row, branch, tip, before in recovered:
-                    _record_publication(tx, row["id"], branch, tip, before, _now(ctx))
-    else:
-        verified.extend({"lane": row["name"], "state": "authority"} for row in rows if row["name"] not in {item["lane"] for item in parked})
-    return "ok", {"publication": gov.mode.publication, "verified": verified, "parked": parked}
+    verified, parked, deferred = [], [], []
+    held = _hold_lanes(ctx, gov, _lanes_with_tips(c, gov), owner, seconds, deferred)
+    leases = [lease for _, lease in held]
+    try:
+        checked = []
+        for row, lease in sorted(held, key=lambda item: item[0]["name"]):
+            try:
+                reconcile(ctx, gov, [lease], row)
+            except Failure as exc:
+                if exc.code != "lane-diverged":
+                    deferred.append({"lane": row["name"], "reason": exc.code, "message": exc.message})
+                    continue
+                parked.append({"lane": row["name"], "ref": lane_ref(row["name"]), "kind": exc.code, **exc.data["park"]["detail"], "park": exc.data["park"]})
+                continue
+            checked.append(row)
+        if _require_mirror_publication(gov):
+            remote = upstream.lane_branch_heads(gov.authority, gov.policy["authority"]["upstream"], [lane_branch(row["name"]) for row in checked])
+            recovered = []
+            for row in checked:
+                branch = lane_branch(row["name"])
+                last = last_publication(c, row["id"])
+                expected = last["tip"] if last is not None else None
+                tip = current_tip(c, row["id"])["tip"]
+                observed = remote[branch]
+                if observed == expected:
+                    verified.append({"lane": row["name"], "branch": branch, "state": "published" if observed else "unpublished", "tip": observed})
+                elif observed == tip:
+                    recovered.append((row, branch, tip, expected))
+                    verified.append({"lane": row["name"], "branch": branch, "state": "published", "tip": tip, "recovered": True})
+                else:
+                    parked.append(explain_lane_movement(ctx, gov, row, branch, observed, expected))
+            if recovered:
+                with ctx.store.transaction() as tx:
+                    _check_leases(ctx, tx, leases)
+                    for row, branch, tip, before in recovered:
+                        _record_publication(tx, row["id"], branch, tip, before, _now(ctx))
+        else:
+            verified.extend({"lane": row["name"], "state": "authority"} for row in checked)
+    finally:
+        _release(ctx, leases)
+    return "ok", {"publication": gov.mode.publication, "verified": verified, "parked": parked, "deferred": deferred}
 
 
 def review_satisfied(store, lane_id, task, head):
@@ -1019,7 +1063,9 @@ def _review_reasons(ctx, gov, row, target_head):
             if not ok:
                 reasons.append({"code": reason, "task": RESOLUTION_TASK, "head": tip["tip"]})
         elif tip["cause"] == "accept-external":
-            reasons.append({"code": "unreviewed", "head": tip["tip"]})
+            ok, reason = review_satisfied(ctx.store, row["id"], EXTERNAL_TASK, tip["tip"])
+            if not ok:
+                reasons.append({"code": reason, "task": EXTERNAL_TASK, "head": tip["tip"]})
     return reasons
 
 
@@ -1121,7 +1167,11 @@ def staging_lease(ctx, gov, owner, seconds):
     from . import release_windows
 
     def admit(connection):
+        from . import staging_queue
+
         release_windows.require_write_admission(ctx.store, str(gov.authority), None, connection=connection)
+        # Durable stage requests queued behind a release window drain first.
+        staging_queue.require_no_backlog(connection, str(gov.authority))
 
     try:
         return ctx.store.acquire(f"target:{gov.authority}:{gov.target_ref}", owner, seconds, admission_check=admit)
@@ -1172,11 +1222,13 @@ def stage(ctx, authority, batch, *, owner=None, seconds=600):
         result["order"] = [{"lane": item["name"], "seq": item["seq"], "first_ready": item["first_ready"]} for item in order]
         for ready in order:
             row = load_lane(c, gov.authority, ready["lane_id"])
+            # A held lane lease does not make readiness stale: first-ready
+            # order is kept, so staging stops rather than passing this lane.
             try:
                 lane_hold = lane_lease(ctx, gov, row["id"], owner, seconds)
             except Failure as exc:
-                result["skipped"].append({"lane": row["name"], "seq": ready["seq"], "reason": exc.code})
-                continue
+                raise Failure("blocked", "lease-held", f"first-ready lane {row['name']!r} is busy; nothing was staged: {exc.message}",
+                              {"lane": row["name"], "seq": ready["seq"], "skipped": result["skipped"]}) from exc
             try:
                 ctx.hook("managed-stage-candidate", {"batch": batch, "lane": row["name"], "seq": ready["seq"]})
                 stale = revalidate(ctx, gov, b, row, ready, [lease, lane_hold])
@@ -1268,9 +1320,12 @@ def _refresh_plan(gov, tip, target_head):
     tree, conflicts = gitops.merge(gov.authority, tip, target_head)
     if conflicts:
         return {"kind": "conflict", "paths": conflicts}
-    base = gitops.merge_base(gov.authority, tip, target_head)
-    lane_paths = set(gitops.changed_paths(gov.authority, base, tip))
-    target_paths = set(gitops.changed_paths(gov.authority, base, target_head))
+    bases = gitops.merge_bases(gov.authority, tip, target_head)
+    if len(bases) != 1:
+        # Criss-cross history: one base cannot show the lane's changes are untouched.
+        return {"kind": "review", "tree": tree, "paths": [], "merge_bases": bases}
+    lane_paths = set(gitops.changed_paths(gov.authority, bases[0], tip))
+    target_paths = set(gitops.changed_paths(gov.authority, bases[0], target_head))
     overlap = sorted(lane_paths & target_paths)
     # Disjoint paths: the merge leaves every reviewed lane change byte-for-byte
     # as reviewed, so the refresh needs no new review.
@@ -1305,6 +1360,7 @@ def refresh(ctx, authority, batch, lane, *, owner=None, seconds=600):
     leases = [target_lease, lease]
     try:
         ctx.hook("managed-refresh-lease", {"batch": batch, "lane": row["name"]})
+        _target_unparked(ctx, gov)
         _unparked(c, row)
         reconcile(ctx, gov, leases, row)
         target_head = _target_head(gov)
@@ -1339,7 +1395,16 @@ def refresh(ctx, authority, batch, lane, *, owner=None, seconds=600):
         write_tips(ctx, gov, leases, [(row, tip, new, "refresh")], batch=batch)
         result["tip"] = new
         if staged is not None and plan["kind"] == "clean":
-            result["restaged"] = _restage(ctx, gov, leases, staged, row, new, target_head)
+            # Re-staging is staging: recheck everything revalidation checks
+            # that the refresh did not just establish.
+            stale = _restage_reasons(ctx, gov, b, row, target_head)
+            if stale:
+                with ctx.store.transaction() as tx:
+                    _check_leases(ctx, tx, leases)
+                    tx.execute("UPDATE lane_stages SET ended = ?, end_reason = 'refresh-stale' WHERE id = ? AND ended IS NULL", (_now(ctx), staged["id"]))
+                result.update({"ended_stage": staged["id"], "restage_refused": stale})
+            else:
+                result["restaged"] = _restage(ctx, gov, leases, staged, row, new, target_head)
         return "ok", result
     finally:
         _release(ctx, leases)
@@ -1357,6 +1422,23 @@ def _resolution_worktree(ctx, gov, row, branch, tip, target_head):
     return {"branch": branch, "worktree": str(worktree), "tip": tip, "target_head": target_head, "review_task": RESOLUTION_TASK}
 
 
+def _restage_reasons(ctx, gov, b, row, target_head):
+    """What would make re-staging a refreshed lane stale: batch, park, reviews and prerequisites."""
+    c = ctx.store.connection
+    stale = []
+    if load_batch(c, gov, b["name"])["ended"] is not None:
+        stale.append({"code": "batch-ended"})
+    park = open_park(c, row["id"])
+    if park is not None:
+        stale.append({"code": "lane-parked", "park": park_view(park)})
+    for reason in _review_reasons(ctx, gov, row, target_head):
+        stale.append({**reason, "code": "review-stale", "review": reason["code"]})
+    dependencies_ok, dependency_reasons = prerequisites_satisfied(ctx, gov, row)
+    if not dependencies_ok:
+        stale.append({"code": "prerequisites-unsatisfied", "reasons": list(dependency_reasons)})
+    return stale
+
+
 def _restage(ctx, gov, leases, staged, row, tip, target_head):
     """Replace a stage with one on the refreshed tip, keeping its first-ready position."""
     stage_id = "lstage_" + secrets.token_hex(16)
@@ -1372,15 +1454,32 @@ def _restage(ctx, gov, leases, staged, row, tip, target_head):
         return {"lane": row["name"], **_stage_view(tx.execute("SELECT * FROM lane_stages WHERE id = ?", (stage_id,)).fetchone())}
 
 
-def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=600):
-    """Clear a refresh park with an exactly reviewed resolution head.
+RESOLUTION_REF_PREFIX = "refs/starlings/@resolutions/"
+
+
+def _refresh_park(c, row):
+    park = open_park(c, row["id"])
+    if park is None or park["reason"] not in ("refresh-conflict", "refresh-review"):
+        raise Failure("blocked", "no-refresh-park", f"lane {row['name']!r} has no open refresh park", {"park": park_view(park)})
+    return park
+
+
+def _resolution_ref(row, park):
+    return f"{RESOLUTION_REF_PREFIX}{row['name']}/{park['id']}"
+
+
+def submit_resolution(ctx, authority, batch, lane, head, *, context, actor, owner=None, seconds=600):
+    """Submit a refresh resolution head and record who resolved it.
 
     The head must descend from both the parked lane tip and the target head
-    the park recorded, and carry a passing review of that exact head recorded
-    under the task name ``@refresh``. The head becomes the lane tip (cause
-    ``resolve``) and the park is resolved; the lane then becomes ready again
-    through ``mark_ready``.
+    the park recorded. ``actor`` (a session principal or the account context,
+    with the ``worker`` role) is recorded as an author of the exact head under
+    the task name ``@refresh``, so the resolver can never review its own
+    resolution, and the head is pinned for the park. Only a submitted head can
+    resolve the park.
     """
+    from . import principals
+
     owner = owner or default_owner()
     gov = governing(ctx, authority)
     c = ctx.store.connection
@@ -1389,9 +1488,7 @@ def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=60
     check_object(head, "--head")
     lease = lane_lease(ctx, gov, row["id"], owner, seconds)
     try:
-        park = open_park(c, row["id"])
-        if park is None or park["reason"] not in ("refresh-conflict", "refresh-review"):
-            raise Failure("blocked", "no-refresh-park", f"lane {row['name']!r} has no open refresh park", {"park": park_view(park)})
+        park = _refresh_park(c, row)
         detail = json.loads(park["detail_json"])
         if gitops.resolve(gov.authority, head) != head:
             mirror = mirror_path(ctx, gov)
@@ -1404,6 +1501,47 @@ def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=60
             if not gitops.is_ancestor(gov.authority, required, head):
                 raise Failure("invalid", "ancestry", f"resolution head {head} does not descend from {label} {required}; nothing was written",
                               {"head": head, "required": required})
+        ref = _resolution_ref(row, park)
+        current = gitops.ref_value(gov.authority, ref)
+        if current != head:
+            try:
+                principals.record_author(ctx.store, context, actor, lane_id=row["id"], task=RESOLUTION_TASK, head=head)
+            except principals.PrincipalError as exc:
+                raise Failure("blocked", "resolution-author-refused", f"the resolver could not be recorded as author of {head}: {exc}", {"head": head}) from exc
+            if not gitops.update_ref(gov.authority, ref, head, current or gitops.zero(gov.authority), "starlings: refresh resolution"):
+                raise Failure("stale", "stale", f"{ref} moved during the submission; submit again")
+    finally:
+        _release(ctx, [lease])
+    return "ok", {"batch": batch, "lane": row["name"], "head": head, "park_id": park["id"], "review_task": RESOLUTION_TASK, "repeated": current == head}
+
+
+def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=600):
+    """Clear a refresh park with a submitted, exactly reviewed resolution head.
+
+    The head must be the one ``submit_resolution`` pinned for the park (which
+    checked its ancestry and recorded the resolver as its author) and carry a
+    passing review of that exact head under the task name ``@refresh`` by
+    someone other than its authors. The head becomes the lane tip (cause
+    ``resolve``) and the park is resolved; the lane then becomes ready again
+    through ``mark_ready``.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    check_object(head, "--head")
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    try:
+        park = _refresh_park(c, row)
+        submitted = gitops.ref_value(gov.authority, _resolution_ref(row, park))
+        if submitted != head:
+            raise Failure("blocked", "resolution-not-submitted", f"resolution head {head} was not submitted for park {park['id']}; submit it first",
+                          {"head": head, "submitted": submitted})
+        detail = json.loads(park["detail_json"])
+        for required in (detail["tip"], detail["target_head"]):
+            if not gitops.is_ancestor(gov.authority, required, head):
+                raise Failure("invalid", "ancestry", f"resolution head {head} does not descend from {required}; nothing was written", {"head": head, "required": required})
         ok, reason = review_satisfied(ctx.store, row["id"], RESOLUTION_TASK, head)
         if not ok:
             raise Failure("blocked", "resolution-unreviewed", f"resolution head {head} needs an exact passing review under {RESOLUTION_TASK!r}", {"reason": reason, "head": head})
@@ -1417,3 +1555,140 @@ def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=60
     finally:
         _release(ctx, [lease])
     return "ok", {"batch": batch, "lane": row["name"], "old": tip, "tip": head, "park_id": park["id"]}
+
+
+# Reviews of an accepted outside tip are recorded under this task name.
+EXTERNAL_TASK = "@external"
+DISCARDED_REF_PREFIX = "refs/discarded/lanes/"
+
+
+def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=None, seconds=600):
+    """Resolve a ``lane-diverged`` or ``external-movement`` park; coordinator only, always audited.
+
+    ``action`` is ``discard`` or ``accept``:
+
+    - ``discard`` keeps the recorded lane tip. A diverged authority lane ref is
+      moved back to it (the outside commit is kept under
+      ``refs/discarded/lanes/<lane>/<park ID>``). For an upstream lane branch
+      Starlings never force-pushes: the park resolves only when the branch
+      again holds the tip the authority last published there, or is absent,
+      in which case the recorded tip is pushed (non-forced) and recorded.
+    - ``accept`` makes the outside commit the lane tip (cause
+      ``accept-external``) and, for an upstream branch, records it as the
+      published value. The accepting coordinator is recorded as an author of
+      that exact head under the task name ``@external``, and the lane cannot be
+      ready until someone else records a passing review of it.
+
+    The park must still describe the current state; anything that moved since
+    is refused and nothing is written.
+    """
+    from . import audit, principals, upstream
+
+    check_text(reason, "--reason")
+    if action not in ("discard", "accept"):
+        raise invalid("--action: expected discard or accept")
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    row = load_lane(c, gov.authority, lane)
+    park = open_park(c, row["id"])
+    allowed = "coordinator" in context.roles
+    record = principals._audit_context(context, "lane.park.resolve", context.principal_id, "coordinator", allowed)
+
+    def audited(outcome, **fields):
+        audit.append(ctx.store, record, "lane-park-resolution", laneId=row["id"], parkId=park["id"] if park else None,
+                     parkReason=park["reason"] if park else None, action=action, reviewReason=reason, outcome=outcome, **fields)
+
+    if not allowed:
+        audited("denied")
+        raise Failure("blocked", "policy_denied", "resolving a lane park requires the coordinator role")
+    if park is None or park["reason"] not in ("lane-diverged", "external-movement"):
+        raise Failure("blocked", "no-movement-park", f"lane {row['name']!r} has no open lane-diverged or external-movement park", {"park": park_view(park)})
+    detail = json.loads(park["detail_json"])
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    try:
+        if c.execute("SELECT 1 FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone() is not None:
+            raise Failure("blocked", "write-in-flight", f"lane {row['name']!r} has a tip write in flight; reconcile it first")
+        recorded = current_tip(c, row["id"])["tip"]
+        ref = lane_ref(row["name"])
+        actual = gitops.ref_value(gov.authority, ref)
+        resolution = {"action": action, "reason": reason, "by": context.principal_id}
+        if park["reason"] == "lane-diverged":
+            observed = detail["observed"]
+            if actual != observed or recorded != detail["recorded"]:
+                raise Failure("stale", "park-outdated", f"{ref} or the recorded tip changed since the park; nothing was written",
+                              {"ref": actual, "recorded": recorded, "park": park_view(park)})
+            if action == "discard":
+                updates = [(ref, recorded, observed or gitops.zero(gov.authority))]
+                if observed is not None:
+                    updates.append((f"{DISCARDED_REF_PREFIX}{row['name']}/{park['id']}", observed, gitops.zero(gov.authority)))
+                ok, error = gitops.ref_transaction(gov.authority, [], updates, "starlings: discard outside lane movement")
+                if not ok:
+                    raise Failure("stale", "lane-moved", f"{ref} moved during the resolution; nothing was written", {"error": error})
+                resolution.update({"tip": recorded, "discarded": observed})
+            else:
+                if observed is None:
+                    raise Failure("blocked", "nothing-to-accept", f"{ref} was deleted; only discard restores it")
+                _record_external_author(ctx, principals, context, row, observed)
+                with ctx.store.transaction() as tx:
+                    _check_leases(ctx, tx, [lease])
+                    _append_tip(tx, row["id"], recorded, observed, "accept-external", None, park["id"], _now(ctx))
+                resolution.update({"tip": observed, "review_task": EXTERNAL_TASK})
+        else:
+            if actual != recorded:
+                raise Failure("stale", "park-outdated", f"{ref} differs from the recorded tip; reconcile the lane first", {"ref": actual, "recorded": recorded})
+            url = gov.policy["authority"]["upstream"]
+            branch, expected, observed = detail["branch"], detail["expected"], detail["observed"]
+            remote = upstream.lane_branch_heads(gov.authority, url, [branch])[branch]
+            if action == "discard":
+                if remote is None:
+                    # Absent again: recreate it with the recorded tip (non-forced create).
+                    outcome = upstream.push_lane_branches(gov.authority, url, [(branch, recorded)])
+                    if outcome["status"] != 0:
+                        raise Failure("stale", "publish-refused", "the upstream refused the lane branch push; nothing was recorded", {"push": outcome})
+                    with ctx.store.transaction() as tx:
+                        _check_leases(ctx, tx, [lease])
+                        _record_publication(tx, row["id"], branch, recorded, None, _now(ctx))
+                    resolution.update({"tip": recorded, "republished": True})
+                elif remote == expected or remote == recorded:
+                    if remote == recorded and expected != recorded:
+                        with ctx.store.transaction() as tx:
+                            _check_leases(ctx, tx, [lease])
+                            _record_publication(tx, row["id"], branch, recorded, expected, _now(ctx))
+                    resolution.update({"tip": recorded, "restored": remote})
+                else:
+                    raise Failure("blocked", "upstream-still-moved",
+                                  f"upstream {branch} is {remote}; Starlings never force-pushes, so restore it to {expected} (or delete it) and resolve again",
+                                  {"branch": branch, "remote": remote, "expected": expected})
+            else:
+                if observed is None:
+                    raise Failure("blocked", "nothing-to-accept", f"upstream {branch} was deleted; only discard restores it")
+                if remote != observed:
+                    raise Failure("stale", "park-outdated", f"upstream {branch} is now {remote}, not the parked {observed}; nothing was written",
+                                  {"remote": remote, "park": park_view(park)})
+                if gitops.resolve(gov.authority, observed) != observed:
+                    upstream.fetch_lane_branches(gov.authority, url, [branch])
+                _record_external_author(ctx, principals, context, row, observed)
+                write_tips(ctx, gov, [lease], [(row, recorded, observed, "accept-external")], batch=None, operation_id=park["id"])
+                with ctx.store.transaction() as tx:
+                    _check_leases(ctx, tx, [lease])
+                    _record_publication(tx, row["id"], branch, observed, expected, _now(ctx))
+                resolution.update({"tip": observed, "review_task": EXTERNAL_TASK})
+        with ctx.store.transaction() as tx:
+            _check_leases(ctx, tx, [lease])
+            tx.execute("UPDATE lane_parks SET resolved = ?, resolution_json = ? WHERE id = ? AND resolved IS NULL",
+                       (_now(ctx), json.dumps(resolution, sort_keys=True), park["id"]))
+            audit.append(ctx.store, record, "lane-park-resolution", connection=tx, laneId=row["id"], parkId=park["id"], parkReason=park["reason"],
+                         action=action, recordedTip=recorded, observedTip=detail.get("observed"), reviewReason=reason, outcome="resolved")
+    finally:
+        _release(ctx, [lease])
+    return "ok", {"lane": row["name"], "park_id": park["id"], "park_reason": park["reason"], **resolution}
+
+
+def _record_external_author(ctx, principals, context, row, head):
+    try:
+        principals.record_author(ctx.store, context, context, lane_id=row["id"], task=EXTERNAL_TASK, head=head)
+    except principals.PrincipalError as exc:
+        if exc.code == "idempotency_conflict":
+            return
+        raise Failure("blocked", "accept-author-refused", f"the accepting coordinator could not be recorded as author of {head}: {exc}") from exc

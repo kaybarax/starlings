@@ -216,7 +216,25 @@ def push_lane_branches(authority, url, updates):
     Returns the porcelain outcome; a rejected push changes nothing upstream.
     """
     pushed = run(authority, "push", "--atomic", "--porcelain", "--", url, *(f"{commit}:refs/heads/{branch}" for branch, commit in updates))
-    return {"status": pushed.returncode, "output": redact(pushed.stdout.strip()), "error": redact(pushed.stderr.strip())}
+    return {"status": pushed.returncode, "output": redact(pushed.stdout.strip()), "error": redact(pushed.stderr.strip()),
+            "replaced": _pushed_old_values(authority, pushed.stdout) if pushed.returncode == 0 else {}}
+
+
+def _pushed_old_values(authority, porcelain):
+    """Map each pushed branch to the value the upstream held when the push landed (None for a new branch)."""
+    replaced = {}
+    for line in porcelain.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 3 or ":refs/heads/" not in fields[1]:
+            continue
+        branch = fields[1].split(":refs/heads/", 1)[1]
+        summary = fields[2].split(" ", 1)[0]
+        if summary == "[new" or fields[2].startswith("[new branch]"):
+            replaced[branch] = None
+        elif ".." in summary:
+            old = summary.split("..", 1)[0]
+            replaced[branch] = gitops.resolve(authority, old) if re.fullmatch(r"[0-9a-f]{4,64}", old) else None
+    return replaced
 
 
 def ahead(authority, ours, theirs):
@@ -1676,7 +1694,13 @@ def _verify_managed_lanes(ctx, authority):
     if trusted is None or not lane_mode(trusted_policy(ctx, trusted["digest"])).managed:
         return None
     from . import managed_lanes
-    return managed_lanes.verify_lanes(ctx, path)[1]
+    try:
+        return managed_lanes.verify_lanes(ctx, path)[1]
+    except (Failure, gitops.GitError) as exc:
+        # The targets have already moved and been journalled: a lane check
+        # that cannot finish is reported, never turned into a failed sync.
+        code = exc.code if isinstance(exc, Failure) else "git"
+        return {"error": {"code": code, "message": redact(str(getattr(exc, "message", exc)))}, "verified": [], "parked": [], "deferred": []}
 
 
 def _sync_targets(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):

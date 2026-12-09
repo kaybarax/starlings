@@ -1,6 +1,7 @@
 """Managed-lane operations: durable lanes, rolling batches, assembly, readiness, staging and refresh."""
 
 import copy
+import json
 import time
 from pathlib import Path
 import unittest
@@ -562,6 +563,11 @@ class RevalidationTests(LaneWorkCase):
 
 
 class RefreshTests(LaneWorkCase):
+    def submit(self, lane, head, resolver="resolver"):
+        submitted = self.ok("submit_resolution", "b1", lane, head, context=authority_context(), actor=authority_context(principal_id=resolver))
+        self.assertEqual(submitted["head"], head)
+        return submitted
+
     def stage_alpha(self, files):
         tip = self.work("alpha", "t1", files)
         self.ok("mark_ready", "b1", "alpha")
@@ -639,15 +645,22 @@ class RefreshTests(LaneWorkCase):
         git(worktree, "commit", "--quiet", "--no-edit")
         head = git(worktree, "rev-parse", "HEAD")
         self.assertEqual(git(worktree, "rev-list", "--parents", "-n", "1", head).split()[1:], [tip, moved])
-        # Unreviewed, a review of another head, and a head that skips the target are all refused.
+        # Unsubmitted, a head that skips the target, unreviewed, a review of another head
+        # and the resolver reviewing its own resolution are all refused.
+        status, failure = self.refused("resolve_refresh", "b1", "alpha", head)
+        self.assertEqual((status, failure.code), ("blocked", "resolution-not-submitted"))
+        status, failure = self.refused("submit_resolution", "b1", "alpha", tip, context=authority_context(), actor=authority_context(principal_id="resolver"))
+        self.assertEqual((status, failure.code), ("invalid", "ancestry"))
+        self.submit("alpha", head)
         status, failure = self.refused("resolve_refresh", "b1", "alpha", head)
         self.assertEqual((status, failure.code), ("blocked", "resolution-unreviewed"))
-        self.review("alpha", "@refresh", tip, author="resolver", reviewer="reviewer-1")
-        status, failure = self.refused("resolve_refresh", "b1", "alpha", tip)
-        self.assertEqual((status, failure.code), ("invalid", "ancestry"))
+        self.review("alpha", "@refresh", tip, author="other", reviewer="reviewer-1")
         status, failure = self.refused("resolve_refresh", "b1", "alpha", head)
         self.assertEqual(failure.code, "resolution-unreviewed")
-        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        with self.fixture.context() as ctx, self.assertRaises(principals.PrincipalError):
+            principals.record_review(ctx.store, authority_context(), authority_context(principal_id="resolver"),
+                                     lane_id=self.ids["alpha"], task="@refresh", head=head, verdict="pass")
+        self.review("alpha", "@refresh", head, reviewer="reviewer-1")
         resolved = self.ok("resolve_refresh", "b1", "alpha", head)
         self.assertEqual((resolved["old"], resolved["tip"], resolved["park_id"]), (tip, head, parked["park"]["id"]))
         self.assertEqual((self.ref("alpha"), self.tips(self.ids["alpha"])[-1]["cause"]), (head, "resolve"))
@@ -667,7 +680,8 @@ class RefreshTests(LaneWorkCase):
         git(worktree, "merge", "--quiet", "--no-edit", "authority-target/dev")
         head = git(worktree, "rev-parse", "HEAD")
         self.assertEqual((worktree / "shared.txt").read_text(), "lane\nbeta\ntarget\n")
-        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        self.submit("alpha", head)
+        self.review("alpha", "@refresh", head, reviewer="reviewer-1")
         self.ok("resolve_refresh", "b1", "alpha", head)
         self.assertEqual(self.ok("mark_ready", "b1", "alpha")["target_head"], moved)
 
@@ -677,9 +691,10 @@ class RefreshTests(LaneWorkCase):
         worktree = Path(self.ok("refresh", "b1", "alpha")["resolution"]["worktree"])
         git(worktree, "merge", "--quiet", "--no-edit", "authority-target/dev")
         head = git(worktree, "rev-parse", "HEAD")
-        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        self.submit("alpha", head)
+        self.review("alpha", "@refresh", head, reviewer="reviewer-1")
         self.ok("resolve_refresh", "b1", "alpha", head)
-        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-2", verdict="request_changes")
+        self.review("alpha", "@refresh", head, reviewer="reviewer-2", verdict="request_changes")
         status, failure = self.refused("mark_ready", "b1", "alpha")
         self.assertEqual([(item["code"], item.get("task")) for item in failure.data["reasons"]], [("review-not-passed", "@refresh")])
 
@@ -859,3 +874,346 @@ class PublicationTests(ManagedMirrorCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaseDisciplineTests(LaneWorkCase):
+    """Only a lane lease holder finishes or drops an in-flight tip write; staging keeps first-ready order."""
+
+    def leaseless_reconcile(self, lane):
+        with self.fixture.context() as ctx:
+            gov = managed_lanes.governing(ctx, self.authority)
+            row = managed_lanes.load_lane(ctx.store.connection, gov.authority, lane)
+            try:
+                return "ok", managed_lanes.reconcile(ctx, gov, [], row)
+            except batches.Failure as exc:
+                return exc.status, exc
+
+    def intents(self):
+        with self.fixture.context() as ctx:
+            return [dict(row) for row in ctx.store.connection.execute("SELECT * FROM lane_tip_intents")]
+
+    def test_a_leaseless_reconcile_after_the_ref_move_leaves_the_writers_intent_alone(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        head = self.task("b1", "alpha", "t2", {"notes.txt": "n\n"})
+        seen = {}
+        real = managed_lanes.gitops.ref_transaction
+
+        def after_ref_move(*args, **kwargs):
+            out = real(*args, **kwargs)
+            # What a verifier without the lane lease does, between the writer's ref move and its record.
+            seen["reconcile"] = self.leaseless_reconcile("alpha")
+            seen["intents"] = self.intents()
+            return out
+
+        with mock.patch.object(managed_lanes.gitops, "ref_transaction", after_ref_move):
+            assembled = self.ok("assemble", "b1", "alpha")
+        status, failure = seen["reconcile"]
+        self.assertEqual((status, failure.code), ("blocked", "write-in-flight"))
+        self.assertEqual(len(seen["intents"]), 1)
+        self.assertEqual([item["task"] for item in assembled["included"]], ["t2"])
+        self.assertEqual(self.tips(self.ids["alpha"])[-1]["cause"], "assemble")
+        self.assertEqual((self.ref("alpha"), assembled["tip"]), (head, head))
+        self.assertEqual(self.intents(), [])
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+
+    def test_a_leaseless_reconcile_before_the_ref_move_then_a_crash_is_finished_by_the_next_holder(self):
+        head = self.task("b1", "alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        seen = {}
+        real = managed_lanes.gitops.ref_transaction
+
+        def before_ref_move(point, info):
+            # The intent is recorded and the ref has not moved: a leaseless reader must not drop it.
+            if point == "managed-lane-before-write":
+                seen["reconcile"] = self.leaseless_reconcile("alpha")
+
+        def crash_after_ref_move(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("writer killed after its ref write")
+
+        with mock.patch.object(managed_lanes.gitops, "ref_transaction", crash_after_ref_move), self.assertRaises(RuntimeError):
+            self.call("assemble", "b1", "alpha", hook=before_ref_move)
+        status, failure = seen["reconcile"]
+        self.assertEqual((status, failure.code), ("blocked", "write-in-flight"))
+        self.assertEqual([(item["old_tip"], item["new_tip"]) for item in self.intents()], [(self.pinned, head)])
+        self.assertEqual(self.ref("alpha"), head)
+        # A leaseless reader still reports the write in flight and parks nothing.
+        status, failure = self.leaseless_reconcile("alpha")
+        self.assertEqual(failure.code, "write-in-flight")
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+        # The next lease holder finishes it.
+        recovered = self.ok("assemble", "b1", "alpha")
+        self.assertEqual(recovered["recovery"], [{"lane": "alpha", "action": "finished", "tip": head}])
+        self.assertEqual([row["tip"] for row in self.tips(self.ids["alpha"])], [self.pinned, head])
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+
+    def test_verification_defers_a_lane_whose_lease_another_operation_holds(self):
+        self.task("b1", "alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        seen = {}
+
+        def hook(point, info):
+            if point == "managed-lane-before-write":
+                seen["verify"] = self.ok("verify_lanes")
+
+        assembled = self.ok("assemble", "b1", "alpha", owner="assembler", hook=hook)
+        deferred = {item["lane"]: item["reason"] for item in seen["verify"]["deferred"]}
+        self.assertEqual(deferred, {"alpha": "lease-held"})
+        self.assertEqual(seen["verify"]["parked"], [])
+        self.assertEqual(self.ref("alpha"), assembled["tip"])
+        self.assertEqual(self.tips(self.ids["alpha"])[-1]["cause"], "assemble")
+
+    def test_open_batch_never_finishes_an_in_flight_write_without_the_lease(self):
+        head = self.task("b1", "alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        real = managed_lanes.gitops.ref_transaction
+
+        def crash_after_ref_move(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("writer killed after its ref write")
+
+        with mock.patch.object(managed_lanes.gitops, "ref_transaction", crash_after_ref_move), self.assertRaises(RuntimeError):
+            self.call("assemble", "b1", "alpha")
+        self.ok("end_batch", "b1")
+        self.assertEqual(len(self.intents()), 1)
+        opened = self.ok("open_batch", "b2", ["alpha"])
+        # The join reconciled the write under the lane lease.
+        self.assertEqual(self.intents(), [])
+        self.assertEqual([row["tip"] for row in self.tips(self.ids["alpha"])], [self.pinned, head])
+        self.assertEqual(opened["joined"][0]["lane"], "alpha")
+
+    def test_staging_stops_when_the_first_ready_lane_is_busy(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.work("beta", "t2", {"reports.txt": "report = 1\n"})
+        alpha = self.ok("mark_ready", "b1", "alpha")
+        beta = self.ok("mark_ready", "b1", "beta")
+        self.assertLess(alpha["seq"], beta["seq"])
+        with self.fixture.context() as ctx:
+            held = ctx.store.acquire(f"managed-lane:{self.fixture.authority}:{self.ids['alpha']}", "other-operation", 600)
+        status, failure = self.refused("stage", "b1")
+        self.assertEqual((status, failure.code, failure.data["lane"]), ("blocked", "lease-held", "alpha"))
+        with self.fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM lane_stages").fetchone()[0], 0)
+            open_ready = [row["lane_id"] for row in ctx.store.connection.execute("SELECT lane_id FROM lane_ready WHERE cleared IS NULL ORDER BY seq")]
+            ctx.store.release(held)
+        self.assertEqual(open_ready, [self.ids["alpha"], self.ids["beta"]])
+        self.assertEqual(self.ok("stage", "b1")["staged"]["lane"], "alpha")
+
+    def test_staging_waits_for_queued_stage_requests(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.ok("mark_ready", "b1", "alpha")
+        from starlings import staging_queue
+
+        with mock.patch.object(staging_queue, "_queued_for_authority", return_value=True):
+            status, failure = self.refused("stage", "b1")
+            self.assertEqual((status, failure.code), ("blocked", "release-window-active"))
+            status, failure = self.refused("refresh", "b1", "alpha")
+            self.assertEqual(failure.code, "release-window-active")
+        self.assertEqual(self.ok("stage", "b1")["staged"]["lane"], "alpha")
+
+
+class RestageRevalidationTests(LaneWorkCase):
+    def test_a_refresh_does_not_restage_a_lane_whose_prerequisites_are_unsatisfied(self):
+        tip = self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.ok("mark_ready", "b1", "alpha")
+        staged = self.ok("stage", "b1")["staged"]
+        self.move_target("shared.txt", "moved\n")
+        with mock.patch.object(managed_lanes, "prerequisites_satisfied", lambda ctx, gov, row: (False, [{"code": "prerequisite-pending"}])):
+            refreshed = self.ok("refresh", "b1", "alpha")
+        self.assertEqual((refreshed["kind"], refreshed["restaged"], refreshed["ended_stage"]), ("clean", None, staged["stage_id"]))
+        self.assertEqual([item["code"] for item in refreshed["restage_refused"]], ["prerequisites-unsatisfied"])
+        self.assertNotEqual(refreshed["tip"], tip)
+        with self.fixture.context() as ctx:
+            rows = ctx.store.connection.execute("SELECT end_reason FROM lane_stages WHERE lane_id = ?", (self.ids["alpha"],)).fetchall()
+        self.assertEqual([row["end_reason"] for row in rows], ["refresh-stale"])
+        # With prerequisites met it becomes ready and stages again through the normal path.
+        self.ok("mark_ready", "b1", "alpha")
+        self.assertEqual(self.ok("stage", "b1")["staged"]["tip"], refreshed["tip"])
+
+    def test_a_refresh_is_refused_while_the_target_is_parked(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+
+        def parked(ctx, gov):
+            raise batches.Failure("blocked", "target-parked", "target parked")
+
+        with mock.patch.object(managed_lanes, "_target_unparked", parked):
+            status, failure = self.refused("refresh", "b1", "alpha")
+        self.assertEqual(failure.code, "target-parked")
+
+
+class LaneParkResolutionTests(LaneWorkCase):
+    def resolve(self, lane, action, roles=("coordinator", "worker", "reviewer", "staging"), principal="coordinator-1"):
+        return self.call("resolve_lane_park", lane, action=action, context=authority_context(roles=roles, principal_id=principal), reason="operator review")
+
+    def diverge(self):
+        tip = self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        outside = git(self.fixture.authority, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "outside")
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("alpha"), outside)
+        status, failure = self.refused("assemble", "b1", "alpha")
+        self.assertEqual(failure.code, "lane-diverged")
+        return tip, outside
+
+    def audit_events(self):
+        with self.fixture.context() as ctx:
+            return [json.loads(row["record"]) for row in ctx.store.connection.execute("SELECT record FROM audit_events WHERE event = 'lane-park-resolution' ORDER BY rowid")]
+
+    def test_only_a_coordinator_resolves_a_park_and_every_attempt_is_audited(self):
+        self.diverge()
+        status, failure = self.resolve("alpha", "discard", roles=("worker",), principal="worker-9")
+        self.assertEqual((status, failure.code), ("blocked", "policy_denied"))
+        self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+        [denied] = self.audit_events()
+        self.assertEqual((denied["outcome"], denied["principalId"], denied["action"]), ("denied", "worker-9", "discard"))
+
+    def test_discard_moves_a_diverged_lane_ref_back_and_keeps_the_outside_commit(self):
+        tip, outside = self.diverge()
+        status, resolved = self.resolve("alpha", "discard")
+        self.assertEqual(status, "ok")
+        self.assertEqual((resolved["tip"], resolved["discarded"]), (tip, outside))
+        self.assertEqual(self.ref("alpha"), tip)
+        park_id = resolved["park_id"]
+        self.assertEqual(git(self.fixture.authority, "rev-parse", f"refs/discarded/lanes/alpha/{park_id}"), outside)
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+        self.assertEqual(self.audit_events()[-1]["outcome"], "resolved")
+        self.ok("mark_ready", "b1", "alpha")
+
+    def test_accept_adopts_the_outside_tip_and_needs_an_independent_review(self):
+        tip, outside = self.diverge()
+        status, resolved = self.resolve("alpha", "accept")
+        self.assertEqual((status, resolved["tip"], resolved["review_task"]), ("ok", outside, "@external"))
+        self.assertEqual((self.ref("alpha"), self.tips(self.ids["alpha"])[-1]["cause"]), (outside, "accept-external"))
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertEqual([(item["code"], item.get("task")) for item in failure.data["reasons"]], [("unreviewed", "@external")])
+        with self.fixture.context() as ctx, self.assertRaises(principals.PrincipalError):
+            principals.record_review(ctx.store, authority_context(), authority_context(principal_id="coordinator-1"),
+                                     lane_id=self.ids["alpha"], task="@external", head=outside, verdict="pass")
+        self.review("alpha", "@external", outside, reviewer="reviewer-1")
+        self.assertEqual(self.ok("mark_ready", "b1", "alpha")["tip"], outside)
+
+    def test_a_park_that_no_longer_describes_the_ref_is_not_resolved(self):
+        tip, outside = self.diverge()
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("alpha"), tip)
+        status, failure = self.resolve("alpha", "accept")
+        self.assertEqual((status, failure.code), ("stale", "park-outdated"))
+        self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+
+
+class PolicyCollisionTests(unittest.TestCase):
+    def test_a_managed_mirror_policy_targeting_the_lane_namespace_cannot_be_trusted(self):
+        import tomllib
+
+        from starlings import policy
+        from fixtures import mirror_policy
+
+        data = tomllib.loads(mirror_policy("/tmp/upstream.git", extra=copy.deepcopy(MANAGED)))
+        policy.validate(copy.deepcopy(data))
+        data["staging"] = "lanes/dev"
+        with self.assertRaisesRegex(policy.PolicyError, "lane branch namespace"):
+            policy.validate(data)
+        del data["lanes"]
+        policy.validate(data)
+
+
+class MirrorParkResolutionTests(ManagedMirrorCase):
+    def setUp(self):
+        super().setUp()
+        self.ids = self.lanes("ledger")
+        self.pinned = self.ok("open_batch", "b1", ["ledger"])["pinned_head"]
+        self.ok("publish_lanes")
+        clone = self.fixture.root / "outside-ledger"
+        git(self.fixture.root, "clone", "--quiet", "--branch", "lanes/ledger", str(self.fixture.upstream), str(clone))
+        (clone / "ok.txt").write_text("outside\n")
+        git(clone, "add", "-A")
+        git(clone, "commit", "--quiet", "-m", "outside")
+        git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/lanes/ledger")
+        self.outside = git(clone, "rev-parse", "HEAD")
+        [parked] = self.sync()[1]["lanes"]["parked"]
+        self.assertEqual(parked["kind"], "fast-forward")
+
+    def resolve(self, action):
+        return self.call("resolve_lane_park", "ledger", action=action, context=authority_context(principal_id="coordinator-1"), reason="operator review")
+
+    def test_discard_never_force_pushes_and_resolves_once_the_branch_is_restored(self):
+        status, failure = self.resolve("discard")
+        self.assertEqual((status, failure.code), ("blocked", "upstream-still-moved"))
+        self.assertEqual(self.upstream_branch("ledger"), self.outside)
+        # The operator restores the branch upstream; discard then resolves.
+        git(self.fixture.seed, "push", "--quiet", "--force", str(self.fixture.upstream), f"{self.pinned}:refs/heads/lanes/ledger")
+        status, resolved = self.resolve("discard")
+        self.assertEqual((status, resolved["tip"]), ("ok", self.pinned))
+        self.assertIsNone(self.ok("lane_view", "ledger")["park"])
+        self.assertEqual(self.sync()[1]["lanes"]["parked"], [])
+
+    def test_discard_recreates_a_deleted_branch_with_the_recorded_tip(self):
+        git(self.fixture.upstream, "update-ref", "-d", "refs/heads/lanes/ledger")
+        status, resolved = self.resolve("discard")
+        self.assertEqual((status, resolved["republished"]), ("ok", True))
+        self.assertEqual(self.upstream_branch("ledger"), self.pinned)
+        self.assertEqual(self.sync()[1]["lanes"]["parked"], [])
+
+    def test_accept_adopts_the_upstream_branch_as_the_lane_tip(self):
+        status, resolved = self.resolve("accept")
+        self.assertEqual((status, resolved["tip"]), ("ok", self.outside))
+        self.assertEqual((self.ref("ledger"), self.tips(self.ids["ledger"])[-1]["cause"]), (self.outside, "accept-external"))
+        self.assertEqual(self.publications(self.ids["ledger"])[-1]["tip"], self.outside)
+        status, result = self.sync()
+        self.assertEqual(result["lanes"]["parked"], [])
+
+    def test_a_lane_check_that_cannot_finish_never_fails_a_sync_that_moved_its_targets(self):
+        moved = self.fixture.commit({"more.txt": "more\n"})
+
+        def broken(*args, **kwargs):
+            raise batches.Failure("failed", "upstream-readback", "the upstream returned an invalid read-back")
+
+        with mock.patch.object(upstream, "lane_branch_heads", broken):
+            status, result = self.sync()
+        self.assertEqual(status, "ok")
+        self.assertEqual(result["lanes"]["error"]["code"], "upstream-readback")
+        self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/heads/dev"), moved)
+
+
+class PublicationReadBackTests(ManagedMirrorCase):
+    def test_a_publication_records_the_value_the_push_actually_replaced(self):
+        self.lanes("ledger")
+        pinned = self.ok("open_batch", "b1", ["ledger"])["pinned_head"]
+        self.ok("publish_lanes")
+        assigned = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1")
+        worktree = Path(assigned["worktree"])
+        for index in (1, 2):
+            (worktree / f"step{index}.txt").write_text(f"{index}\n")
+            git(worktree, "add", "-A")
+            git(worktree, "commit", "--quiet", "-m", f"step {index}")
+        head = git(worktree, "rev-parse", "HEAD")
+        middle = git(worktree, "rev-parse", "HEAD~1")
+        self.ok("handoff", "b1", "ledger", "t1", head)
+        lane_id = self.lane_id("ledger")
+        with self.fixture.context() as ctx:
+            principals.record_author(ctx.store, authority_context(), authority_context(principal_id="worker-1"), lane_id=lane_id, task="t1", head=head)
+            principals.record_review(ctx.store, authority_context(), authority_context(principal_id="reviewer-1"), lane_id=lane_id, task="t1", head=head, verdict="pass")
+        self.assertEqual(self.ok("assemble", "b1", "ledger")["tip"], head)
+
+        def outsider(point, info):
+            # Between the read and the push someone fast-forwards the branch part of the way.
+            if point == "managed-lane-before-push":
+                git(self.fixture.authority, "push", "--quiet", str(self.fixture.upstream), f"{middle}:refs/heads/lanes/ledger")
+
+        published = self.ok("publish_lanes", hook=outsider)
+        self.assertEqual([(item["tip"], item["remote_before"]) for item in published["published"]], [(head, middle)])
+        self.assertEqual([(row["tip"], row["remote_before"]) for row in self.publications(lane_id)], [(pinned, None), (head, middle)])
+
+
+class TaskNameTests(LaneWorkCase):
+    def test_an_included_task_name_is_not_reused(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        status, failure = self.refused("assign_task", "b1", "alpha", "t1", principal="worker-1")
+        self.assertEqual((status, failure.code), ("conflict", "task-included"))
+
+    def test_a_repeated_assignment_recreates_a_missing_worktree(self):
+        assigned = self.ok("assign_task", "b1", "alpha", "t1", principal="worker-1")
+        worktree = Path(assigned["worktree"])
+        with self.fixture.context() as ctx:
+            mirror = managed_lanes.mirror_path(ctx, managed_lanes.governing(ctx, self.authority))
+        git(mirror, "worktree", "remove", "--force", str(worktree))
+        git(mirror, "branch", "-D", assigned["branch"])
+        self.assertFalse(worktree.exists())
+        again = self.ok("assign_task", "b1", "alpha", "t1", principal="worker-1")
+        self.assertTrue(again["repeated"])
+        self.assertTrue(worktree.exists())
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), assigned["start_tip"])

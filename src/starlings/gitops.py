@@ -85,9 +85,9 @@ def is_ancestor(repository, ancestor, descendant):
     return git(repository, "merge-base", "--is-ancestor", ancestor, descendant, ok=(0, 1)).returncode == 0
 
 
-def merge_base(repository, first, second):
-    result = git(repository, "merge-base", first, second, ok=(0, 1))
-    return result.stdout.strip() or None
+def merge_bases(repository, first, second):
+    result = git(repository, "merge-base", "--all", first, second, ok=(0, 1))
+    return sorted(result.stdout.split())
 
 
 def update_ref(repository, ref, new, old, message="starlings", hooks=False):
