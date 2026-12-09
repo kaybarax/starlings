@@ -32,7 +32,7 @@ from .store import MIGRATION_NAMES, SCHEMA_VERSION
 
 
 CONFIG_NAME = "starlings-service.json"
-# The authority-scoped selector of the pre-1.1 managed-lane client port.
+# The authority-scoped selector of the API 1.1 managed-lane client port.
 LANE_PORT_COMMAND = "lanes.port"
 _CONFIG_FIELDS_V1 = {"schema", "authority", "deploymentMode", "modeGeneration"}
 _CONFIG_FIELDS_V2 = _CONFIG_FIELDS_V1 | {"cooperativeRoles"}
@@ -440,7 +440,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation",
     access while retaining the service's role-free check semantics.
     ``client_factory(context, authority_context, authority)`` builds the
     client for that same trusted startup (default: the authority service's
-    ``InProcessClient``; the pre-1.1 lane port passes its own).
+    ``InProcessClient``; the API 1.1 lane port passes its own).
     """
     client_factory = client_factory or _default_client
     if access not in {"read", "mutation"}:
@@ -667,7 +667,7 @@ def local_inspection_client(args):
 
 @contextmanager
 def local_lane_client(args, *, access="mutation"):
-    """Yield the pre-1.1 managed-lane ``LaneClient`` bound to the trusted startup authority and roles.
+    """Yield the API 1.1 managed-lane ``LaneClient`` bound to the trusted startup authority and roles.
 
     The same trusted startup as every other converted command: the authority
     comes from the operator startup record (or the one registered legacy

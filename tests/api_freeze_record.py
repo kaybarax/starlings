@@ -28,7 +28,11 @@ SCHEMA_DIR = ROOT / "src" / "starlings" / "schemas"
 API_SCHEMA = "authority-api-v1.json"
 AUTHORITY_TABLE = "protected-operations-v1.json"
 RECORD_NAME = re.compile(r"^authority-api-v(\d+)\.(\d+)-freeze\.json$")
-RECORD_SCHEMA = 1
+# Record schema 1 is the 1.0 record. Schema 2 (1.1 and later) adds the lane
+# port methods under ``frozen.lanePortMethods`` and the reviewed open objects.
+RECORD_SCHEMA = 2
+TITLES = {"1.0": "Starlings authority API freeze record (MS1 surface)",
+          "1.1": "Starlings authority API freeze record (MS2 surface: managed-lane port)"}
 VERSION_MARKER = "<apiVersion>"
 
 # Envelope and handshake shapes every frozen method relies on.
@@ -204,9 +208,12 @@ def closure(api, seeds):
     return seen
 
 
-def frozen_seeds(api, mutations, reads):
+def frozen_seeds(api, mutations, reads, lane_methods=()):
     variants, read_entries, mutation_entries = request_variants(api), read_bindings(api), mutation_bindings(api)
     seeds = set(ENVELOPE_DEFS)
+    if lane_methods:
+        port = lane_port(api)
+        seeds |= port_seeds(port, INPUT) | port_seeds(port, OUTPUT)
     for method in ("handshake", *mutations, *reads):
         references(variants[method], seeds)
     for method in reads:
@@ -218,7 +225,7 @@ def frozen_seeds(api, mutations, reads):
     return seeds
 
 
-def build_record(api, table, supported_methods, error_catalog, previous=None):
+def build_record(api, table, supported_methods, error_catalog, previous=None, lane_methods=()):
     """Return the freeze record for the schema's current version, digests included.
 
     With ``previous`` (the latest earlier record), every earlier item whose
@@ -232,11 +239,15 @@ def build_record(api, table, supported_methods, error_catalog, previous=None):
     rows = {row["method"]: row for row in table["operations"]}
     reserved = sorted(method for method, row in rows.items() if "reserved for" in row.get("availability", ""))
     declared = sorted(set(variants) - set(supported_methods) - {"handshake"} - set(reserved))
-    frozen_defs = closure(api, frozen_seeds(api, mutations, reads))
+    lane_methods = sorted(lane_methods)
+    if lane_methods and sorted(port_entries(lane_port(api))) != lane_methods:
+        raise ValueError("the lane port section must declare exactly the lane methods the port serves")
+    frozen_defs = closure(api, frozen_seeds(api, mutations, reads, lane_methods))
+    version = schema_api_version(api)
     record = {
         "recordSchema": RECORD_SCHEMA,
-        "title": "Starlings authority API freeze record (MS1 surface)",
-        "apiVersion": schema_api_version(api),
+        "title": TITLES.get(version, f"Starlings authority API freeze record ({version})"),
+        "apiVersion": version,
         "schemaId": variants["policy.trust"]["properties"]["schemaId"]["const"],
         "apiSchema": API_SCHEMA,
         "authorityTable": AUTHORITY_TABLE,
@@ -258,8 +269,11 @@ def build_record(api, table, supported_methods, error_catalog, previous=None):
             "defs": sorted(frozen_defs),
             "errorCatalog": dict(error_catalog),
             "tableSections": sorted(set(table) - set(TABLE_IDENTITY)),
+            "lanePortMethods": lane_methods,
         },
         "widened": {},
+        # A reviewer must write why each open object stays open; no default text.
+        "reviewedOpenObjects": {path: "" for path in open_objects(api, frozen_defs)},
         "outside": {
             "declaredMethods": declared,
             "reservedMethods": reserved,
@@ -301,6 +315,12 @@ def frozen_items(api, table, record):
         items[f"def:{name}"] = api["$defs"][name]
     for section in frozen["tableSections"]:
         items[f"table:{section}"] = table[section]
+    if frozen.get("lanePortMethods"):
+        port = lane_port(api)
+        entries = port_entries(port)
+        items["lanePort:$section"] = {key: value for key, value in port.items() if key != "methods"}
+        for method in frozen["lanePortMethods"]:
+            items[f"lanePort:{method}"] = entries[method]
     return items
 
 
@@ -520,7 +540,8 @@ def _item_values(api, table, record):
         source = {
             "api": {"$id": api.get("$id"), "operationResults": api.get("operationResults")},
             "request": variants, "readOnly": reads, "result": mutations, "row": rows,
-            "def": api["$defs"], "lanePort": port_entries(port) if port else {},
+            "def": api["$defs"],
+            "lanePort": {**port_entries(port), "$section": {key: value for key, value in port.items() if key != "methods"}} if port else {},
             "table": {**{section: table[section] for section in table if section != "operations"}, "$id": table.get("$id")},
         }.get(kind, {})
         if key in source and source[key] is not None:
@@ -749,9 +770,111 @@ def _object_keyword(schema, key, value, instance, defs, path):
     return errors
 
 
+DIFF_DIR = ROOT / "docs"
+
+
+def diff_path(version, diff_dir=DIFF_DIR):
+    return Path(diff_dir) / f"authority-api-{version}-diff.md"
+
+
+def _changes(old, new, path, out):
+    """Collect ``path: old -> new`` lines for every leaf that differs between two JSON values."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in sorted(set(old) | set(new)):
+            if key not in new:
+                out.append(f"`{path}/{key}` removed")
+            elif key not in old:
+                out.append(f"`{path}/{key}` added: `{json.dumps(new[key], sort_keys=True)}`")
+            else:
+                _changes(old[key], new[key], f"{path}/{key}", out)
+    elif old != new:
+        out.append(f"`{path}`: `{json.dumps(old, sort_keys=True)}` -> `{json.dumps(new, sort_keys=True)}`")
+    return out
+
+
+def render_schema_diff(previous, earlier, record, later):
+    """A human-readable diff between two freeze records and their verified snapshots, as Markdown.
+
+    ``earlier`` and ``later`` are the snapshots of ``previous`` and ``record``.
+    Items are compared with every ``apiVersion`` property schema replaced by the
+    digest marker; the version widening itself is reported once.
+    """
+    old_items, new_items = earlier["items"], later["items"]
+    old_version, new_version = previous["apiVersion"], record["apiVersion"]
+    added = sorted(set(new_items) - set(old_items))
+    removed = sorted(set(old_items) - set(new_items))
+    changed = sorted(name for name in set(old_items) & set(new_items)
+                     if normalize_versions(old_items[name]) != normalize_versions(new_items[name]))
+    versions = sum(1 for schema in _version_schemas(later["items"], []) if schema != {"const": old_version})
+    lines = [
+        f"# Authority API {old_version} to {new_version}: schema diff",
+        "",
+        f"Generated by `tests/api_freeze_record.py` from the verified snapshots `tests/api_snapshots/authority-api-v{old_version}-frozen.json` "
+        f"and `tests/api_snapshots/authority-api-v{new_version}-frozen.json`; `tests/test_api_freeze.py` checks that this file is exactly "
+        "that output. The freeze records are the authority; this page is for review.",
+        "",
+        "## Summary",
+        "",
+        f"- Frozen items: {len(old_items)} in {old_version}, {len(new_items)} in {new_version}: {len(added)} added, "
+        f"{len(changed)} widened, {len(removed)} removed.",
+        f"- Frozen `$defs` shapes: {len(previous['frozen']['defs'])} in {old_version}, {len(record['frozen']['defs'])} in {new_version}.",
+        f"- Authority service methods: {len(previous['frozen']['mutations'])} mutations and {len(previous['frozen']['reads'])} reads in "
+        f"{old_version}, {len(record['frozen']['mutations'])} mutations and {len(record['frozen']['reads'])} reads in {new_version}.",
+        f"- Lane port methods: {len(previous['frozen'].get('lanePortMethods', []))} in {old_version}, "
+        f"{len(record['frozen'].get('lanePortMethods', []))} in {new_version}.",
+        f"- Error codes: {len(previous['frozen']['errorCatalog'])} in {old_version}, {len(record['frozen']['errorCatalog'])} in {new_version}.",
+        f"- Protected-operation rows and table sections: "
+        f"{'unchanged' if all(old_items[name] == new_items.get(name) for name in old_items if name.startswith(MAJOR_ONLY_PREFIXES)) else 'CHANGED'}"
+        f"; whole table {'unchanged' if earlier['table'] == later['table'] else 'CHANGED'}.",
+        f"- `apiVersion`: {versions} frozen `apiVersion` property schemas accept {new_version} (the digest rule normalizes them).",
+        "",
+    ]
+    port = new_items.get("lanePort:$section")
+    if port is not None and "lanePort:$section" in added:
+        lines += ["## Lane port methods added", "",
+                  "| Method | Kind | Arguments | Result | Rule | Authority | Presentation |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
+        for name in added:
+            if name.startswith("lanePort:") and name != "lanePort:$section":
+                entry = new_items[name]
+                extra = ""
+                for key, condition in sorted(entry.get("conditionalAuthorities", {}).items()):
+                    extra = f" ({key} {condition['equals']}: `{condition['rule']}`, {condition['authority']})"
+                lines.append(f"| `{entry['method']}` | {entry['kind']} | `{entry['paramsSchema']}` | `{entry['resultSchema']}` | "
+                             f"{'-' if entry['rule'] is None else '`' + entry['rule'] + '`'}{extra} | {entry['authority']} | {entry['presentation']} |")
+        lines += ["", "Section bindings: " + ", ".join(f"{key} `{value}`" for key, value in sorted(port.items())
+                                                       if isinstance(value, str) and key not in ("description", "since"))
+                  + f"; handshake params `{port['handshake']['paramsSchema']}`, result `{port['handshake']['resultSchema']}`.", ""]
+    for title, prefix in (("Shapes added", "def:"), ("Requests added", "request:"), ("Read bindings added", "readOnly:"),
+                          ("Mutation bindings added", "result:"), ("Rows added", "row:"), ("Table sections added", "table:")):
+        names = [name[len(prefix):] for name in added if name.startswith(prefix)]
+        if names:
+            lines += [f"## {title}", "", ", ".join(f"`{name}`" for name in names) + ".", ""]
+    lines += ["## Widened items", ""]
+    if not changed:
+        lines += ["None.", ""]
+    for name in changed:
+        lines += [f"### `{name}`", "", f"Justification: {record['widened'].get(name, '(none recorded)')}", ""]
+        lines += [f"- {line}" for line in _changes(normalize_versions(old_items[name]), normalize_versions(new_items[name]), "", [])]
+        lines.append("")
+    lines += ["## Removed items", "", ("None." if not removed else ", ".join(f"`{name}`" for name in removed)), ""]
+    reviewed = record.get("reviewedOpenObjects", {})
+    if reviewed:
+        lines += ["## Reviewed open objects", "",
+                  "Objects in the frozen shapes that accept undeclared keys, each with the reviewer's reason. An open object may not "
+                  "close in a minor version.", "", "| Object | Reason |", "| --- | --- |"]
+        lines += [f"| `{name}` | {reason} |" for name, reason in sorted(reviewed.items())]
+        lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv=None):
-    """Write the freeze record for the schema's current version; never replace one."""
-    from starlings import errors
+    """Write the freeze record for the schema's current version and its snapshot; never replace one.
+
+    A later record is written only when the contract passes the monotonicity
+    check against the previous record's verified snapshot.
+    """
+    from starlings import errors, service_lanes
     from starlings.service import AuthorityService
 
     api = load_json(SCHEMA_DIR / API_SCHEMA)
@@ -764,8 +887,19 @@ def main(argv=None):
     catalog = {code: action for code, (_, action) in errors.CATALOG.items()}
     earlier = [path for path in record_paths() if version_key(load_json(path)["apiVersion"]) < version_key(version)]
     previous = load_json(earlier[-1]) if earlier else None
-    record = build_record(api, table, AuthorityService.supported_methods.fget(None), catalog, previous)
+    supported, lanes = AuthorityService.supported_methods.fget(None), sorted(service_lanes.METHODS)
+    if previous is not None:
+        prior = load_json(snapshot_path(previous["apiVersion"]))
+        problems = snapshot_mismatches(prior, previous) or widening_violations(previous, prior, api, table, supported, catalog, lanes)
+        if problems:
+            print("the contract does not only widen the previous freeze:\n" + "\n".join(problems), file=sys.stderr)
+            return 1
+    record = build_record(api, table, supported, catalog, previous, lanes)
     target.write_text(json.dumps(record, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    current = snapshot(api, table, record)
+    snapshot_path(version).write_text(render_snapshot(current), encoding="utf-8")
+    if previous is not None:
+        diff_path(version).write_text(render_schema_diff(previous, prior, record, current), encoding="utf-8")
     print(f"{target.name} {file_digest(target)} aggregate {record['digests']['aggregate']}")
     return 0
 

@@ -1,12 +1,16 @@
-"""Pre-1.1 in-process client port for managed lanes, dependencies, groups and session principals.
+"""The managed-lane client port of authority API 1.1: lanes, dependencies, groups and session principals.
 
 This is the seam the ``starlings lanes`` and ``starlings session`` commands
 call, the same way the other commands reach the authority service through a
-client port. It is deliberately **not** part of authority API 1.0: none of
-these methods is in ``AuthorityService.supported_methods`` or the frozen
-schemas, and the request, result and error shapes here are provisional. The
-API 1.1 minor version defines their wire shapes; until then this port is
-in-process only.
+client port. API 1.1 defines it as a separate port beside the authority
+service: the ``lanePort`` section of ``schemas/authority-api-v1.json`` gives
+each method's request, result and error shape, the protected-operation row it
+follows (``Method.rule``) and how its caller is presented, and
+``authority-api-v1.1-freeze.json`` freezes them. None of these methods is in
+``AuthorityService.supported_methods``: the authority service's frozen 1.0
+rules (an idempotency key and an expected fence on every mutation, no session
+binding) do not apply here, and the lane port's own rules below are the
+contract. The port is in-process only; no socket serves it yet.
 
 **Identity.** A client is bound once to the trusted account context its
 startup configuration grants (``cooperativeRoles``). Before its first call it
@@ -43,9 +47,10 @@ from pathlib import Path
 
 from . import audit, batches, managed_lanes, principals
 from .batches import Failure
+from .errors import SCHEMA_ID
 from .service import Request, Response
 
-PORT_VERSION = "pre-1.1"
+API_VERSION = "1.1"
 
 
 @dataclass(frozen=True)
@@ -107,7 +112,7 @@ _API_STATUS = {
 
 @dataclass(frozen=True)
 class LaneError:
-    """A provisional pre-1.1 refusal: the owner's status, stable code, message and data, and the API error code it maps to."""
+    """A lane port refusal (``LanePortError``): the owner's status, stable code, message and data, and the API error code it maps to."""
 
     status: str
     code: str
@@ -165,7 +170,7 @@ def _owner_error(exc):
 
 
 class LaneService:
-    """Dispatch the pre-1.1 lane methods to their owners for one bound authority and principal."""
+    """Dispatch the API 1.1 lane port methods to their owners for one bound authority and principal."""
 
     def __init__(self, ctx, authority_context, authority):
         self.ctx = ctx
@@ -198,10 +203,10 @@ class LaneService:
         return Response(True, self._identity())
 
     def _identity(self):
-        return {"portVersion": PORT_VERSION, "principalId": self.context.principal_id,
+        return {"apiVersion": API_VERSION, "schemaId": SCHEMA_ID, "principalId": self.context.principal_id,
                 "sessionId": None if self.session is None else self.session.session_id,
                 "harness": None if self.session is None else self.session.harness,
-                "roles": sorted(self.context.roles), "methods": sorted(METHODS)}
+                "roles": sorted(self.context.roles), "supportedMethods": sorted(METHODS)}
 
     @property
     def actor(self):
@@ -515,7 +520,7 @@ class LaneService:
 
 
 class LaneClient:
-    """In-process client port for the pre-1.1 lane methods of one bound ``LaneService``."""
+    """In-process client port for the API 1.1 lane methods of one bound ``LaneService``."""
 
     def __init__(self, service):
         self._service = service

@@ -1,4 +1,4 @@
-"""Public CLI for managed lanes over the pre-1.1 lane client port: roles, sessions, status, explain and a cooperative trial."""
+"""Public CLI for managed lanes over the API 1.1 lane client port: roles, sessions, status, explain and a cooperative trial."""
 
 import copy
 from contextlib import redirect_stderr, redirect_stdout
@@ -112,7 +112,7 @@ def service_lanes_env():
 class PortTests(LaneCliCase):
     def test_lane_methods_stay_outside_the_frozen_api(self):
         self.assertTrue(set(service_lanes.METHODS).isdisjoint(service.AuthorityService.supported_methods.fget(None)))
-        self.assertEqual(service_lanes.PORT_VERSION, "pre-1.1")
+        self.assertEqual(service_lanes.API_VERSION, "1.1")
         # The authority service itself refuses them and never advertises them.
         from starlings.service import AuthorityContext, InProcessClient, ModeConfiguration
 

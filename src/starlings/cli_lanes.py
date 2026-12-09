@@ -1,4 +1,4 @@
-"""Public CLI adapter for managed lanes and session principals over the pre-1.1 lane client port.
+"""Public CLI adapter for managed lanes and session principals over the API 1.1 lane client port.
 
 ``starlings lanes ...`` and ``starlings session mint`` build one typed
 request per invocation and send it through ``service_lanes.LaneClient``,
@@ -41,7 +41,7 @@ def _prerequisite(value):
 
 def add_parsers(commands, parser_class):
     """Register ``lanes`` and ``session``; return the subparsers that take ``--state-dir``/``--directory``."""
-    session = commands.add_parser("session", help="mint cooperative session principals (pre-1.1 lane client port)").add_subparsers(
+    session = commands.add_parser("session", help="mint cooperative session principals (API 1.1 lane client port)").add_subparsers(
         dest="action", required=True, parser_class=parser_class)
     mint = session.add_parser("mint", help="mint a session principal with a subset of the caller's roles; the token is disclosed once")
     mint.add_argument("session_id", help="caller-chosen session ID; an identical retry returns the principal without a token")
@@ -51,7 +51,7 @@ def add_parsers(commands, parser_class):
     mint.add_argument("--token-file", type=Path, help="write the token to this new absolute path (mode 0600, never replaced) instead of printing it; "
                       "its directory must be owned by you with mode 0700 (no group or other access)")
 
-    lanes = commands.add_parser("lanes", help="managed lanes, dependencies, atomic groups and their status (pre-1.1 lane client port)").add_subparsers(
+    lanes = commands.add_parser("lanes", help="managed lanes, dependencies, atomic groups and their status (API 1.1 lane client port)").add_subparsers(
         dest="action", required=True, parser_class=parser_class)
     status = lanes.add_parser("status", help="every managed lane with its state, first-ready order, dependencies and groups; read-only")
     status.add_argument("--batch", help="batch whose membership and first-ready order to show (default: the open batch)")

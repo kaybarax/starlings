@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://starlings.dev/schemas/authority-api-v1.json",
   "title": "Starlings Authority API v1",
-  "description": "API 1.0. The items listed in authority-api-v1.0-freeze.json are frozen for the MS1 surface; every other declaration is a draft and implies no implementation.",
+  "description": "API 1.1. The items listed in authority-api-v1.0-freeze.json (the MS1 surface) and authority-api-v1.1-freeze.json (adding the managed-lane port, lanePort) are frozen; every other declaration is a draft and implies no implementation.",
   "oneOf": [
     {
       "type": "object",
@@ -26,7 +26,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "setup.initialize"
@@ -84,7 +84,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "assignment.create"
@@ -142,7 +142,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "assignment.reassign"
@@ -200,7 +200,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "task.handoff"
@@ -264,7 +264,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "review.record"
@@ -328,7 +328,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "lane.assemble"
@@ -386,7 +386,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "lane.resolve"
@@ -444,7 +444,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "lane.freeze"
@@ -502,7 +502,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "candidate.stage"
@@ -570,7 +570,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "candidate.refresh"
@@ -634,7 +634,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release.open"
@@ -697,7 +697,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release.enqueue"
@@ -760,7 +760,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release.advance"
@@ -823,7 +823,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release.close"
@@ -886,7 +886,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "plan.create"
@@ -951,7 +951,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "promotion.fence.get"
@@ -986,7 +986,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "quality.fence.get"
@@ -1021,7 +1021,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "plan.get"
@@ -1056,7 +1056,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "run.start"
@@ -1120,7 +1120,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "run.cancel"
@@ -1178,7 +1178,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "run.get"
@@ -1213,7 +1213,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "approval.create"
@@ -1277,7 +1277,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "approval.revoke"
@@ -1341,7 +1341,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "promotion.promote"
@@ -1411,7 +1411,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "recovery.reconcile"
@@ -1469,7 +1469,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "recovery.resolve"
@@ -1527,7 +1527,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "policy.trust"
@@ -1589,7 +1589,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "signer.initialize"
@@ -1647,7 +1647,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "signer.rotate"
@@ -1705,7 +1705,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.protection.configure"
@@ -1763,7 +1763,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "role.grant"
@@ -1821,7 +1821,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.upgrade"
@@ -1879,7 +1879,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "state.restore"
@@ -1937,7 +1937,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.import"
@@ -1995,7 +1995,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "provenance.fence.get"
@@ -2030,7 +2030,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "provenance.baseline.set"
@@ -2094,7 +2094,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "history.accept_out_of_band"
@@ -2161,7 +2161,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.discard"
@@ -2225,7 +2225,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "deputy.claim.approve"
@@ -2283,7 +2283,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "principal.session.mint"
@@ -2341,7 +2341,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "delegation.mint"
@@ -2405,7 +2405,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "delegation.revoke"
@@ -2463,7 +2463,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "intake.garbage_collect"
@@ -2521,7 +2521,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.sync"
@@ -2601,7 +2601,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.publish"
@@ -2665,7 +2665,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "policy.effective.get"
@@ -2700,7 +2700,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "capabilities.get"
@@ -2735,7 +2735,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "principal.get"
@@ -2770,7 +2770,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "assignment.get"
@@ -2805,7 +2805,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "lane.get"
@@ -2840,7 +2840,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "candidate.get"
@@ -2875,7 +2875,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "review.get"
@@ -2910,7 +2910,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "operation.get"
@@ -2945,7 +2945,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release.get"
@@ -2980,7 +2980,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "receipt.get"
@@ -3015,7 +3015,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "recovery.fence.get"
@@ -3050,7 +3050,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "receipt.check"
@@ -3085,7 +3085,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "resource.list"
@@ -3120,7 +3120,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "audit.list"
@@ -3155,7 +3155,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "bundle.export"
@@ -3190,7 +3190,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.status"
@@ -3250,7 +3250,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3323,7 +3323,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3387,7 +3387,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3463,7 +3463,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3524,7 +3524,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "test_weakening.fence.get"
@@ -3559,7 +3559,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -3632,7 +3632,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "artifact.read"
@@ -3667,7 +3667,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "authority.fence.get"
@@ -3702,7 +3702,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release_window.get"
@@ -3737,7 +3737,7 @@
           ]
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "method": {
           "const": "release_window.active.get"
@@ -3757,7 +3757,7 @@
       "properties": {
         "jsonrpc": {"const": "2.0"},
         "id": {"type": ["string", "integer"]},
-        "apiVersion": {"const": "1.0"},
+        "apiVersion": {"enum": ["1.0", "1.1"]},
         "method": {"const": "release.enqueue.fence.get"},
         "params": {"$ref": "#/$defs/StageFenceQuery"},
         "schemaId": {"const": "urn:starlings:authority-api:1"}
@@ -3770,7 +3770,7 @@
       "properties": {
         "jsonrpc": {"const": "2.0"},
         "id": {"type": ["string", "integer"]},
-        "apiVersion": {"const": "1.0"},
+        "apiVersion": {"enum": ["1.0", "1.1"]},
         "method": {"const": "policy.trust.fence.get"},
         "params": {"$ref": "#/$defs/TrustFenceQuery"},
         "schemaId": {"const": "urn:starlings:authority-api:1"}
@@ -3783,7 +3783,7 @@
       "properties": {
         "jsonrpc": {"const": "2.0"},
         "id": {"type": ["string", "integer"]},
-        "apiVersion": {"const": "1.0"},
+        "apiVersion": {"enum": ["1.0", "1.1"]},
         "method": {"const": "candidate.stage.fence.get"},
         "params": {"$ref": "#/$defs/StageFenceQuery"},
         "schemaId": {"const": "urn:starlings:authority-api:1"}
@@ -3796,7 +3796,7 @@
       "properties": {
         "jsonrpc": {"const": "2.0"},
         "id": {"type": ["string", "integer"]},
-        "apiVersion": {"const": "1.0"},
+        "apiVersion": {"enum": ["1.0", "1.1"]},
         "method": {"const": "approval.create.fence.get"},
         "params": {"$ref": "#/$defs/ResourceQuery"},
         "schemaId": {"const": "urn:starlings:authority-api:1"}
@@ -3809,7 +3809,7 @@
       "properties": {
         "jsonrpc": {"const": "2.0"},
         "id": {"type": ["string", "integer"]},
-        "apiVersion": {"const": "1.0"},
+        "apiVersion": {"enum": ["1.0", "1.1"]},
         "method": {"const": "approval.revoke.fence.get"},
         "params": {"$ref": "#/$defs/ResourceQuery"},
         "schemaId": {"const": "urn:starlings:authority-api:1"}
@@ -3888,7 +3888,7 @@
       ],
       "properties": {
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "capabilityIds": {
           "type": "array",
@@ -4988,7 +4988,7 @@
           }
         },
         "apiVersion": {
-          "const": "1.0"
+          "enum": ["1.0", "1.1"]
         },
         "schemaId": {
           "const": "urn:starlings:authority-api:1"
@@ -5948,7 +5948,7 @@
           ],
           "properties": {
             "apiVersion": {
-              "const": "1.0"
+              "enum": ["1.0", "1.1"]
             },
             "schemaId": {
               "const": "urn:starlings:authority-api:1"
@@ -6335,12 +6335,12 @@
               "const": 0
             },
             "maximum": {
-              "const": 0
+              "enum": [0, 1]
             }
           }
         },
         "selectedMinor": {
-          "const": 0
+          "enum": [0, 1]
         },
         "capabilityIds": {
           "type": "array",
@@ -9817,6 +9817,3515 @@
           ]
         }
       }
+    },
+    "LanePortStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortExplainParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lane"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortSessionMintParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessionId",
+        "roles",
+        "expiresInSeconds"
+      ],
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionRole"
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 5
+        },
+        "expiresInSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortCreateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "owner"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortBatchOpenParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lanes"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortBatchJoinParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lane"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortBatchEndParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortTaskAssignParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lane",
+        "task",
+        "principal"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "principal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortTaskHandoffParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lane",
+        "task",
+        "head"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "LanePortReviewParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lane",
+        "task",
+        "head",
+        "verdict"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "request_changes"
+          ]
+        }
+      }
+    },
+    "LanePortLaneLeaseParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lane"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortStageParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortResolutionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch",
+        "lane",
+        "head"
+      ],
+      "properties": {
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortDependencyParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lane",
+        "task",
+        "prerequisiteLane",
+        "prerequisiteTask"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "prerequisiteLane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "prerequisiteTask": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortGroupCreateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lanes"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 2,
+          "maxItems": 16
+        }
+      }
+    },
+    "LanePortGroupBuildParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group"
+      ],
+      "properties": {
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortGroupReviewParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidateId",
+        "verdict"
+      ],
+      "properties": {
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "request_changes"
+          ]
+        }
+      }
+    },
+    "LanePortGroupLeaseParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidateId"
+      ],
+      "properties": {
+        "candidateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortGroupReconcileParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publicationId"
+      ],
+      "properties": {
+        "publicationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "LanePortGroupResolveParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publicationId",
+        "outcome",
+        "review"
+      ],
+      "properties": {
+        "publicationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "outcome": {
+          "enum": [
+            "applied",
+            "not-applied"
+          ]
+        },
+        "review": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "LanePortPublishParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortParkResolveParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lane",
+        "action",
+        "reason"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "action": {
+          "enum": [
+            "discard",
+            "accept"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        }
+      }
+    },
+    "LanePortReviewer": {
+      "description": "The principal, session and harness label of a recorded reviewer.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principal",
+        "session",
+        "harness"
+      ],
+      "properties": {
+        "principal": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "LanePortAuthor": {
+      "description": "An author principal of a reviewed head: principal ID, session and harness label.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principalId",
+        "sessionId",
+        "harness"
+      ],
+      "properties": {
+        "principalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "LanePortRefUpdate": {
+      "description": "One journalled ref update of a group stage or publication; remote names the upstream ref of a publication, and a verified lane ref has new equal to old. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "ref",
+        "new",
+        "old"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "old": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "remote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staged": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "LanePortStatusResult": {
+      "description": "lane.status: every managed lane of the authority with one state, the open batch, first-ready order, dependencies and groups. authority is the local authority path. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "authority",
+        "publication",
+        "target_ref",
+        "target_head",
+        "batch",
+        "ready_order",
+        "lanes",
+        "dependencies",
+        "groups",
+        "summary"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "publication": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "batch": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "ready_order": {
+          "type": "array"
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LanePortLaneSummary"
+          }
+        },
+        "dependencies": {
+          "type": "array"
+        },
+        "groups": {
+          "type": "array"
+        },
+        "summary": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "LanePortLaneSummary": {
+      "description": "One lane's state and the reasons for it. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "lane",
+        "lane_id",
+        "tip",
+        "state",
+        "reasons"
+      ],
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tip": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "state": {
+          "enum": [
+            "parked",
+            "refreshed",
+            "staged",
+            "ready",
+            "eligible",
+            "integrated",
+            "superseded",
+            "blocked"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "description": "One reason: a stable code and its detail.",
+            "type": "object",
+            "additionalProperties": true,
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "LanePortExplainResult": {
+      "description": "lane.explain: one lane's state with dependencies in both directions, reviews and history. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "lane",
+        "lane_id",
+        "tip",
+        "state",
+        "reasons",
+        "dependencies",
+        "reviews",
+        "history",
+        "summary"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tip": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "state": {
+          "enum": [
+            "parked",
+            "refreshed",
+            "staged",
+            "ready",
+            "eligible",
+            "integrated",
+            "superseded",
+            "blocked"
+          ]
+        },
+        "reasons": {
+          "type": "array"
+        },
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "reviews": {
+          "type": "array"
+        },
+        "history": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "summary": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "LanePortSessionMintResult": {
+      "description": "principal.session.mint on the lane port. sessionToken is present only in the response to the mint that created the session; an identical retry returns the principal without it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "principal"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "sessionToken": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      }
+    },
+    "LanePortLaneResult": {
+      "description": "lane.create: the durable lane, its owner history and assignments. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "lane_id",
+        "name",
+        "authority",
+        "owner",
+        "tip",
+        "owners",
+        "assignments",
+        "park",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tip": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "owners": {
+          "type": "array"
+        },
+        "assignments": {
+          "type": "array"
+        },
+        "park": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "repeated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LanePortBatchResult": {
+      "description": "lane.batch.open and lane.batch.end: the batch pinned to one shared head. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "authority",
+        "target_ref",
+        "pinned_head",
+        "policy_digest",
+        "ended",
+        "lanes",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pinned_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "policy_digest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ended": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lanes": {
+          "type": "array"
+        },
+        "repeated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LanePortBatchJoinResult": {
+      "description": "lane.batch.join: the lane joined from the batch's pinned head. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "pinned_head",
+        "lane",
+        "lane_id",
+        "tip",
+        "carried",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "pinned_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "carried": {
+          "type": "boolean"
+        },
+        "repeated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LanePortAssignmentResult": {
+      "description": "lane.task.assign: the assignment and the exact lane tip it starts from; worktree (a local path) and branch are present when a worktree was prepared. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "assignment_id",
+        "lane_id",
+        "task",
+        "principal",
+        "harness",
+        "start_tip",
+        "supersedes",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "principal": {
+          "type": "string",
+          "minLength": 1
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "start_tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "supersedes": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "string",
+          "minLength": 1
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "LanePortHandoffResult": {
+      "description": "lane.task.handoff: the handoff of an exact head; author is the presented worker session recorded as its author. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "handoff_id",
+        "assignment_id",
+        "lane_id",
+        "task",
+        "head",
+        "start_tip",
+        "batch",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "start_tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "author": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "LanePortReviewResult": {
+      "description": "lane.review.record: a review bound to the exact head, its reviewer and every author principal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "review_id",
+        "lane",
+        "lane_id",
+        "task",
+        "head",
+        "gate",
+        "verdict",
+        "reviewer",
+        "authors"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "review_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "gate": {
+          "enum": [
+            "task",
+            "staging"
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "request_changes"
+          ]
+        },
+        "reviewer": {
+          "$ref": "#/$defs/LanePortReviewer"
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LanePortAuthor"
+          }
+        }
+      }
+    },
+    "LanePortAssembleResult": {
+      "description": "lane.assemble: the reviewed handoffs included into the lane and the resulting tip. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "lane",
+        "lane_id",
+        "included",
+        "skipped",
+        "tip"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "included": {
+          "type": "array"
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "LanePortReadyResult": {
+      "description": "lane.ready: the readiness record; seq is the lane's first-ready position. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "lane",
+        "lane_id",
+        "seq",
+        "tip",
+        "target_ref",
+        "target_head",
+        "first_ready",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "first_ready": {
+          "type": "number"
+        },
+        "repeated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LanePortStageResult": {
+      "description": "lane.stage: the first ready lane staged in first-ready order (staged is null when none could be). An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "target_ref",
+        "staged",
+        "skipped",
+        "landed"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "staged": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "landed": {
+          "type": "array"
+        },
+        "order": {
+          "type": "array"
+        }
+      }
+    },
+    "LanePortRefreshResult": {
+      "description": "lane.refresh: how the moved target was taken in; a conflict or review kind parks the lane and names the resolution worktree. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "lane",
+        "kind",
+        "old",
+        "target_head",
+        "landed",
+        "restaged",
+        "tip"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "kind": {
+          "enum": [
+            "current",
+            "fast-forward",
+            "clean",
+            "conflict",
+            "review"
+          ]
+        },
+        "old": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "target_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "landed": {
+          "type": "array"
+        },
+        "restaged": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "park": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "paths": {
+          "type": "array"
+        },
+        "resolution": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "LanePortResolutionSubmitResult": {
+      "description": "lane.resolution.submit: the submitted resolution head, reviewed under review_task. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "lane",
+        "head",
+        "park_id",
+        "review_task",
+        "repeated"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "park_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_task": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repeated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "LanePortResolutionResolveResult": {
+      "description": "lane.resolution.resolve: the refresh park cleared with the reviewed resolution head as the lane tip. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "batch",
+        "lane",
+        "old",
+        "tip",
+        "park_id"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "batch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "old": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "park_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "LanePortDependencyResult": {
+      "description": "lane.dependency.add and lane.dependency.withdraw: one prerequisite record (withdrawn is null while active).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "lane",
+        "lane_id",
+        "task",
+        "prerequisite_lane",
+        "prerequisite_lane_id",
+        "prerequisite_task",
+        "created",
+        "withdrawn"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "lane": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "prerequisite_lane": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "prerequisite_lane_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prerequisite_task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "created": {
+          "type": "number"
+        },
+        "withdrawn": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "LanePortGroupResult": {
+      "description": "lane.group.create: a named atomic stage group and its member lanes in merge order.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "group_id",
+        "name",
+        "authority",
+        "lane_ids",
+        "lanes",
+        "closed"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "group_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lane_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          }
+        },
+        "closed": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "LanePortGroupCandidateResult": {
+      "description": "lane.group.build: one combined candidate built from the exact member tips and the target head.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "candidate_id",
+        "group_id",
+        "commit",
+        "target_ref",
+        "target_head",
+        "group",
+        "members"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "group_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "target_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_head": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lane",
+              "lane_id",
+              "tip"
+            ],
+            "properties": {
+              "lane": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1
+              },
+              "lane_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tip": {
+                "type": "string",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "LanePortGroupReviewResult": {
+      "description": "lane.group.review: a review bound to the combined candidate and every author principal.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "review_id",
+        "candidate_id",
+        "verdict",
+        "reviewer",
+        "independence",
+        "authors"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "review_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "request_changes"
+          ]
+        },
+        "reviewer": {
+          "$ref": "#/$defs/LanePortReviewer"
+        },
+        "independence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LanePortAuthor"
+          }
+        }
+      }
+    },
+    "LanePortGroupPublicationResult": {
+      "description": "lane.group.stage, lane.group.publish, lane.group.reconcile and lane.group.resolve: one group stage or publication journal entry with its exact outcome. destination is the local authority path of a stage or the redacted upstream of a publication; outcome is owner detail (read-backs, push report, resolution).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "publication_id",
+        "candidate_id",
+        "kind",
+        "state",
+        "destination",
+        "updates",
+        "outcome"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "publication_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "stage",
+            "publish"
+          ]
+        },
+        "state": {
+          "enum": [
+            "intent",
+            "applied",
+            "not-applied",
+            "ambiguous"
+          ]
+        },
+        "destination": {
+          "type": "string",
+          "minLength": 1
+        },
+        "updates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LanePortRefUpdate"
+          }
+        },
+        "outcome": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        }
+      }
+    },
+    "LanePortPublishResult": {
+      "description": "lane.publish: each managed lane tip published to, or already current at, its upstream lane branch. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "publication",
+        "published",
+        "current",
+        "skipped"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "publication": {
+          "type": "string",
+          "minLength": 1
+        },
+        "published": {
+          "type": "array"
+        },
+        "current": {
+          "type": "array"
+        },
+        "skipped": {
+          "type": "array"
+        },
+        "parked": {
+          "type": "array"
+        }
+      }
+    },
+    "LanePortParkResolveResult": {
+      "description": "lane.park.resolve: the lane park resolved by discarding or accepting the outside movement. An owner result: the listed core properties are the contract; any other key is owner detail outside it (a later minor may type more of them).",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status",
+        "lane",
+        "park_id",
+        "park_reason",
+        "action",
+        "reason",
+        "by",
+        "tip"
+      ],
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "lane": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "park_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "park_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "enum": [
+            "discard",
+            "accept"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tip": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      }
+    },
+    "LaneMethodId": {
+      "description": "Lane port method identifiers (API 1.1).",
+      "type": "string",
+      "enum": [
+        "lane.assemble",
+        "lane.batch.end",
+        "lane.batch.join",
+        "lane.batch.open",
+        "lane.create",
+        "lane.dependency.add",
+        "lane.dependency.withdraw",
+        "lane.explain",
+        "lane.group.build",
+        "lane.group.create",
+        "lane.group.publish",
+        "lane.group.reconcile",
+        "lane.group.resolve",
+        "lane.group.review",
+        "lane.group.stage",
+        "lane.park.resolve",
+        "lane.publish",
+        "lane.ready",
+        "lane.refresh",
+        "lane.resolution.resolve",
+        "lane.resolution.submit",
+        "lane.review.record",
+        "lane.stage",
+        "lane.status",
+        "lane.task.assign",
+        "lane.task.handoff",
+        "principal.session.mint"
+      ]
+    },
+    "LaneApiErrorCode": {
+      "description": "The API error code a lane port refusal maps to: exactly the frozen error catalog.",
+      "enum": [
+        "policy_denied",
+        "stale_candidate",
+        "stale_review",
+        "failed_check",
+        "parked_conflict",
+        "missing_dependency",
+        "expired_authority",
+        "ambiguous_publication",
+        "idempotency_conflict",
+        "incompatible_version",
+        "invalid_request",
+        "unsupported"
+      ]
+    },
+    "LanePortError": {
+      "description": "A lane port refusal: the owner's status and stable code (an open set of owner codes; clients branch on apiCode), a human-readable message, optional owner data, and apiCode, the frozen API error code the refusal maps to.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "code",
+        "message",
+        "apiCode"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "invalid",
+            "conflict",
+            "pending",
+            "parked",
+            "blocked",
+            "stale",
+            "failed"
+          ]
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "apiCode": {
+          "$ref": "#/$defs/LaneApiErrorCode"
+        },
+        "data": {
+          "description": "Owner data of the refusal; any JSON value."
+        }
+      }
+    },
+    "LanePortHandshakeParams": {
+      "description": "Lane port handshake, once per connection before any call: an optional session token, as HandshakeParams.sessionToken. A token the store does not accept refuses the handshake with expired_authority and every later call; it never falls back to the account context.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "sessionToken": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      }
+    },
+    "LanePortIdentity": {
+      "description": "Lane port handshake result: the API version, the bound principal (the account, or the presented session principal with its minted roles) and supportedMethods, every lane port method this port serves.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "apiVersion",
+        "schemaId",
+        "principalId",
+        "sessionId",
+        "harness",
+        "roles",
+        "supportedMethods"
+      ],
+      "properties": {
+        "apiVersion": {
+          "enum": [
+            "1.1"
+          ]
+        },
+        "schemaId": {
+          "const": "urn:starlings:authority-api:1"
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "uniqueItems": true
+        },
+        "supportedMethods": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LaneMethodId"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "LanePortRequest": {
+      "description": "One lane port call: the method and its closed arguments object. Lane methods take no idempotency key and no expected fence; caller identity and mode are never request fields.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.assemble"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortLaneLeaseParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.batch.end"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortBatchEndParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.batch.join"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortBatchJoinParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.batch.open"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortBatchOpenParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.create"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortCreateParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.dependency.add"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortDependencyParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.dependency.withdraw"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortDependencyParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.explain"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortExplainParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.build"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupBuildParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.create"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupCreateParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.publish"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupLeaseParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.reconcile"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupReconcileParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.resolve"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupResolveParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.review"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupReviewParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.group.stage"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortGroupLeaseParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.park.resolve"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortParkResolveParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.publish"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortPublishParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.ready"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortLaneLeaseParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.refresh"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortLaneLeaseParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.resolution.resolve"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortResolutionParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.resolution.submit"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortResolutionParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.review.record"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortReviewParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.stage"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortStageParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.status"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortStatusParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.task.assign"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortTaskAssignParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "lane.task.handoff"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortTaskHandoffParams"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "jsonrpc",
+            "id",
+            "apiVersion",
+            "schemaId",
+            "method",
+            "params"
+          ],
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": [
+                "string",
+                "integer"
+              ]
+            },
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "method": {
+              "const": "principal.session.mint"
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "arguments"
+              ],
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/LanePortSessionMintParams"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LanePortResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "result"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "apiVersion",
+            "schemaId",
+            "data"
+          ],
+          "properties": {
+            "apiVersion": {
+              "enum": [
+                "1.1"
+              ]
+            },
+            "schemaId": {
+              "const": "urn:starlings:authority-api:1"
+            },
+            "data": {
+              "description": "anyOf: the method's resultSchema binding names the shape.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LanePortAssembleResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortAssignmentResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortBatchJoinResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortBatchResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortDependencyResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortExplainResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortGroupCandidateResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortGroupPublicationResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortGroupResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortGroupReviewResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortHandoffResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortLaneResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortParkResolveResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortPublishResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortReadyResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortRefreshResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortResolutionResolveResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortResolutionSubmitResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortReviewResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortSessionMintResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortStageResult"
+                },
+                {
+                  "$ref": "#/$defs/LanePortStatusResult"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "LanePortErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jsonrpc",
+        "id",
+        "error"
+      ],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message",
+            "data"
+          ],
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "data": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "apiVersion",
+                "schemaId",
+                "error"
+              ],
+              "properties": {
+                "apiVersion": {
+                  "enum": [
+                    "1.1"
+                  ]
+                },
+                "schemaId": {
+                  "const": "urn:starlings:authority-api:1"
+                },
+                "error": {
+                  "$ref": "#/$defs/LanePortError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "readOnlyMethods": [
@@ -10051,5 +13560,272 @@
   "operationResults": {
     "accepted": "OperationResult",
     "pending": "Operation"
+  }
+,
+  "lanePort": {
+    "description": "API 1.1 managed-lane client port: a separate port beside the authority service, with its own handshake and method set. Each method follows the protected-operation row named by rule and needs that row's authority; no row is added or changed. presentation says how the caller must be presented: none (role-free read), optional (the account or a session), session (a presented session principal, recorded as author), session-or-named-human (a session, unless the account principal is a named human reviewer of the trusted policy) or account (the cooperative local state owner presenting no session).",
+    "since": "1.1",
+    "handshake": {
+      "paramsSchema": "LanePortHandshakeParams",
+      "resultSchema": "LanePortIdentity"
+    },
+    "requestSchema": "LanePortRequest",
+    "responseSchema": "LanePortResponse",
+    "errorResponseSchema": "LanePortErrorResponse",
+    "errorSchema": "LanePortError",
+    "methods": [
+      {
+        "method": "lane.assemble",
+        "kind": "mutation",
+        "paramsSchema": "LanePortLaneLeaseParams",
+        "resultSchema": "LanePortAssembleResult",
+        "rule": "lane.assemble",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.batch.end",
+        "kind": "mutation",
+        "paramsSchema": "LanePortBatchEndParams",
+        "resultSchema": "LanePortBatchResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.batch.join",
+        "kind": "mutation",
+        "paramsSchema": "LanePortBatchJoinParams",
+        "resultSchema": "LanePortBatchJoinResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.batch.open",
+        "kind": "mutation",
+        "paramsSchema": "LanePortBatchOpenParams",
+        "resultSchema": "LanePortBatchResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.create",
+        "kind": "mutation",
+        "paramsSchema": "LanePortCreateParams",
+        "resultSchema": "LanePortLaneResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.dependency.add",
+        "kind": "mutation",
+        "paramsSchema": "LanePortDependencyParams",
+        "resultSchema": "LanePortDependencyResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.dependency.withdraw",
+        "kind": "mutation",
+        "paramsSchema": "LanePortDependencyParams",
+        "resultSchema": "LanePortDependencyResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.explain",
+        "kind": "read",
+        "paramsSchema": "LanePortExplainParams",
+        "resultSchema": "LanePortExplainResult",
+        "rule": null,
+        "authority": "any-client",
+        "presentation": "none"
+      },
+      {
+        "method": "lane.group.build",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupBuildParams",
+        "resultSchema": "LanePortGroupCandidateResult",
+        "rule": "candidate.stage",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.group.create",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupCreateParams",
+        "resultSchema": "LanePortGroupResult",
+        "rule": "candidate.stage",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.group.publish",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupLeaseParams",
+        "resultSchema": "LanePortGroupPublicationResult",
+        "rule": "authority.publish",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.group.reconcile",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupReconcileParams",
+        "resultSchema": "LanePortGroupPublicationResult",
+        "rule": "recovery.reconcile",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.group.resolve",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupResolveParams",
+        "resultSchema": "LanePortGroupPublicationResult",
+        "rule": "recovery.resolve",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.group.review",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupReviewParams",
+        "resultSchema": "LanePortGroupReviewResult",
+        "rule": "review.record",
+        "authority": "reviewer",
+        "presentation": "session-or-named-human"
+      },
+      {
+        "method": "lane.group.stage",
+        "kind": "mutation",
+        "paramsSchema": "LanePortGroupLeaseParams",
+        "resultSchema": "LanePortGroupPublicationResult",
+        "rule": "candidate.stage",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.park.resolve",
+        "kind": "mutation",
+        "paramsSchema": "LanePortParkResolveParams",
+        "resultSchema": "LanePortParkResolveResult",
+        "rule": "recovery.resolve",
+        "authority": "coordinator",
+        "presentation": "optional",
+        "conditionalAuthorities": {
+          "action": {
+            "equals": "accept",
+            "rule": "history.accept_out_of_band",
+            "authority": "uid-0",
+            "presentation": "account",
+            "modeRule": "Accepting outside lane movement is an out-of-band history acceptance: the cooperative local state owner presenting no session (recorded not_enforced_cooperative); a session principal is refused whatever its roles; refused in enforced mode until an authenticated connector proves uid 0."
+          }
+        }
+      },
+      {
+        "method": "lane.publish",
+        "kind": "mutation",
+        "paramsSchema": "LanePortPublishParams",
+        "resultSchema": "LanePortPublishResult",
+        "rule": "authority.publish",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.ready",
+        "kind": "mutation",
+        "paramsSchema": "LanePortLaneLeaseParams",
+        "resultSchema": "LanePortReadyResult",
+        "rule": "lane.freeze",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.refresh",
+        "kind": "mutation",
+        "paramsSchema": "LanePortLaneLeaseParams",
+        "resultSchema": "LanePortRefreshResult",
+        "rule": "candidate.refresh",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.resolution.resolve",
+        "kind": "mutation",
+        "paramsSchema": "LanePortResolutionParams",
+        "resultSchema": "LanePortResolutionResolveResult",
+        "rule": "lane.resolve",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.resolution.submit",
+        "kind": "mutation",
+        "paramsSchema": "LanePortResolutionParams",
+        "resultSchema": "LanePortResolutionSubmitResult",
+        "rule": "task.handoff",
+        "authority": "worker",
+        "presentation": "session"
+      },
+      {
+        "method": "lane.review.record",
+        "kind": "mutation",
+        "paramsSchema": "LanePortReviewParams",
+        "resultSchema": "LanePortReviewResult",
+        "rule": "review.record",
+        "authority": "reviewer",
+        "presentation": "session-or-named-human"
+      },
+      {
+        "method": "lane.stage",
+        "kind": "mutation",
+        "paramsSchema": "LanePortStageParams",
+        "resultSchema": "LanePortStageResult",
+        "rule": "candidate.stage",
+        "authority": "staging",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.status",
+        "kind": "read",
+        "paramsSchema": "LanePortStatusParams",
+        "resultSchema": "LanePortStatusResult",
+        "rule": null,
+        "authority": "any-client",
+        "presentation": "none"
+      },
+      {
+        "method": "lane.task.assign",
+        "kind": "mutation",
+        "paramsSchema": "LanePortTaskAssignParams",
+        "resultSchema": "LanePortAssignmentResult",
+        "rule": "assignment.create",
+        "authority": "coordinator",
+        "presentation": "optional"
+      },
+      {
+        "method": "lane.task.handoff",
+        "kind": "mutation",
+        "paramsSchema": "LanePortTaskHandoffParams",
+        "resultSchema": "LanePortHandoffResult",
+        "rule": "task.handoff",
+        "authority": "worker",
+        "presentation": "session"
+      },
+      {
+        "method": "principal.session.mint",
+        "kind": "mutation",
+        "paramsSchema": "LanePortSessionMintParams",
+        "resultSchema": "LanePortSessionMintResult",
+        "rule": "principal.session.mint",
+        "authority": "coordinator",
+        "presentation": "optional"
+      }
+    ]
   }
 }

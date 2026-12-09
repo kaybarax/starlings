@@ -12,7 +12,7 @@ import math
 from types import MappingProxyType
 
 
-API_VERSION = "1.0"
+API_VERSION = "1.1"
 SCHEMA_ID = "urn:starlings:authority-api:1"
 MAX_RESOURCE_REF_LENGTH = 512
 MAX_DETAILS_BYTES = 4096

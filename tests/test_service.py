@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import audit, batches, gitops, promotion, release_windows, verifier
+from starlings import audit, batches, errors, gitops, promotion, release_windows, verifier
 from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext,
@@ -322,7 +322,7 @@ class AuthorityServiceTests(unittest.TestCase):
         for result in results:
             self.assertFalse(result.ok)
             serialized = result.error.to_dict()
-            self.assertEqual(serialized["apiVersion"], "1.0")
+            self.assertEqual(serialized["apiVersion"], errors.API_VERSION)
             self.assertEqual(serialized["schemaId"], "urn:starlings:authority-api:1")
             self.assertFalse(serialized["retryable"])
             self.assertNotIn("private", serialized["message"])
