@@ -48,7 +48,7 @@ leases, parks, review binding, reviewer independence, dependencies).
 | `lanes create`, `lanes batch open/join/end`, `lanes assign` | `lane.create`, `lane.batch.*`, `lane.task.assign` | coordinator (`assignment.create`) |
 | `lanes depend add/withdraw` | `lane.dependency.*` | coordinator (`assignment.create`) |
 | `lanes handoff`, `lanes resolution submit` | `lane.task.handoff`, `lane.resolution.submit` | worker (`task.handoff`), **session required** |
-| `lanes review`, `lanes group review` | `lane.review.record`, `lane.group.review` | reviewer (`review.record`) |
+| `lanes review`, `lanes group review` | `lane.review.record`, `lane.group.review` | reviewer (`review.record`), **session required** unless the account is a named human reviewer |
 | `lanes assemble` | `lane.assemble` | staging (`lane.assemble`) |
 | `lanes ready` | `lane.ready` | staging (`lane.freeze`) |
 | `lanes stage`, `lanes group create/build/stage` | `lane.stage`, `lane.group.*` | staging (`candidate.stage`) |
@@ -77,7 +77,17 @@ principal ID or session ID) is the task's assignee (`not-assignee`), and the
 account context is never recorded as an author (`session-required`). Review
 of a task head uses the `task` gate; review of `@refresh` and `@external`
 uses the `staging` gate. A reviewer who authored the head is refused
-(`self-review`).
+(`self-review`), for a lane head and for a group candidate alike.
+
+Reviews and authorship need a session principal. The account issues every
+session and holds every configured role, so a review recorded as the
+account would be an unattributed review: `lanes review` and `lanes group
+review` without a session are refused (`session-required`), unless the
+account principal is named in the trusted policy's `lanes.human_reviewers`
+(policy `[lanes]` schema 2), in which case the account is that named human
+reviewer. The only author recorded as the account is the uid-0 operator who
+accepts outside lane movement (as `@external`), which then needs an
+independent review before the lane can be ready.
 
 ## Output and errors
 

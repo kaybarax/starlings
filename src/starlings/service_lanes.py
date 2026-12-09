@@ -26,7 +26,11 @@ guards (trusted managed-lane policy, leases, release windows, parks, review
 binding, reviewer independence, dependency checks), and the owners that check
 roles themselves still do. A handoff and a refresh-resolution submission
 need a presented worker session: the session principal, never an
-assignment's principal ID, is recorded as the author of the exact head.
+assignment's principal ID, is recorded as the author of the exact head. A
+review (lane or group) needs a presented session too, unless the account
+principal is a named human reviewer of the trusted policy
+(``lanes.human_reviewers``): the account issues every session and holds
+every configured role, so it is never an anonymous reviewer.
 
 Reads (``lane.status``, ``lane.explain``) are role-free and write nothing.
 """
@@ -52,6 +56,8 @@ class Method:
     optional: tuple = ()
     session: bool = False
     read: bool = False
+    # A session, or the account principal named a human reviewer by the trusted policy.
+    session_or_human: bool = False
 
 
 _LEASE = ("owner", "leaseSeconds")
@@ -67,7 +73,7 @@ METHODS = {
     "lane.batch.end": Method("coordinator", "assignment.create", ("batch",)),
     "lane.task.assign": Method("coordinator", "assignment.create", ("batch", "lane", "task", "principal"), ("harness", *_LEASE)),
     "lane.task.handoff": Method("worker", "task.handoff", ("batch", "lane", "task", "head"), session=True),
-    "lane.review.record": Method("reviewer", "review.record", ("lane", "task", "head", "verdict")),
+    "lane.review.record": Method("reviewer", "review.record", ("lane", "task", "head", "verdict"), session_or_human=True),
     "lane.assemble": Method("staging", "lane.assemble", ("batch", "lane"), _LEASE),
     "lane.ready": Method("staging", "lane.freeze", ("batch", "lane"), _LEASE),
     "lane.stage": Method("staging", "candidate.stage", ("batch",), _LEASE),
@@ -78,7 +84,7 @@ METHODS = {
     "lane.dependency.withdraw": Method("coordinator", "assignment.create", ("lane", "task", "prerequisiteLane", "prerequisiteTask")),
     "lane.group.create": Method("staging", "candidate.stage", ("name", "lanes")),
     "lane.group.build": Method("staging", "candidate.stage", ("group",)),
-    "lane.group.review": Method("reviewer", "review.record", ("candidateId", "verdict")),
+    "lane.group.review": Method("reviewer", "review.record", ("candidateId", "verdict"), session_or_human=True),
     "lane.group.stage": Method("staging", "candidate.stage", ("candidateId",), _LEASE),
     "lane.group.publish": Method("coordinator", "authority.publish", ("candidateId",), _LEASE),
     "lane.publish": Method("coordinator", "authority.publish", (), _LEASE),
@@ -236,6 +242,11 @@ class LaneService:
                 return _refusal("blocked", "session-required",
                                 f"{name} records the caller as an author and needs a presented worker session; the account context is never used as an author",
                                 {"rule": method.rule})
+            if method.session_or_human and self.session is None and not self._named_human():
+                audit.set_outcome(scope, "denied:session-required")
+                return _refusal("blocked", "session-required",
+                                f"{name} records the caller as a reviewer and needs a presented reviewer session, unless the account principal "
+                                "is a named human reviewer of the trusted policy (lanes.human_reviewers)", {"rule": method.rule})
             try:
                 status, data = handler(arguments)
             except Exception as exc:
@@ -246,6 +257,16 @@ class LaneService:
         return Response(True, {"status": status, **data})
 
     # Helpers.
+
+    def _named_human(self):
+        """Whether the account principal is a named human reviewer of the policy the authority trusts now."""
+        from . import review_binding
+
+        try:
+            humans = review_binding.trusted_review_policy(self.ctx, self.authority).levels.human_reviewers
+        except (Failure, principals.PrincipalError):
+            return False
+        return self.context.principal_id in humans
 
     def _lease(self, arguments):
         seconds = arguments.get("leaseSeconds", 600)

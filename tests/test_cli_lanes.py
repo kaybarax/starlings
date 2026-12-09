@@ -42,9 +42,10 @@ class LaneCliCase(unittest.TestCase):
     """A disposable mirror authority, synced and trusted through the public CLI only."""
 
     roles = ACCOUNT_ROLES
+    policy = MANAGED
 
     def setUp(self):
-        self.fixture = Mirror(extra=copy.deepcopy(MANAGED))
+        self.fixture = Mirror(extra=copy.deepcopy(self.policy))
         self.addCleanup(self.fixture.close)
         with self.fixture.context():
             pass
@@ -267,6 +268,34 @@ class PortTests(LaneCliCase):
             self.assertEqual(refused.call(Request("lane.status", {})).error.code, "expired_authority")
 
 
+class ReviewerIdentityTests(LaneCliCase):
+    def prepare(self):
+        self.open("alpha")
+        worker = self.mint("worker-a", ["worker"])
+        assigned = self.ok("lanes", "assign", "b1", "alpha", "ta", "--principal", worker)
+        head = commit(assigned["worktree"], {"alpha.txt": "1\n"}, "alpha")
+        self.ok("lanes", "handoff", "b1", "alpha", "ta", "--head", head, token=self.sessions["worker-a"])
+        return head
+
+    def test_a_review_without_a_session_is_refused_unless_the_account_is_a_named_human(self):
+        head = self.prepare()
+        status, error = self.refused("lanes", "review", "alpha", "ta", "--head", head, "--verdict", "pass")
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "session-required", "policy_denied"))
+        status, error = self.refused("lanes", "group", "review", "gcand_none", "--verdict", "pass")
+        self.assertEqual(error["code"], "session-required")
+        self.assertEqual(self.ok("lanes", "explain", "alpha")["reviews"][0]["ok"], False)
+
+
+class HumanReviewerTests(ReviewerIdentityTests):
+    policy = {"schema": 2, "lanes": {"schema": 2, "mode": "managed", "human_reviewers": ["cooperative-local-owner"]}}
+
+    def test_a_review_without_a_session_is_refused_unless_the_account_is_a_named_human(self):
+        head = self.prepare()
+        review = self.ok("lanes", "review", "alpha", "ta", "--head", head, "--verdict", "pass")
+        self.assertEqual((review["reviewer"]["principal"], review["reviewer"]["session"]), ("cooperative-local-owner", None))
+        self.assertEqual(self.ok("lanes", "explain", "alpha")["reviews"][0]["ok"], True)
+
+
 class StatusTests(LaneCliCase):
     def setUp(self):
         super().setUp()
@@ -424,7 +453,8 @@ class CooperativeTrialTests(LaneCliCase):
 
     def test_cooperative_three_lane_trial(self):
         pinned = self.open("alpha", "beta", "gamma")
-        workers = {lane: self.mint(f"worker-{lane}", ["worker"]) for lane in ("alpha", "beta")}
+        # The alpha worker also holds the reviewer role, so a group self-review is possible to attempt.
+        workers = {"alpha": self.mint("worker-alpha", ["worker", "reviewer"]), "beta": self.mint("worker-beta", ["worker"])}
         # The gamma worker also holds the reviewer role, so a self-review is possible to attempt.
         workers["gamma"] = self.mint("worker-gamma", ["worker", "reviewer"])
         self.mint("reviewer-r", ["reviewer"])
@@ -456,9 +486,9 @@ class CooperativeTrialTests(LaneCliCase):
         group = self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
         candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
         self.assertEqual(([item["lane"] for item in candidate["members"]], candidate["target_head"]), (["alpha", "beta"], pinned))
-        # A member author cannot review the group candidate either.
+        # Denied group self-review: an author of a member lane, holding the reviewer role, cannot review the candidate.
         status, error = self.refused("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["worker-alpha"])
-        self.assertEqual((status, error["code"]), ("blocked", "policy_denied"))
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "self-review", "policy_denied"))
         self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
         applied = self.ok("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])
         self.assertEqual(applied["state"], "applied")
