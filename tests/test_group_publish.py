@@ -1042,5 +1042,65 @@ class GatedTargetTests(GroupPublishCase):
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
 
 
+class GroupLandsSingleStageTests(GroupPublishCase):
+    """A group stage ends, as landed, every open single-lane stage whose tip the new target contains."""
+
+    def single_stage(self, lane, tip, batch="b-single"):
+        with self.store.transaction() as c:
+            c.execute("INSERT OR IGNORE INTO managed_lane_batches VALUES (?, ?, 'refs/heads/dev', ?, 'fixture', 1, NULL)",
+                      (batch, str(self.repository), self.base))
+            seq = c.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready, cleared, clear_reason) "
+                            "VALUES (?, ?, 'refs/heads/dev', ?, 1, 1, 'staged')", (lane, tip, self.base)).lastrowid
+            c.execute("INSERT INTO lane_stages(id, batch, lane_id, ready_seq, tip, target_ref, target_head, refreshed_from, created) "
+                      "VALUES (?, ?, ?, ?, ?, 'refs/heads/dev', ?, NULL, 1)", (f"lstage_{lane}", batch, lane, seq, tip, self.base))
+        return f"lstage_{lane}"
+
+    def stage_end(self, stage_id):
+        return tuple(self.store.connection.execute("SELECT ended IS NOT NULL, end_reason FROM lane_stages WHERE id = ?", (stage_id,)).fetchone())
+
+    def test_a_member_staged_singly_ends_landed_in_the_closing_transaction(self):
+        staged = self.single_stage("ledger", self.ledger_tip)
+        other = self.authority.commit("elsewhere", {"elsewhere.txt": "outside the group\n"}, "not in the group")
+        self.authority.lane("elsewhere", other)
+        outside = self.single_stage("elsewhere", other)
+        result = self.stage()
+        self.assertEqual(result["outcome"]["landedStages"], [staged])
+        self.assertEqual(self.stage_end(staged), (1, "landed"))
+        self.assertEqual(self.stage_end(outside), (0, None))
+
+    def test_a_reconciled_stage_ends_the_single_stage_landed(self):
+        staged = self.single_stage("reports", self.reports_tip)
+        with self.assertRaises(Crash):
+            self.stage(hook=crash_at("group-after-write"))
+        self.assertEqual(self.stage_end(staged), (0, None))
+        reconciled = self.reconcile(self.only("stage")["id"])
+        self.assertEqual(reconciled["outcome"]["landedStages"], [staged])
+        self.assertEqual(self.stage_end(staged), (1, "landed"))
+
+    def test_a_stage_resolved_applied_ends_the_single_stage_landed(self):
+        staged = self.single_stage("ledger", self.ledger_tip)
+        with self.assertRaises(Crash):
+            self.stage(hook=crash_at("group-after-write"))
+        git(self.repository, "update-ref", "refs/heads/dev", self.beyond(self.candidate["commit_id"]))
+        row = self.reconcile(self.only("stage")["id"])
+        self.assertEqual((row["state"], self.stage_end(staged)), ("ambiguous", (0, None)))
+        git(self.repository, "update-ref", "refs/heads/dev", self.candidate["commit_id"])
+        resolved = self.resolve(row["id"], "applied")
+        self.assertEqual(resolved["outcome"]["landedStages"], [staged])
+        self.assertEqual(self.stage_end(staged), (1, "landed"))
+
+    def test_a_stage_that_did_not_apply_ends_no_single_stage(self):
+        staged = self.single_stage("ledger", self.ledger_tip)
+        outside = self.beyond(self.ledger_tip, "outside the record")
+
+        def move_lane(name, data):
+            if name == "group-before-write":
+                git(self.repository, "update-ref", LANE_REF, outside)
+
+        with self.assertRaises(GroupError):
+            self.stage(hook=move_lane)
+        self.assertEqual(self.stage_end(staged), (0, None))
+
+
 if __name__ == "__main__":
     unittest.main()

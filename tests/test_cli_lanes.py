@@ -625,6 +625,32 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertEqual(self.fixture.head(managed_lanes.lane_branch("gamma"), self.fixture.upstream), refreshed["tip"])
         self.assertTrue(lanes)
 
+    def test_a_lane_staged_singly_and_then_in_a_group_reads_integrated(self):
+        self.open("alpha", "beta")
+        self.mint("worker-alpha", ["worker"])
+        self.mint("worker-beta", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.mint("staging-s", ["staging"])
+        self.task("alpha", "ta", "worker-alpha", {"alpha.txt": "alpha 1\n"})
+        self.task("beta", "tb", "worker-beta", {"beta.txt": "beta 1\n"})
+        for lane in ("alpha", "beta"):
+            self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
+            self.ok("lanes", "ready", "b1", lane, token=self.sessions["staging-s"])
+        staged = self.ok("lanes", "stage", "b1", token=self.sessions["staging-s"])["staged"]
+        self.assertEqual(staged["lane"], "alpha")
+        self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
+        candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
+        self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
+        applied = self.ok("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])
+        self.assertEqual(applied["state"], "applied")
+        # The single stage of alpha ended landed with the group stage, not at the next refresh.
+        status = self.ok("lanes", "status")
+        self.assertEqual([(lane["lane"], lane["state"]) for lane in status["lanes"]], [("alpha", "integrated"), ("beta", "integrated")])
+        self.assertEqual(self.lane(status, "alpha")["reasons"], self.lane(status, "beta")["reasons"])
+        with self.fixture.context() as ctx:
+            ended = ctx.store.connection.execute("SELECT end_reason FROM lane_stages WHERE id = ?", (staged["stage_id"],)).fetchone()[0]
+        self.assertEqual(ended, "landed")
+
 
 def gated_staging(**gate):
     """The managed-lane opt-in with a protected staging gate (the release gate as the mirror fixture sets it)."""
