@@ -198,7 +198,10 @@ def remote_refs(authority, url, refs):
 
 
 def push_atomic(authority, url, updates):
-    """One atomic fast-forward push of ``updates`` ``(remote_ref, new, expected_old)`` with an exact-value lease per ref.
+    """One atomic push of ``updates`` ``(remote_ref, new, expected_old)`` with an exact-value lease per ref.
+
+    It is fast-forward only when the caller checks ancestry first, as every
+    caller does.
 
     ``remote_ref`` is the upstream ref name and ``new`` an exact object in
     the authority; the refspec is ``<new>:<remote_ref>``, so a caller maps

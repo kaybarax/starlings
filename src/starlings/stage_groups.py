@@ -310,12 +310,14 @@ def system_merges(store, repository, lane_id, outside):
     """The commits of ``outside`` that are merges the authority made, so they need no author.
 
     ``outside`` is the commits a member adds that no attributed head
-    contains, newest first. A commit counts only when all of these hold: it
+    contains, in any order. A commit counts only when all of these hold: it
     is a recorded tip of the lane with cause ``assemble`` or ``refresh`` (the
     managed-lane operations wrote it); it has exactly two parents, each
     either covered (not in ``outside``) or itself such a merge; and its tree
     is exactly the clean merge of those parents, so it carries no content
     beyond what the covered parents bring. Anything else stays unattributed.
+    The decision does not depend on the order of ``outside``: a merge whose
+    parent is a merge accepted later is examined again until nothing changes.
     """
     if not outside:
         return set()
@@ -323,15 +325,23 @@ def system_merges(store, repository, lane_id, outside):
     recorded = {row["tip"] for row in store.connection.execute(
         f"SELECT tip FROM lane_tips WHERE lane_id = ? AND cause IN (?, ?) AND tip IN ({placeholders})", (lane_id, *SYSTEM_MERGE_CAUSES, *outside))}
     pending, accepted = set(outside), set()
-    for commit in reversed(outside):
-        if commit not in recorded:
-            continue
-        parents = gitops.parents_of(repository, commit)
-        if len(parents) != 2 or any(parent in pending and parent not in accepted for parent in parents):
-            continue
-        tree, conflicts = gitops.merge(repository, *parents)
-        if not conflicts and tree == gitops.tree_of(repository, commit):
-            accepted.add(commit)
+    clean = {}
+    candidates = [commit for commit in outside if commit in recorded]
+    changed = True
+    while changed:
+        changed = False
+        for commit in candidates:
+            if commit in accepted:
+                continue
+            parents = gitops.parents_of(repository, commit)
+            if len(parents) != 2 or any(parent in pending and parent not in accepted for parent in parents):
+                continue
+            if commit not in clean:
+                tree, conflicts = gitops.merge(repository, *parents)
+                clean[commit] = not conflicts and tree == gitops.tree_of(repository, commit)
+            if clean[commit]:
+                accepted.add(commit)
+                changed = True
     return accepted
 
 

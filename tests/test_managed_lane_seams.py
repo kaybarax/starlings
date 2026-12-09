@@ -188,6 +188,21 @@ class AssemblyMergeGroupTests(SeamCase):
             self.assertEqual(stage_groups.system_merges(ctx.store, repository, self.ids["beta"], [merge]), set())
             self.assertEqual(stage_groups.system_merges(ctx.store, repository, self.ids["alpha"], [merge]), {merge})
 
+    def test_stacked_merges_are_accepted_whatever_order_the_commits_are_listed_in(self):
+        # Three assembled tasks give a merge whose first parent is another merge.
+        self.task("b1", "alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.task("b1", "alpha", "t2", {"notes.txt": "note\n"})
+        self.task("b1", "alpha", "t4", {"totals.txt": "total = 1\n"})
+        included = self.ok("assemble", "b1", "alpha")["included"]
+        inner, outer = included[1]["tip"], included[2]["tip"]
+        self.assertEqual(git(self.fixture.authority, "rev-list", "--parents", "-n", "1", outer).split()[1], inner)
+        self.work("beta", "t3", {"reports.txt": "report = 1\n"})
+        repository, candidate = self.group()
+        self.assertEqual(self.authors(repository, candidate)[1], [])
+        with self.fixture.context() as ctx:
+            for order in ([outer, inner], [inner, outer]):
+                self.assertEqual(stage_groups.system_merges(ctx.store, repository, self.ids["alpha"], order), {inner, outer})
+
 
 class DeletedLaneRefParkTests(SeamCase):
     """A discard claims to have recovered a deleted lane ref only if its own intent was journalled."""
