@@ -26,6 +26,11 @@ Lane states, in precedence order:
   ``refresh-required``, ``handoff-pending``, a review reason or an
   unsatisfied prerequisite).
 
+A ``staged`` or ``refreshed`` lane staged against an older integration
+target head also reports the note ``target-moved-since-stage`` (the stage's
+target head and the current one); its state is unchanged, and ``lanes
+refresh`` takes the moved target in.
+
 The reason codes are the ones ``managed_lanes.readiness_reasons``, the
 review seam and the dependency seam report; nothing here invents a decision
 the operations would not make.
@@ -160,6 +165,10 @@ def _lane_summary(ctx, gov, row, target_head, batch, positions, edges):
         return summary
     if stage is not None:
         summary["state"] = "refreshed" if stage["refreshed_from"] else "staged"
+        if stage["target_head"] != target_head:
+            # Still staged, but against an older integration target head: a
+            # refresh takes the moved target in (this read only reports it).
+            summary["reasons"].append({"code": "target-moved-since-stage", "stage_target_head": stage["target_head"], "target_head": target_head})
         return summary
     if ready is not None and ready["tip"] == tip and ready["target_head"] == target_head:
         summary["state"] = "ready"
@@ -316,7 +325,7 @@ def _explain_lines(lane):
         item = lane["superseded"]
         lines.append(f"its last {item['record']} record was superseded ({item['reason']})")
     for reason in lane["reasons"]:
-        lines.append("held by " + reason["code"] + (f" ({reason['dependency']})" if "dependency" in reason else "")
+        lines.append(("noted: " if reason["code"] == "target-moved-since-stage" else "held by ") + reason["code"] + (f" ({reason['dependency']})" if "dependency" in reason else "")
                      + (f" for task {reason['task']}" if "task" in reason else ""))
     for item in lane["dependencies"]["requires"]:
         lines.append(f"task {item['task']} needs {item['prerequisite_lane']}/{item['prerequisite_task']}, which is {item['prerequisite_state']}"

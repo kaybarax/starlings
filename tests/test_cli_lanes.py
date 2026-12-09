@@ -546,6 +546,8 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertEqual(target, candidate["commit"])
         status = self.ok("lanes", "status")
         self.assertEqual([(lane["lane"], lane["state"]) for lane in status["lanes"]], [("alpha", "integrated"), ("beta", "integrated"), ("gamma", "staged")])
+        self.assertEqual(self.lane(status, "gamma")["reasons"],
+                         [{"code": "target-moved-since-stage", "stage_target_head": pinned, "target_head": target}])
         self.assertEqual(status["groups"][0]["name"], group["name"])
         self.assertEqual(status["groups"][0]["candidate"]["stage"], "applied")
         self.assertTrue(status["dependencies"][0]["satisfied"])
@@ -554,6 +556,7 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertEqual((refreshed["kind"], refreshed["target_head"]), ("clean", target))
         status = self.ok("lanes", "status")
         self.assertEqual((self.lane(status, "gamma")["state"], self.lane(status, "gamma")["stage"]["target_head"]), ("refreshed", target))
+        self.assertEqual(self.lane(status, "gamma")["reasons"], [])
         self.assertIsNone(status["batch"]["ended"])
         # Publication through the authority only.
         published = self.ok("lanes", "group", "publish", candidate["candidate_id"])
