@@ -339,3 +339,19 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
 - `lanes_for_harness` answers "the lanes of a harness" as a query over current
   owners and active assignments. One harness may run many lanes; a harness
   may run none.
+
+### Operation tables
+
+Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`
+(tests in `tests/test_store_migrations.py`), adds the records the operations
+write beside the schema-19 lane tables:
+
+| Table | Holds | Mutability |
+| --- | --- | --- |
+| `managed_lane_batches` | A rolling batch: authority, integration target ref, the pinned shared head, policy digest | Ended once; one open batch per authority |
+| `managed_lane_batch_lanes` | Which lanes joined a batch, with the tip each joined at and whether it carried unintegrated work | Immutable |
+| `lane_tip_intents` | The one in-flight lane tip write per lane (old tip, new tip, cause), recorded before the ref update | Working record, removed when the tip is recorded or the write is dropped |
+| `lane_handoffs` | A task head handed off from an exact assignment and its start tip | Immutable |
+| `lane_parks` | Why a lane is parked (`lane-diverged`, `external-movement`, `refresh-conflict`, `refresh-review`) and the explanation | Resolved once; one open park per lane |
+| `lane_stages` | A staged lane candidate: exact lane tip and target head, the first-ready record it was chosen from, and the stage it refreshed | Ended once; one open stage per lane |
+| `lane_publications` | Each lane branch tip the authority published upstream, with the remote value it replaced | Append-only |
