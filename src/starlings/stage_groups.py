@@ -273,9 +273,11 @@ def group_authors(store, repository, value):
     Every commit a member adds (in the member tip, not in the target head)
     must be contained in an attributed head of that lane; a commit above the
     last attributed head could be by an unrecorded author, so its member is
-    unattributed. Returns ``(authors, unattributed)``: author identity
-    records with their lane, task and head, and the member lanes with work
-    not covered by a recorded author.
+    unattributed. The one exception is a merge the authority itself made
+    (``system_merges``): it adds no authored content, so it needs no author.
+    Returns ``(authors, unattributed)``: author identity records with their
+    lane, task and head, and the member lanes with work not covered by a
+    recorded author.
     """
     authors, unattributed = [], []
     for member in value["members"]:
@@ -292,10 +294,45 @@ def group_authors(store, repository, value):
                 covering.append(row["head"])
             found.append({"principalId": row["principal_id"], "sessionId": row["session_id"], "harness": row["harness"],
                           "laneId": member["laneId"], "task": row["task"], "head": row["head"]})
-        if not found or gitops.commits_outside(repository, member["tip"], (value["target_head"], *sorted(set(covering)))):
+        outside = gitops.commits_outside(repository, member["tip"], (value["target_head"], *sorted(set(covering))))
+        if not found or set(outside) - system_merges(store, repository, member["laneId"], outside):
             unattributed.append(member["laneId"])
         authors.extend(found)
     return authors, unattributed
+
+
+# Lane tip causes whose merge commits the managed-lane operations build
+# themselves: assembly of a reviewed task head and a refresh from the target.
+SYSTEM_MERGE_CAUSES = ("assemble", "refresh")
+
+
+def system_merges(store, repository, lane_id, outside):
+    """The commits of ``outside`` that are merges the authority made, so they need no author.
+
+    ``outside`` is the commits a member adds that no attributed head
+    contains, newest first. A commit counts only when all of these hold: it
+    is a recorded tip of the lane with cause ``assemble`` or ``refresh`` (the
+    managed-lane operations wrote it); it has exactly two parents, each
+    either covered (not in ``outside``) or itself such a merge; and its tree
+    is exactly the clean merge of those parents, so it carries no content
+    beyond what the covered parents bring. Anything else stays unattributed.
+    """
+    if not outside:
+        return set()
+    placeholders = ",".join("?" for _ in outside)
+    recorded = {row["tip"] for row in store.connection.execute(
+        f"SELECT tip FROM lane_tips WHERE lane_id = ? AND cause IN (?, ?) AND tip IN ({placeholders})", (lane_id, *SYSTEM_MERGE_CAUSES, *outside))}
+    pending, accepted = set(outside), set()
+    for commit in reversed(outside):
+        if commit not in recorded:
+            continue
+        parents = gitops.parents_of(repository, commit)
+        if len(parents) != 2 or any(parent in pending and parent not in accepted for parent in parents):
+            continue
+        tree, conflicts = gitops.merge(repository, *parents)
+        if not conflicts and tree == gitops.tree_of(repository, commit):
+            accepted.add(commit)
+    return accepted
 
 
 def _review_audit(store, connection, context, actor, value, outcome, **fields):
