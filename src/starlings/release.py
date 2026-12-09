@@ -205,6 +205,23 @@ def release(ctx, authority=None, mode=None, approve=None, by=None, timeout=None,
         return response
 
 
+def _lease_checked(step, lost):
+    """Refuse the next step once the window heartbeat has lost its lease."""
+    def checked(name, function, *args, **kwargs):
+        if lost.is_set():
+            raise Failure("stale", "lease-lost", f"the release operation lease was lost before the {name} step; no further step ran")
+        return step(name, function, *args, **kwargs)
+    return checked
+
+
+def _record_window_stop(exc, record):
+    """Record the window's stop state without hiding the error that stopped it."""
+    try:
+        record()
+    except (release_windows.WindowError, audit.AuditFailure) as window_error:
+        exc.add_note(f"the release window could not record this stop ({type(window_error).__name__}: {window_error}); recover it with starlings recover --window")
+
+
 def _release_impl(ctx, authority, mode, approve, by, timeout, owner, seconds, allow_unprotected, interrupt, service_fence=None, service_approval=None, batch=None):
     result = {"mode": mode or "promote", "steps": [], "timings": {}, "summary": []}
     state = {"step": "start"}
@@ -326,7 +343,8 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
         })
     result["release_window"] = {"id": window["id"]}
     permit = release_windows.issue_write_permit(ctx.store, window["id"], window["_lease"])
-    with release_windows.heartbeat(ctx.store, permit):
+    with release_windows.heartbeat(ctx.store, permit) as lost:
+        step = _lease_checked(step, lost)
         try:
             _, synced = step("sync", upstream.sync, ctx, authority, owner, seconds,
                              _release_permit=permit, _service_fence=service_fence)
@@ -339,30 +357,32 @@ def run_release(ctx, authority, mode, approve, by, timeout, owner, seconds, allo
                 policy, service_fence, service_approval,
             )
         except BaseException as exc:
-            current = release_windows.get(ctx.store, window["id"])
-            if current["state"] == "closed":
-                raise
-            phase = state.get("step", "release")
-            evidence = {"phase": phase, "error_type": type(exc).__name__}
-            unresolved_promotion = False
-            if phase == "promote":
-                unresolved_promotion = ctx.store.connection.execute(
-                    "SELECT 1 FROM promotions WHERE repository = ? AND target = ? "
-                    "AND state IN ('intent', 'ambiguous') LIMIT 1",
-                    (str(authority), f"refs/heads/{release_branch}"),
-                ).fetchone() is not None
-            if phase in ("publish", "restore") or unresolved_promotion:
-                release_windows.transition(
-                    ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence, permit=permit,
-                )
-            elif isinstance(exc, Failure) and exc.status == "pending":
-                release_windows.transition(
-                    ctx.store, window["id"], current["version"], "parked", evidence=evidence, permit=permit,
-                )
-            else:
-                release_windows.close(
-                    ctx.store, window["id"], current["version"], "failure", evidence=evidence, permit=permit,
-                )
+            def record_stop(exc=exc):
+                current = release_windows.get(ctx.store, window["id"])
+                if current["state"] == "closed":
+                    return
+                phase = state.get("step", "release")
+                evidence = {"phase": phase, "error_type": type(exc).__name__}
+                unresolved_promotion = False
+                if phase == "promote":
+                    unresolved_promotion = ctx.store.connection.execute(
+                        "SELECT 1 FROM promotions WHERE repository = ? AND target = ? "
+                        "AND state IN ('intent', 'ambiguous') LIMIT 1",
+                        (str(authority), f"refs/heads/{release_branch}"),
+                    ).fetchone() is not None
+                if phase in ("publish", "restore") or unresolved_promotion:
+                    release_windows.transition(
+                        ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence, permit=permit,
+                    )
+                elif isinstance(exc, Failure) and exc.status == "pending":
+                    release_windows.transition(
+                        ctx.store, window["id"], current["version"], "parked", evidence=evidence, permit=permit,
+                    )
+                else:
+                    release_windows.close(
+                        ctx.store, window["id"], current["version"], "failure", evidence=evidence, permit=permit,
+                    )
+            _record_window_stop(exc, record_stop)
             raise
         release_windows.close(
             ctx.store, window["id"], window["version"], "success",
@@ -530,7 +550,8 @@ def _run_trunk_release(ctx, authority, policy, managed, batch, mode, approve, by
     result.update({"release_window": {"id": window["id"]}, "authority": str(authority),
                    "topology": "trunk-only", "target": branch, "batch": batch})
     permit = release_windows.issue_write_permit(ctx.store, window["id"], window["_lease"])
-    with release_windows.heartbeat(ctx.store, permit):
+    with release_windows.heartbeat(ctx.store, permit) as lost:
+        step = _lease_checked(step, lost)
         try:
             if policy["authority"]["mode"] == "mirror":
                 if mode == "dry-run":
@@ -677,23 +698,25 @@ def _run_trunk_release(ctx, authority, policy, managed, batch, mode, approve, by
                 say(f"released: trunk {branch} is {candidate}")
             outcome = ("ok", result)
         except BaseException as exc:
-            current = release_windows.get(ctx.store, window["id"])
-            if current["state"] == "closed":
-                raise
-            phase = state.get("step", "release")
-            evidence = {"phase": phase, "error_type": type(exc).__name__, "batch": batch,
-                        "trunk_inputs_id": result.get("trunk_inputs_id"),
-                        "trunk_candidate_id": result.get("trunk_candidate_id")}
-            unresolved = ctx.store.connection.execute(
-                "SELECT 1 FROM promotions WHERE repository=? AND target=? AND state IN ('intent','ambiguous') LIMIT 1",
-                (str(authority), target),
-            ).fetchone() is not None
-            if unresolved:
-                release_windows.transition(ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence, permit=permit)
-            elif isinstance(exc, Failure) and exc.status == "pending":
-                release_windows.transition(ctx.store, window["id"], current["version"], "parked", evidence=evidence, permit=permit)
-            else:
-                release_windows.close(ctx.store, window["id"], current["version"], "failure", evidence=evidence, permit=permit)
+            def record_stop(exc=exc):
+                current = release_windows.get(ctx.store, window["id"])
+                if current["state"] == "closed":
+                    return
+                phase = state.get("step", "release")
+                evidence = {"phase": phase, "error_type": type(exc).__name__, "batch": batch,
+                            "trunk_inputs_id": result.get("trunk_inputs_id"),
+                            "trunk_candidate_id": result.get("trunk_candidate_id")}
+                unresolved = ctx.store.connection.execute(
+                    "SELECT 1 FROM promotions WHERE repository=? AND target=? AND state IN ('intent','ambiguous') LIMIT 1",
+                    (str(authority), target),
+                ).fetchone() is not None
+                if unresolved:
+                    release_windows.transition(ctx.store, window["id"], current["version"], "ambiguous", evidence=evidence, permit=permit)
+                elif isinstance(exc, Failure) and exc.status == "pending":
+                    release_windows.transition(ctx.store, window["id"], current["version"], "parked", evidence=evidence, permit=permit)
+                else:
+                    release_windows.close(ctx.store, window["id"], current["version"], "failure", evidence=evidence, permit=permit)
+            _record_window_stop(exc, record_stop)
             raise
         _close_trunk_window(ctx, window, permit, result, batch)
         return outcome

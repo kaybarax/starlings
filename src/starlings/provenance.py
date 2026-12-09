@@ -367,7 +367,7 @@ def assert_unparked(store, authority, target_ref):
     if park is not None:
         raise ProvenanceError(
             "provenance-parked",
-            f"{target_ref} is parked for unexplained provenance history; explicit reviewed recovery is not available",
+            f"{target_ref} is parked for unexplained provenance history; after review, accept the exact parked history with the uid-0 history.accept_out_of_band operation (starlings provenance accept-history --target-ref {target_ref} --park-id {park['park_id']} --source-direction local|upstream --review <reason>)",
             expected_head=park["expected_head"], observed_head=park["observed_head"],
             baseline={"record_id": park["baseline_record_id"], "version": park["baseline_version"]},
         )

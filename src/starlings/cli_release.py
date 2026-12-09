@@ -17,6 +17,35 @@ from . import batches, cli_client
 from .service import Request, Response
 
 
+def _release_denied(client, request):
+    """Name the release step and the role a refused release needs."""
+    mode = request.arguments.get("releaseMode")
+    needed = ["staging"] + (["coordinator"] if mode == "publish" else [])
+    if request.arguments.get("allowUnprotected"):
+        needed.append("uid-0")
+    # Only an in-process client can say which roles it holds; any other
+    # client yields None and the message falls back to generic text.
+    granted = getattr(client, "granted_roles", None)
+    roles = granted() if callable(granted) else None
+    missing = [role for role in needed if role != "uid-0" and roles is not None and role not in roles]
+    command = "release --publish" if mode == "publish" else "release --dry-run" if mode == "dry-run" else "release"
+    if missing:
+        reason = f"the local service grants no `{'` or `'.join(missing)}` role"
+    else:
+        reason = "the local service does not grant every role it needs"
+    hint = (" Add `coordinator` to `cooperativeRoles` in the startup record starlings-service.json"
+            " (see docs/local-service-bootstrap.md) to publish, or release without --publish."
+            if "coordinator" in missing else "")
+    from .release import MEANING
+    return batches.Failure(
+        "blocked", "policy_denied",
+        f"release stopped at authorization [policy_denied]: `starlings {command}` needs the "
+        f"{' and '.join(f'`{role}`' for role in needed)} role{'s' if len(needed) > 1 else ''}; {reason}. "
+        f"No release window was opened and nothing was written.{hint}\n{MEANING[5]}",
+        {"stopped_at": "authorization", "required_roles": needed, "missing_roles": missing},
+    )
+
+
 def _operation_key():
     # One fresh key per intentional CLI invocation; any internal reattachment
     # must retain this exact Request identity.
@@ -245,6 +274,9 @@ def execute(client, args, *, interrupt=None):
         owner_failure = _typed_owner_failure(payload)
         if owner_failure is not None:
             raise owner_failure
+    if (response.error is not None and response.error.code == "policy_denied"
+            and response.operation_handle is None and handle is None):
+        raise _release_denied(client, request)
     if response.error is not None and response.operation_handle is not None and handle is None:
         cli_client._raise_response(Response(False, error=response.error))
     cli_client._raise_response(response)

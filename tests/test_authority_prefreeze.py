@@ -1,6 +1,6 @@
 """Pre-freeze wire-contract repairs required before the MS1-33 API v1 freeze.
 
-These tests pin the MS0-X2 review items that change the provisional wire
+These tests pin the review items that change the provisional wire
 shape (N1, N6, T1, T2, T6, T8). They are structural checks over the shipped
 JSON documents, not a JSON Schema validator.
 """
@@ -197,7 +197,7 @@ class PreFreezeContractTests(unittest.TestCase):
                 self.assertIn(milestone, availability)
                 self.assertIn(f"`{method}`", text)
 
-    # N2 (option B): composed publish needs coordinator; the window-bound sync does not.
+    # Composed publish needs coordinator; the window-bound sync does not.
 
     def test_release_publish_composes_the_coordinator_authority(self):
         row = self.rows["release.execute"]
@@ -239,8 +239,27 @@ class PreFreezeContractTests(unittest.TestCase):
             (DOCS / "socket-authorization.md").read_text(encoding="utf-8"),
         ]
         for text in shipped:
-            for marker in ("plan rule", "option B", "MS0-X2"):
+            for marker in ("plan " + "rule", "option " + "B", "MS0-" + "X2"):
                 self.assertNotIn(marker, text)
+
+    def test_tracked_docs_tests_and_source_use_neutral_wording(self):
+        # Internal review-round, plan-change and option labels stay out of
+        # tracked text. The patterns are assembled so this file does not match.
+        patterns = [re.compile(source) for source in (
+            r"\bMS[0-9]-" + r"X[0-9]+\b", r"\bPC-" + r"[0-9]{3}\b",
+            r"\boption " + r"[A-D]\b", r"\bplan " + r"rule\b", r"\bTrack " + r"[A-Z]\b",
+        )]
+        roots = [DOCS, ROOT / "tests", ROOT / "src"]
+        hits = []
+        for root in roots:
+            for path in sorted(root.rglob("*")):
+                if path.suffix not in {".md", ".py", ".json", ".toml", ".txt", ".yml", ".yaml"} or not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for pattern in patterns:
+                    for match in pattern.finditer(text):
+                        hits.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
+        self.assertEqual(hits, [])
 
     # T8: the uid-to-role map is root-owned startup configuration under role.grant.
 

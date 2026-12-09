@@ -24,7 +24,7 @@ The aim is local CI that is almost as fast as hosted CI, without giving up the g
 - **Deterministic assembly.** Lanes and staging candidates are built with `git merge-tree`, so the same inputs always produce the same commit. Conflicts, undeclared dependencies and changes to excluded paths park the task with a reason instead of landing.
 - **Signed receipts.** Check results are recorded in receipts signed with an SSH key and bound to the candidate commit, the trusted policy and the retained logs and artifacts.
 - **Guarded landing.** `promote` is the only command that advances a gated branch. It re-verifies the receipt, the trusted policy, required approvals and the branch heads, journals its intent, then lands in one atomic ref transaction.
-- **Crash recovery.** `recover` reconciles interrupted promotions, assembly steps and lost runs from the journal.
+- **Crash recovery.** `recover` reconciles interrupted promotions, assembly steps and lost runs from the journal, and `recover --window` clears the release window a killed `release` left open (see [Clearing a stuck release window](docs/release-runbook.md#clearing-a-stuck-release-window)).
 - **Failure diagnosis.** `diagnose` re-runs a failed release gate over subsets of the frozen lanes to name the responsible task, lane or lane pair.
 - **Built for agents.** Every command accepts `--json` and returns stable identifiers and exit statuses, so harnesses and subagents can drive it directly.
 - **No dependencies.** Pure Python standard library, plus Git and OpenSSH. Works fully offline.

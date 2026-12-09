@@ -761,6 +761,9 @@ class AuthorityService:
         if frozen is None:
             if args["inputDigest"] is not None:
                 return _failure("stale_candidate")
+            evidence = self._prove_window_not_applied(window, None, args["evidenceRef"])
+            if evidence is not None:
+                return self._close_reconciled_window(window, expected, evidence)
             permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
             updated = release_windows.mark_ambiguous(
                 store, window["id"], expected["resourceVersion"], reconciler=permit,
@@ -803,6 +806,8 @@ class AuthorityService:
         else:
             evidence = None
         if evidence is None:
+            evidence = self._prove_window_not_applied(window, frozen, args["evidenceRef"])
+        if evidence is None:
             permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
             updated = release_windows.mark_ambiguous(
                 store, window["id"], expected["resourceVersion"], reconciler=permit,
@@ -812,6 +817,10 @@ class AuthorityService:
             )
             return Response(True, {"windowId": updated["id"], "state": updated["state"], "outcome": "ambiguous",
                                    "version": updated["version"], "reason": "durable_journal_and_observed_refs_do_not_establish_outcome"})
+        return self._close_reconciled_window(window, expected, evidence)
+
+    def _close_reconciled_window(self, window, expected, evidence):
+        store = self.context.store
         permit = release_windows.issue_reconcile_permit(store, self.authority_context.principal_id)
         closed = release_windows.close(
             store, window["id"], expected["resourceVersion"], "reconciled",
@@ -819,6 +828,141 @@ class AuthorityService:
         )
         return Response(True, {"windowId": closed["id"], "state": closed["state"], "outcome": closed["outcome"],
                                "version": closed["version"], "evidence": evidence})
+
+    def _prove_window_not_applied(self, window, frozen, evidence_ref):
+        """Return not-applied evidence only when durable state proves no write.
+
+        All of these must hold, or the window stays ambiguous:
+
+        * every authority journal row bound to the window's operation or
+          correlation is a complete ``sync`` for this authority (staging and
+          release rows name a ``branch``; managed trunk-only rows name a
+          ``targetRef``); there is no publish, trunk-provider, discard or
+          unfinished sync; and no row for this authority dated after the
+          window opened is unattributed or, from any other operation,
+          unresolved;
+        * the operation dispatched no ``push`` and no ``update-ref --stdin``
+          transaction (the form only promotion, restore and discard use);
+        * no promotion on a protected target is ``intent`` or ``ambiguous``;
+          every promotion of the frozen plan, or created on a protected target
+          since the window opened, is ``not-applied`` or a landing that
+          predates the window and equals the frozen target value;
+        * each protected ref (target, and staging where bound) equals its
+          frozen value; without frozen inputs, it equals the last complete
+          sync of this operation, or the operation recorded no ref write
+          naming it at all.
+        """
+        try:
+            store = self.context.store
+            connection = store.connection
+            authority = window["authority"]
+            if authority != str(self.authority):
+                return None
+            operation_id, correlation_id = window["operation_id"], window["correlation_id"]
+            row = connection.execute("SELECT * FROM release_windows WHERE id = ?", (window["id"],)).fetchone()
+            binding = release_windows._window_binding(store, row)
+            prefix = f"target:{authority}:"
+            resources = binding.get("protectedTargets")
+            if type(resources) is not list or not resources:
+                return None
+            protected = []
+            for resource in resources:
+                if type(resource) is not str or not resource.startswith(prefix):
+                    return None
+                ref = resource[len(prefix):]
+                if not ref.startswith("refs/heads/"):
+                    return None
+                protected.append(ref)
+            if window["target"] not in protected:
+                return None
+            synced = {}
+            for journal in connection.execute(
+                    "SELECT id, operation, state, details, created FROM authority_journal ORDER BY created, id"):
+                details = json.loads(journal["details"])
+                if type(details) is not dict:
+                    return None
+                bound = (details.get("operationId") == operation_id
+                         or details.get("correlationId") == correlation_id)
+                if not bound:
+                    # Any unattributed row, and any unresolved row from another
+                    # operation, for this authority since the window opened
+                    # may record a write; do not rely on admission alone.
+                    if (details.get("authority") == authority and journal["created"] >= window["opened"]
+                            and ("operationId" not in details or journal["state"] != "complete")):
+                        return None
+                    continue
+                if (journal["operation"] != "sync" or journal["state"] != "complete"
+                        or details.get("authority") != authority or type(details.get("new")) is not str):
+                    return None
+                if details.get("topology") == "trunk-only":
+                    synced_ref = details.get("targetRef")
+                    if type(synced_ref) is not str or not synced_ref.startswith("refs/heads/"):
+                        return None
+                elif type(details.get("branch")) is str:
+                    synced_ref = f"refs/heads/{details['branch']}"
+                else:
+                    return None
+                synced[synced_ref] = details["new"]
+            touched = set()
+            for event in connection.execute(
+                    "SELECT record FROM audit_events WHERE operation_id = ? AND event = 'git'", (operation_id,)):
+                record = json.loads(event["record"])
+                operation = record.get("operation")
+                if operation == "push":
+                    return None
+                if operation == "update-ref":
+                    refs = record.get("refs")
+                    if type(refs) is not list or not refs:
+                        return None
+                    touched.update(ref for ref in refs if ref in protected)
+            inputs = frozen["inputs"] if frozen is not None else None
+            if inputs is not None:
+                frozen_refs = inputs.get("refs", {}).get("authority")
+                if type(frozen_refs) is not dict or any(type(frozen_refs.get(ref)) is not str for ref in protected):
+                    return None
+                expected_refs = {ref: frozen_refs[ref] for ref in protected}
+                if any(ref in synced and synced[ref] != expected_refs[ref] for ref in protected):
+                    return None
+                plan_id = inputs.get("plan", {}).get("id")
+                if type(plan_id) is not str:
+                    return None
+            else:
+                expected_refs = {}
+                for ref in protected:
+                    if ref in synced:
+                        expected_refs[ref] = synced[ref]
+                    elif ref in touched:
+                        return None
+                plan_id = None
+            observed = {ref: gitops.ref_value(self.authority, ref) for ref in protected}
+            if any(observed[ref] != value for ref, value in expected_refs.items()):
+                return None
+            marks = ",".join("?" * len(protected))
+            promotions = connection.execute(
+                f"SELECT * FROM promotions WHERE (repository = ? AND target IN ({marks})) OR plan_id = ?",
+                (authority, *protected, plan_id),
+            ).fetchall()
+            for promotion_row in promotions:
+                on_target = promotion_row["repository"] == authority and promotion_row["target"] in protected
+                if on_target and promotion_row["state"] in ("intent", "ambiguous"):
+                    return None
+                if promotion_row["plan_id"] != plan_id and not (
+                        on_target and promotion_row["created"] >= window["opened"]):
+                    continue
+                if promotion_row["state"] == "not-applied":
+                    continue
+                if (promotion_row["state"] == "landed" and promotion_row["created"] < window["opened"]
+                        and expected_refs.get(promotion_row["target"]) == promotion_row["new"]):
+                    continue
+                return None
+            return {"resolution": "not-applied", "basis": "no-write-in-journal-promotions-audit-or-refs",
+                    "target": window["target"], "observedRefs": observed,
+                    "inputsFrozen": frozen is not None,
+                    "mode": inputs.get("mode") if inputs is not None else None,
+                    "inputDigest": frozen["digest"] if frozen is not None else None,
+                    "evidenceRef": evidence_ref}
+        except Exception:
+            return None
 
     def _classify_trunk_window(self, window, inputs, promotions, local_head, input_digest, evidence_ref):
         """Accept only the same release operation's verified one-target landing."""
@@ -2828,6 +2972,14 @@ class InProcessClient:
 
     def call(self, request: Request) -> Response:
         return self._service.call(request)
+
+    def granted_roles(self):
+        """Roles the in-process service grants its caller, for refusal text only.
+
+        Not part of the client port: remote clients cannot see them, and
+        callers must treat a missing method or ``None`` as unknown.
+        """
+        return getattr(self._service.authority_context, "roles", None)
 
     def submit(self, request: Request, *, interrupt=None) -> Response:
         return self._service.submit(request, interrupt=interrupt)

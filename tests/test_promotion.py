@@ -442,6 +442,27 @@ class RecoveryTests(PromotionCase):
         self.assertEqual(sorted(row["state"] for row in self.rows(f, "SELECT state FROM promotions")), ["landed", "not-applied"])
         self.assertEqual(git(f.authority, "rev-list", "--first-parent", "--count", f"{main0}..main"), "1")
 
+    def test_write_after_recovery_marked_not_applied_is_recorded_ambiguous(self):
+        f = self.make(gated_policy())
+        self.ready(f)
+        self.staged(f)
+        plan, run = self.release(f)
+        with f.context() as ctx:
+            database = ctx.paths["starlings.db"]
+
+        def recovered_meanwhile(point, info):
+            # A paused promoter's write lands after another coordinator's
+            # recovery has already recorded the intent as not-applied.
+            if point == "after-write":
+                with sqlite3.connect(database) as connection:
+                    connection.execute("UPDATE promotions SET state = 'not-applied' WHERE id = ?", (info["promotion"],))
+        refused = self.promote(f, plan["plan_id"], run["receipt_id"], "failed", hook=recovered_meanwhile)
+        self.assertEqual(refused.code, "ambiguous-landing")
+        self.assertEqual(f.head("main"), plan["candidate"]["commit"])
+        rows = self.rows(f, "SELECT state, observed, resolution FROM promotions")
+        self.assertEqual([(row["state"], row["observed"], row["resolution"]) for row in rows],
+                         [("ambiguous", plan["candidate"]["commit"], "target-moved-after-not-applied")])
+
     def test_killed_promoter_after_write_recovers_landed(self):
         f = self.make(gated_policy())
         self.ready(f)
