@@ -15,13 +15,13 @@ Lane states, in precedence order:
 - ``staged``: the lane has an open stage;
 - ``ready``: the lane's exact current tip is ready against the current
   integration target head, with its first-ready position;
+- ``eligible``: nothing holds the lane, but it has not been marked ready;
+- ``integrated``: the integration target contains the lane tip;
 - ``superseded``: the lane's latest readiness or stage ended for a reason
   other than staging, landing or a batch end (for example ``tip-moved``,
-  ``target-moved``, ``superseded`` or ``refresh-stale``) and the lane has not
-  become ready again;
-- ``eligible``: nothing holds the lane, but it has not been marked ready;
-- ``integrated``: the integration target contains the lane tip and no
-  handoff is pending (checked before ``superseded``);
+  ``target-moved``, ``superseded`` or ``refresh-stale``) and the lane is
+  still at that record's tip (a lane that has moved on since, by a refresh
+  or new work, is decided by its current reasons instead);
 - ``blocked``: something holds the lane (``reasons`` says what: for example
   ``refresh-required``, ``handoff-pending``, a review reason or an
   unsatisfied prerequisite).
@@ -177,6 +177,10 @@ def _lane_summary(ctx, gov, row, target_head, batch, positions, edges):
     superseded = _superseded(c, row["id"])
     if ready is not None:
         superseded = {"record": "ready", "seq": ready["seq"], "reason": summary["reasons"][-1]["code"], "tip": ready["tip"]}
+    if superseded is not None and superseded["tip"] != tip:
+        # The lane has moved on since (a refresh or new work): that
+        # supersession was dealt with, and the current reasons decide.
+        superseded = None
     summary["superseded"] = superseded
     codes = [reason["code"] for reason in summary["reasons"]]
     if not codes:

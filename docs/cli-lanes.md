@@ -122,7 +122,9 @@ this precedence: `parked` (open park), `refreshed` (open stage re-staged by a
 clean refresh), `staged`, `ready` (with its first-ready position),
 `eligible` (nothing holds it), `integrated` (the target contains its tip),
 `superseded` (its latest readiness or stage ended for a reason other than
-staging, landing or a batch end, such as `target-moved`) and `blocked` (with
+staging, landing or a batch end, such as `target-moved`, and the lane is
+still at that record's tip; a lane that has moved on since, by a refresh or
+new work, is decided by its current reasons) and `blocked` (with
 `reasons`: for example `handoff-pending`, `unreviewed`, `refresh-required`,
 `prerequisites-unsatisfied`, `lane-diverged`). It also reports the open
 batch, the first-ready order, every active dependency with the observed

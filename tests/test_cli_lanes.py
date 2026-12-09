@@ -283,6 +283,10 @@ class StatusTests(LaneCliCase):
         self.assertEqual((beta["state"], beta["superseded"]), ("superseded", {"record": "ready", "seq": beta["superseded"]["seq"], "reason": "target-moved", "tip": beta["tip"]}))
         self.ok("lanes", "refresh", "b1", "beta")
         self.assertEqual(self.lane(self.ok("lanes", "status"), "beta")["state"], "eligible")
+        # New work on the refreshed lane: the old supersession is history, the lane is blocked on its handoff.
+        self.task("beta", "tb2", "worker-b", {"beta.txt": "2\n"}, reviewer=None)
+        beta = self.lane(self.ok("lanes", "status"), "beta")
+        self.assertEqual((beta["state"], [reason["code"] for reason in beta["reasons"]], beta["superseded"]), ("blocked", ["handoff-pending"], None))
         # Outside movement of a lane ref is reported by status, never parked by it; the next lane write parks it.
         gamma_tip = self.lane(self.ok("lanes", "status"), "gamma")["tip"]
         outside = git(self.fixture.authority, "commit-tree", git(self.fixture.authority, "rev-parse", f"{gamma_tip}^{{tree}}"), "-p", gamma_tip, "-m", "outside")
