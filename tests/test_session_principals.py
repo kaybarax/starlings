@@ -92,7 +92,10 @@ class SessionPrincipalTests(PrincipalStoreCase):
         with self.assertRaises(PrincipalError) as raised:
             self.mint(roles=("reviewer",))
         self.assertEqual(raised.exception.code, "idempotency_conflict")
-        self.assertEqual(len(self.audit_events("principal-session-mint")), 1)
+        events = self.audit_events("principal-session-mint")
+        self.assertEqual([event["outcome"] for event in events], ["minted", "replayed", "denied"])
+        self.assertTrue(events[2]["reason"].startswith("idempotency_conflict"))
+        self.assertNotIn("sessionToken", json.dumps(events))
 
     def test_only_a_coordinator_mints_and_every_denied_attempt_is_audited(self):
         with self.assertRaises(PrincipalError) as raised:
@@ -107,6 +110,44 @@ class SessionPrincipalTests(PrincipalStoreCase):
         self.assertEqual([event["outcome"] for event in denied], ["denied", "denied"])
         self.assertEqual({event["authorityEvaluations"][0]["result"] for event in denied}, {"denied_role"})
         self.assertNotIn("sessionToken", json.dumps(denied))
+
+    def test_escalation_shape_and_expiry_refusals_are_audited(self):
+        # A non-coordinator asking for coordinator is an authorization refusal, audited.
+        with self.assertRaises(PrincipalError) as raised:
+            self.mint(roles=("coordinator",), ctx=context(roles={"worker"}))
+        self.assertEqual(raised.exception.code, "policy_denied")
+        # A coordinator with a bad shape or an out-of-range expiry is audited too.
+        with self.assertRaises(PrincipalError) as raised:
+            self.mint(roles=("coordinator",))
+        self.assertEqual(raised.exception.code, "invalid_request")
+        with self.assertRaises(PrincipalError) as raised:
+            self.mint(lifetime=10**6)
+        self.assertEqual(raised.exception.code, "invalid_request")
+        with self.assertRaises(PrincipalError) as raised:
+            self.mint(session_id="a\nb")
+        self.assertEqual(raised.exception.code, "invalid_request")
+        events = self.audit_events("principal-session-mint")
+        self.assertEqual([event["outcome"] for event in events], ["denied"] * 4)
+        self.assertEqual([event["reason"].split(":")[0] for event in events],
+                         ["policy_denied", "invalid_request", "invalid_request", "invalid_request"])
+        self.assertEqual([event["authorityEvaluations"][0]["result"] for event in events],
+                         ["denied_role", "authorized_role", "authorized_role", "authorized_role"])
+        self.assertEqual(events[0]["roles"], ["coordinator"])
+        self.assertIsNone(events[3]["sessionId"])
+        self.assertEqual(self.store.connection.execute("SELECT count(*) FROM session_principals").fetchone()[0], 0)
+
+    def test_minting_and_resolution_are_refused_outside_cooperative_mode(self):
+        grant = self.mint()
+        mode = ModeConfiguration("enforced", "gen-1", DIGEST, "trusted_startup_configuration")
+        enforced = AuthorityContext(mode, principal_id="uid:501", roles=COORDINATOR_ROLES)
+        with self.assertRaises(PrincipalError) as raised:
+            self.mint(session_id="enforced-1", ctx=enforced)
+        self.assertEqual(raised.exception.code, "unsupported")
+        with self.assertRaises(PrincipalError) as raised:
+            principals.resolve_session(self.store, enforced, grant["sessionToken"])
+        self.assertEqual(raised.exception.code, "unsupported")
+        self.assertEqual(self.store.connection.execute("SELECT count(*) FROM session_principals").fetchone()[0], 1)
+        self.assertEqual([event["outcome"] for event in self.audit_events("principal-session-mint")], ["minted", "denied"])
 
     def test_reserved_and_unknown_roles_and_bad_shapes_are_invalid(self):
         for roles in (("coordinator",), ("distinct_approver_role",), ("root",), (), ("worker", "worker"),
@@ -199,6 +240,30 @@ class LaneAttributionTests(PrincipalStoreCase):
         principals.record_review(self.store, context(), both, lane_id="lane-1", task="task-c", head=self.head, verdict="request_changes")
         with self.assertRaises(PrincipalError):
             principals.record_author(self.store, context(), both, lane_id="lane-1", task="task-c", head=self.head)
+        denied = [event for event in self.audit_events("lane-attribution") if event["outcome"] == "denied"]
+        self.assertEqual([(event["kind"], event["reason"]) for event in denied],
+                         [("reviewer", "self-review"), ("reviewer", "self-review"), ("author", "author-after-review")])
+        self.assertEqual(denied[0]["principalId"], both.id)
+        self.assertEqual(len(principals.attributions(self.store, "lane-1", "task-c", self.head)), 2)
+
+    def test_a_reviewed_head_takes_no_further_authors(self):
+        principals.record_author(self.store, context(), self.author, lane_id="lane-1", task="task-a", head=self.head)
+        principals.record_review(self.store, context(), self.reviewer, lane_id="lane-1", task="task-a", head=self.head, verdict="pass")
+        with self.assertRaises(PrincipalError) as raised:
+            principals.record_author(self.store, context(), self.co_author, lane_id="lane-1", task="task-a", head=self.head)
+        self.assertEqual(raised.exception.code, "policy_denied")
+        self.assertEqual([(row["kind"], row["principal_id"]) for row in principals.attributions(self.store, "lane-1", "task-a", self.head)],
+                         [("author", self.author.id), ("reviewer", self.reviewer.id)])
+
+    def test_attribution_revalidates_session_expiry_and_generation(self):
+        with self.assertRaises(PrincipalError) as raised:
+            principals.record_author(self.store, context(generation="gen-2"), self.author, lane_id="lane-1", task="task-a", head=self.head)
+        self.assertEqual(raised.exception.code, "expired_authority")
+        self.clock.value = NOW + 3600
+        with self.assertRaises(PrincipalError) as raised:
+            principals.record_author(self.store, context(), self.author, lane_id="lane-1", task="task-a", head=self.head)
+        self.assertEqual(raised.exception.code, "expired_authority")
+        self.assertEqual(principals.attributions(self.store, "lane-1", "task-a", self.head), [])
 
     def test_review_needs_recorded_authors_roles_a_known_lane_and_a_closed_verdict(self):
         with self.assertRaises(PrincipalError) as raised:
