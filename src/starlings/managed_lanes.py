@@ -988,3 +988,246 @@ def assemble(ctx, authority, batch, lane, *, owner=None, seconds=600):
     finally:
         _release(ctx, [lease])
     return "ok", result
+
+
+# Exact-resolution reviews of a refresh resolution are recorded under this
+# task name on the resolution head.
+RESOLUTION_TASK = "@refresh"
+
+
+def _target_head(gov):
+    head = gitops.resolve(gov.authority, gov.target_ref)
+    if head is None:
+        raise invalid(f"authority has no integration target {gov.target_ref}")
+    return head
+
+
+def _review_reasons(ctx, gov, row, target_head):
+    """Review requirements of every lane tip not yet in the integration target."""
+    c = ctx.store.connection
+    reasons = []
+    for tip in c.execute("SELECT * FROM lane_tips WHERE lane_id = ? ORDER BY seq DESC", (row["id"],)).fetchall():
+        if gitops.is_ancestor(gov.authority, tip["tip"], target_head):
+            break
+        if tip["cause"] == "assemble":
+            handoff_row = c.execute("SELECT * FROM lane_handoffs WHERE id = ?", (tip["operation_id"],)).fetchone()
+            ok, reason = review_satisfied(ctx.store, row["id"], handoff_row["task"], handoff_row["head"])
+            if not ok:
+                reasons.append({"code": reason, "task": handoff_row["task"], "head": handoff_row["head"]})
+        elif tip["cause"] == "resolve":
+            ok, reason = review_satisfied(ctx.store, row["id"], RESOLUTION_TASK, tip["tip"])
+            if not ok:
+                reasons.append({"code": reason, "task": RESOLUTION_TASK, "head": tip["tip"]})
+        elif tip["cause"] == "accept-external":
+            reasons.append({"code": "unreviewed", "head": tip["tip"]})
+    return reasons
+
+
+def readiness_reasons(ctx, gov, row, target_head):
+    """Why the lane's current tip cannot be ready against ``target_head`` (empty when it can)."""
+    c = ctx.store.connection
+    reasons = []
+    park = open_park(c, row["id"])
+    if park is not None:
+        reasons.append({"code": "lane-parked", "park": park_view(park)})
+    tip = current_tip(c, row["id"])["tip"]
+    if gitops.is_ancestor(gov.authority, tip, target_head):
+        reasons.append({"code": "nothing-to-stage"})
+    elif not gitops.is_ancestor(gov.authority, target_head, tip):
+        reasons.append({"code": "refresh-required", "target_head": target_head})
+    pending = pending_handoffs(c, row["id"])
+    if pending:
+        reasons.append({"code": "handoff-pending", "tasks": [item["task"] for item in pending]})
+    reasons.extend(_review_reasons(ctx, gov, row, target_head))
+    return reasons
+
+
+def open_ready(c, lane_id):
+    return c.execute("SELECT * FROM lane_ready WHERE lane_id = ? AND cleared IS NULL ORDER BY seq DESC LIMIT 1", (lane_id,)).fetchone()
+
+
+def open_stage(c, lane_id):
+    return c.execute("SELECT * FROM lane_stages WHERE lane_id = ? AND ended IS NULL", (lane_id,)).fetchone()
+
+
+def _ready_view(row):
+    return {"seq": row["seq"], "lane_id": row["lane_id"], "tip": row["tip"], "target_ref": row["target_ref"],
+            "target_head": row["target_head"], "first_ready": row["first_ready"]}
+
+
+def _stage_view(row):
+    return {"stage_id": row["id"], "lane_id": row["lane_id"], "ready_seq": row["ready_seq"], "tip": row["tip"], "target_ref": row["target_ref"],
+            "target_head": row["target_head"], "refreshed_from": row["refreshed_from"], "batch": row["batch"]}
+
+
+def mark_ready(ctx, authority, batch, lane, *, owner=None, seconds=600):
+    """Record that a lane's exact tip is ready to stage against the current target head.
+
+    Readiness replaces the 0.2 terminal freeze: it is bound to one lane tip and
+    one target head, is cleared when either moves or the lane stages, and a
+    lane becomes ready again with new work. The durable sequence of the record
+    is the lane's first-ready position.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    try:
+        ctx.hook("managed-ready-lease", {"batch": batch, "lane": row["name"]})
+        _unparked(c, row)
+        reconcile(ctx, gov, [lease], row)
+        staged = open_stage(c, row["id"])
+        if staged is not None:
+            raise Failure("blocked", "lane-staged", f"lane {row['name']!r} is already staged as {staged['id']}", {"stage": _stage_view(staged)})
+        target_head = _target_head(gov)
+        reasons = readiness_reasons(ctx, gov, row, target_head)
+        dependencies_ok, dependency_reasons = prerequisites_satisfied(ctx, gov, row)
+        if not dependencies_ok:
+            reasons.extend(dependency_reasons)
+        if reasons:
+            raise Failure("blocked", "not-ready", f"lane {row['name']!r} is not ready to stage", {"reasons": reasons})
+        tip = current_tip(c, row["id"])["tip"]
+        with ctx.store.transaction() as tx:
+            _check_leases(ctx, tx, [lease])
+            existing = tx.execute("SELECT * FROM lane_ready WHERE lane_id = ? AND tip = ? AND target_ref = ? AND target_head = ? AND cleared IS NULL",
+                                  (row["id"], tip, gov.target_ref, target_head)).fetchone()
+            repeated = existing is not None
+            if not repeated:
+                now = _now(ctx)
+                # An earlier readiness against another target head is superseded.
+                clear_ready(tx, row["id"], "superseded", now)
+                tx.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES (?, ?, ?, ?, ?)",
+                           (row["id"], tip, gov.target_ref, target_head, now))
+            ready = open_ready(tx, row["id"])
+    finally:
+        _release(ctx, [lease])
+    return "ok", {"lane": row["name"], **_ready_view(ready), "repeated": repeated}
+
+
+def ready_order(c, gov, batch):
+    """Open readiness of the batch's lanes in recorded first-ready order."""
+    return c.execute(
+        "SELECT r.*, i.name FROM lane_ready r JOIN lane_identities i ON i.id = r.lane_id "
+        "JOIN managed_lane_batch_lanes m ON m.lane_id = r.lane_id AND m.batch = ? "
+        "WHERE r.cleared IS NULL AND r.target_ref = ? ORDER BY r.first_ready, r.seq",
+        (batch, gov.target_ref),
+    ).fetchall()
+
+
+def staging_lease(ctx, gov, owner, seconds):
+    """The staging lease is the integration target's lease, shared with 0.2 staging and promotion."""
+    from . import release_windows
+
+    def admit(connection):
+        release_windows.require_write_admission(ctx.store, str(gov.authority), None, connection=connection)
+
+    try:
+        return ctx.store.acquire(f"target:{gov.authority}:{gov.target_ref}", owner, seconds, admission_check=admit)
+    except LeaseHeld as exc:
+        raise Failure("blocked", "lease-held", str(exc)) from exc
+    except release_windows.WindowConflict as exc:
+        raise Failure("blocked", "release-window-active", str(exc)) from exc
+
+
+def _settle_stages(ctx, gov, target_head):
+    """End open stages whose candidate the integration target now contains."""
+    c = ctx.store.connection
+    landed = []
+    for stage_row in c.execute("SELECT * FROM lane_stages WHERE target_ref = ? AND ended IS NULL", (gov.target_ref,)).fetchall():
+        if gitops.is_ancestor(gov.authority, stage_row["tip"], target_head):
+            landed.append(stage_row)
+    if landed:
+        with ctx.store.transaction() as tx:
+            for stage_row in landed:
+                tx.execute("UPDATE lane_stages SET ended = ?, end_reason = 'landed' WHERE id = ? AND ended IS NULL", (_now(ctx), stage_row["id"]))
+    return [stage_row["id"] for stage_row in landed]
+
+
+def stage(ctx, authority, batch, *, owner=None, seconds=600):
+    """Stage the first ready lane, in recorded first-ready order, under the staging lease.
+
+    The order is the durable readiness sequence, not lane names or the order
+    lanes joined, and it is resolved only while the staging lease is held. Each
+    candidate in order is revalidated immediately before staging; a lane
+    whose inputs went stale loses its readiness with the reason and the next
+    lane is considered. At most one lane is staged per call. Staging records
+    the exact lane tip and target head as the staged candidate; landing it on
+    the integration target is the gated promotion path's job.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    lease = staging_lease(ctx, gov, owner, seconds)
+    result = {"batch": batch, "target_ref": gov.target_ref, "staged": None, "skipped": [], "landed": []}
+    try:
+        ctx.hook("managed-stage-lease", {"batch": batch, "owner": owner})
+        _target_unparked(ctx, gov)
+        target_head = _target_head(gov)
+        result["target_head"] = target_head
+        result["landed"] = _settle_stages(ctx, gov, target_head)
+        order = ready_order(c, gov, batch)
+        result["order"] = [{"lane": item["name"], "seq": item["seq"], "first_ready": item["first_ready"]} for item in order]
+        for ready in order:
+            row = load_lane(c, gov.authority, ready["lane_id"])
+            try:
+                lane_hold = lane_lease(ctx, gov, row["id"], owner, seconds)
+            except Failure as exc:
+                result["skipped"].append({"lane": row["name"], "seq": ready["seq"], "reason": exc.code})
+                continue
+            try:
+                ctx.hook("managed-stage-candidate", {"batch": batch, "lane": row["name"], "seq": ready["seq"]})
+                stale = revalidate(ctx, gov, b, row, ready, [lease, lane_hold])
+                if stale:
+                    with ctx.store.transaction() as tx:
+                        _check_leases(ctx, tx, [lease, lane_hold])
+                        tx.execute("UPDATE lane_ready SET cleared = ?, clear_reason = ? WHERE seq = ? AND cleared IS NULL",
+                                   (_now(ctx), stale[0]["code"], ready["seq"]))
+                    result["skipped"].append({"lane": row["name"], "seq": ready["seq"], "reason": stale[0]["code"], "reasons": stale})
+                    continue
+                stage_id = "lstage_" + secrets.token_hex(16)
+                with ctx.store.transaction() as tx:
+                    _check_leases(ctx, tx, [lease, lane_hold])
+                    now = _now(ctx)
+                    tx.execute("UPDATE lane_ready SET cleared = ?, clear_reason = 'staged' WHERE seq = ? AND cleared IS NULL", (now, ready["seq"]))
+                    tx.execute("INSERT INTO lane_stages(id, batch, lane_id, ready_seq, tip, target_ref, target_head, refreshed_from, created) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+                               (stage_id, batch, row["id"], ready["seq"], ready["tip"], gov.target_ref, target_head, now))
+                    staged = tx.execute("SELECT * FROM lane_stages WHERE id = ?", (stage_id,)).fetchone()
+                result["staged"] = {"lane": row["name"], **_stage_view(staged)}
+                break
+            finally:
+                _release(ctx, [lane_hold])
+    finally:
+        _release(ctx, [lease])
+    return "ok", result
+
+
+def revalidate(ctx, gov, b, row, ready, leases):
+    """Recheck a ready lane immediately before staging; return the stale inputs (empty when current)."""
+    c = ctx.store.connection
+    current = c.execute("SELECT cleared FROM lane_ready WHERE seq = ?", (ready["seq"],)).fetchone()
+    if current["cleared"] is not None:
+        return [{"code": "readiness-cleared"}]
+    try:
+        reconcile(ctx, gov, leases, row)
+    except Failure as exc:
+        return [{"code": exc.code}]
+    tip = current_tip(c, row["id"])["tip"]
+    if tip != ready["tip"]:
+        return [{"code": "candidate-moved", "ready_tip": ready["tip"], "tip": tip}]
+    target_head = _target_head(gov)
+    if target_head != ready["target_head"]:
+        return [{"code": "target-moved", "ready_target_head": ready["target_head"], "target_head": target_head}]
+    return []
+
+
+def prerequisites_satisfied(ctx, gov, row):
+    """Seam: whether a lane's cross-lane prerequisites are satisfied.
+
+    Returns ``(ok, reasons)``. This version has no dependency graph and always
+    answers satisfied; the dependency graph replaces this function without
+    changing its callers (readiness and revalidation before staging).
+    """
+    return True, []

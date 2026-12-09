@@ -392,6 +392,98 @@ class AssemblyTests(ManagedCase):
         self.assertEqual((status, failure.code), ("blocked", "lane-parked"))
 
 
+FIXED = 1_800_000_000.0
+
+
+class ReadinessTests(ManagedCase):
+    def setUp(self):
+        super().setUp()
+        self.ids = self.lanes("alpha", "beta", "gamma")
+        self.pinned = self.ok("open_batch", "b1", ["alpha", "beta", "gamma"])["pinned_head"]
+
+    def work(self, lane, task, files):
+        self.task("b1", lane, task, files)
+        self.assertEqual([item["task"] for item in self.ok("assemble", "b1", lane)["included"]], [task])
+        return self.ok("lane_view", lane)["tip"]
+
+    def land(self, tip):
+        """Stand in for the gated promotion path landing a staged candidate."""
+        git(self.fixture.authority, "update-ref", "refs/heads/dev", tip)
+
+    def test_readiness_needs_assembled_reviewed_work_against_the_current_target(self):
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertEqual((status, failure.code, [item["code"] for item in failure.data["reasons"]]), ("blocked", "not-ready", ["nothing-to-stage"]))
+        self.task("b1", "alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertEqual([item["code"] for item in failure.data["reasons"]], ["nothing-to-stage", "handoff-pending"])
+        self.ok("assemble", "b1", "alpha")
+        ready = self.ok("mark_ready", "b1", "alpha")
+        self.assertEqual((ready["tip"], ready["target_head"], ready["target_ref"], ready["repeated"]),
+                         (self.ok("lane_view", "alpha")["tip"], self.pinned, "refs/heads/dev", False))
+        self.assertTrue(self.ok("mark_ready", "b1", "alpha")["repeated"])
+
+    def test_staging_follows_recorded_first_ready_order_not_lane_order(self):
+        self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.work("beta", "t2", {"reports.txt": "report = 1\n"})
+        beta = self.ok("mark_ready", "b1", "beta")
+        alpha = self.ok("mark_ready", "b1", "alpha")
+        self.assertLess(beta["seq"], alpha["seq"])
+        first = self.ok("stage", "b1")
+        self.assertEqual([item["lane"] for item in first["order"]], ["beta", "alpha"])
+        self.assertEqual(first["staged"]["lane"], "beta")
+        second = self.ok("stage", "b1")
+        self.assertEqual((second["staged"]["lane"], [item["lane"] for item in second["order"]]), ("alpha", ["alpha"]))
+        self.assertIsNone(self.ok("stage", "b1")["staged"])
+
+    def test_simultaneous_eligibility_is_resolved_by_the_recorded_sequence_under_the_staging_lease(self):
+        fixed = lambda: FIXED  # noqa: E731 - both lanes become ready at the same instant
+        self.work("gamma", "t1", {"ledger.txt": "entry = 1\n"})
+        self.work("alpha", "t2", {"reports.txt": "report = 1\n"})
+        gamma = self.ok("mark_ready", "b1", "gamma", clock=fixed)
+        contenders = []
+
+        def hook(point, info):
+            if point == "managed-stage-lease" and not contenders:
+                # Alpha becomes ready at the same instant while the stager holds the lease,
+                # and a second stager is refused rather than racing for the order.
+                contenders.append(self.ok("mark_ready", "b1", "alpha", clock=fixed))
+                contenders.append(self.call("stage", "b1", owner="second", clock=fixed))
+
+        first = self.ok("stage", "b1", owner="first", hook=hook, clock=fixed)
+        alpha, (status, failure) = contenders
+        self.assertEqual((gamma["first_ready"], alpha["first_ready"]), (FIXED, FIXED))
+        self.assertEqual((status, failure.code), ("blocked", "lease-held"))
+        self.assertEqual([(item["lane"], item["seq"]) for item in first["order"]], [("gamma", gamma["seq"]), ("alpha", alpha["seq"])])
+        self.assertEqual(first["staged"]["lane"], "gamma")
+        self.assertEqual(self.ok("stage", "b1", clock=fixed)["staged"]["lane"], "alpha")
+
+    def test_ready_state_is_reusable_after_a_staged_lane_lands(self):
+        tip = self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        first_ready = self.ok("mark_ready", "b1", "alpha")
+        staged = self.ok("stage", "b1")["staged"]
+        self.assertEqual((staged["tip"], staged["target_head"], staged["ready_seq"]), (tip, self.pinned, first_ready["seq"]))
+        self.task("b1", "alpha", "t2", {"notes.txt": "note\n"})
+        status, failure = self.refused("assemble", "b1", "alpha")
+        self.assertEqual((status, failure.code), ("blocked", "lane-staged"))
+        self.land(tip)
+        settled = self.ok("stage", "b1")
+        self.assertEqual((settled["landed"], settled["staged"]), ([staged["stage_id"]], None))
+        # The same lane rolls on: new work, ready again, staged again.
+        self.ok("assemble", "b1", "alpha")
+        again = self.ok("mark_ready", "b1", "alpha")
+        self.assertGreater(again["seq"], first_ready["seq"])
+        self.assertEqual(again["target_head"], tip)
+        restaged = self.ok("stage", "b1")["staged"]
+        self.assertEqual((restaged["lane"], restaged["ready_seq"]), ("alpha", again["seq"]))
+        with self.fixture.context() as ctx:
+            rows = ctx.store.connection.execute("SELECT end_reason FROM lane_stages WHERE lane_id = ? ORDER BY created, rowid", (self.ids["alpha"],)).fetchall()
+        self.assertEqual([row["end_reason"] for row in rows], ["landed", None])
+        # Other lanes must refresh from the moved target before they can be ready.
+        self.work("beta", "t3", {"reports.txt": "report = 2\n"})
+        status, failure = self.refused("mark_ready", "b1", "beta")
+        self.assertIn("refresh-required", [item["code"] for item in failure.data["reasons"]])
+
+
 MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}
 
 

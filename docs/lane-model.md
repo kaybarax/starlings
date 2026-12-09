@@ -404,6 +404,37 @@ head, and every recorded verdict `pass` (`principals.record_review` already
 refuses the head's authors). Review binding replaces this function without
 changing its callers.
 
+### Ready state and first-ready order
+
+Managed lanes are never frozen. `mark_ready` records, under the lane lease,
+that the lane's exact current tip is ready to stage against the current
+integration target head. It refuses (`not-ready`, with reasons) a parked lane,
+a tip the target already contains (`nothing-to-stage`), a tip that does not
+contain the target head (`refresh-required`), pending handoffs
+(`handoff-pending`), any lane tip not yet in the target whose review is not
+satisfied (an assembled task head, or a refresh resolution reviewed under the
+task name `@refresh`), and unsatisfied prerequisites (see the dependency seam
+below). A repeat for the same tip and target head returns the same record; a
+readiness against an older target head is cleared as `superseded`. Readiness
+is cleared when the lane tip moves (`tip-moved`), when the lane stages
+(`staged`) and at a batch end (`batch-ended`), and a lane becomes ready again
+with new work: the ready state is reusable.
+
+`stage` takes the staging lease, which is the integration target's lease
+(`target:<authority>:<target ref>`, shared with batch-lane staging and
+promotion, and refused while a release window is unresolved). Only while it
+holds that lease does it read the open readiness of the batch's lanes in
+recorded first-ready order (`first_ready`, then the durable sequence), not
+lane names or join order, so lanes that became eligible at the same instant
+are ordered by the sequence the store assigned. A second stager is refused as
+`lease-held`. Each candidate is revalidated immediately before staging under
+its lane lease; a stale one loses its readiness with the reason and the next
+is considered. At most one lane is staged per call: the stage records the
+exact lane tip and target head and the readiness record it came from. Open
+stages whose tip the target now contains end as `landed`. Landing a staged
+candidate on the integration target belongs to the gated promotion path and
+is not part of these operations.
+
 ### Publication
 
 - With `publication = "mirror"` (managed lanes under a mirror authority),
