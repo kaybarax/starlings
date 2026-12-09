@@ -2,6 +2,7 @@
 
 import copy
 import time
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -558,6 +559,129 @@ class RevalidationTests(LaneWorkCase):
     def test_current_inputs_stage_the_exact_ready_candidate(self):
         result = self.ok("stage", "b1")
         self.assertEqual((result["skipped"], result["staged"]["lane"], result["staged"]["tip"]), ([], "alpha", self.alpha))
+
+
+class RefreshTests(LaneWorkCase):
+    def stage_alpha(self, files):
+        tip = self.work("alpha", "t1", files)
+        self.ok("mark_ready", "b1", "alpha")
+        staged = self.ok("stage", "b1")["staged"]
+        self.assertEqual((staged["lane"], staged["tip"]), ("alpha", tip))
+        return tip, staged
+
+    def open_stages(self):
+        with self.fixture.context() as ctx:
+            return ctx.store.connection.execute("SELECT * FROM lane_stages WHERE lane_id = ? ORDER BY created, rowid", (self.ids["alpha"],)).fetchall()
+
+    def batch_open(self):
+        with self.fixture.context() as ctx:
+            return ctx.store.connection.execute("SELECT ended FROM managed_lane_batches WHERE name = 'b1'").fetchone()["ended"] is None
+
+    def test_a_clean_refresh_keeps_the_batch_and_needs_no_new_review(self):
+        tip, staged = self.stage_alpha({"ledger.txt": "entry = 1\n"})
+        moved = self.move_target("shared.txt", "moved\n")
+        refreshed = self.ok("refresh", "b1", "alpha")
+        self.assertEqual((refreshed["kind"], refreshed["old"], refreshed["target_head"]), ("clean", tip, moved))
+        new = refreshed["tip"]
+        self.assertEqual(git(self.fixture.authority, "rev-list", "--parents", "-n", "1", new).split()[1:], [tip, moved])
+        self.assertEqual(self.ref("alpha"), new)
+        self.assertEqual(self.tips(self.ids["alpha"])[-1]["cause"], "refresh")
+        # The staged candidate is replaced in place: same first-ready position, no new review recorded.
+        restaged = refreshed["restaged"]
+        self.assertEqual((restaged["tip"], restaged["target_head"], restaged["refreshed_from"]), (new, moved, staged["stage_id"]))
+        self.assertEqual([(row["id"], row["end_reason"]) for row in self.open_stages()], [(staged["stage_id"], "refreshed"), (restaged["stage_id"], None)])
+        with self.fixture.context() as ctx:
+            reviews = [row for row in principals.attributions(ctx.store, self.ids["alpha"], "@refresh", new)]
+        self.assertEqual(reviews, [])
+        self.assertTrue(self.batch_open())
+        # The refreshed lane still satisfies readiness on its reviewed task content alone.
+        with self.fixture.context() as ctx:
+            gov = managed_lanes.governing(ctx, self.authority)
+            row = managed_lanes.load_lane(ctx.store.connection, gov.authority, "alpha")
+            self.assertEqual(managed_lanes._review_reasons(ctx, gov, row, moved), [])
+        self.assertEqual(self.ok("refresh", "b1", "alpha")["kind"], "current")
+
+    def test_an_unstaged_lane_refreshes_and_becomes_ready_again(self):
+        tip = self.work("beta", "t1", {"reports.txt": "report = 1\n"})
+        moved = self.move_target("shared.txt", "moved\n")
+        status, failure = self.refused("mark_ready", "b1", "beta")
+        self.assertIn("refresh-required", [item["code"] for item in failure.data["reasons"]])
+        refreshed = self.ok("refresh", "b1", "beta")
+        self.assertEqual((refreshed["kind"], refreshed["restaged"]), ("clean", None))
+        ready = self.ok("mark_ready", "b1", "beta")
+        self.assertEqual((ready["tip"], ready["target_head"]), (refreshed["tip"], moved))
+        self.assertNotEqual(ready["tip"], tip)
+
+    def test_a_lane_the_target_contains_fast_forwards(self):
+        tip, staged = self.stage_alpha({"ledger.txt": "entry = 1\n"})
+        self.land(tip)
+        refreshed = self.ok("refresh", "b1", "gamma")
+        self.assertEqual((refreshed["kind"], refreshed["tip"]), ("fast-forward", tip))
+        self.assertEqual(refreshed["landed"], [staged["stage_id"]])
+
+    def test_a_conflicting_refresh_parks_until_an_exact_resolution_review(self):
+        tip, staged = self.stage_alpha({"shared.txt": "lane\nbeta\ngamma\n"})
+        moved = self.move_target("shared.txt", "target\nbeta\ngamma\n")
+        parked = self.ok("refresh", "b1", "alpha")
+        self.assertEqual((parked["kind"], parked["paths"], parked["tip"], parked["ended_stage"]), ("conflict", ["shared.txt"], tip, staged["stage_id"]))
+        self.assertEqual(parked["park"]["reason"], "refresh-conflict")
+        self.assertEqual(self.ref("alpha"), tip)
+        self.assertEqual([row["end_reason"] for row in self.open_stages()], ["refresh-parked"])
+        self.assertTrue(self.batch_open())
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertEqual(failure.code, "lane-parked")
+        # The resolver works in the worktree the park names, merging the target head in.
+        resolution = parked["resolution"]
+        worktree = Path(resolution["worktree"])
+        git(worktree, "merge", "--quiet", "--no-edit", "authority-target/dev", check=False)
+        (worktree / "shared.txt").write_text("lane and target\nbeta\ngamma\n")
+        git(worktree, "add", "-A")
+        git(worktree, "commit", "--quiet", "--no-edit")
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(git(worktree, "rev-list", "--parents", "-n", "1", head).split()[1:], [tip, moved])
+        # Unreviewed, a review of another head, and a head that skips the target are all refused.
+        status, failure = self.refused("resolve_refresh", "b1", "alpha", head)
+        self.assertEqual((status, failure.code), ("blocked", "resolution-unreviewed"))
+        self.review("alpha", "@refresh", tip, author="resolver", reviewer="reviewer-1")
+        status, failure = self.refused("resolve_refresh", "b1", "alpha", tip)
+        self.assertEqual((status, failure.code), ("invalid", "ancestry"))
+        status, failure = self.refused("resolve_refresh", "b1", "alpha", head)
+        self.assertEqual(failure.code, "resolution-unreviewed")
+        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        resolved = self.ok("resolve_refresh", "b1", "alpha", head)
+        self.assertEqual((resolved["old"], resolved["tip"], resolved["park_id"]), (tip, head, parked["park"]["id"]))
+        self.assertEqual((self.ref("alpha"), self.tips(self.ids["alpha"])[-1]["cause"]), (head, "resolve"))
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+        ready = self.ok("mark_ready", "b1", "alpha")
+        self.assertEqual((ready["tip"], ready["target_head"]), (head, moved))
+        restaged = self.ok("stage", "b1")["staged"]
+        self.assertEqual((restaged["lane"], restaged["tip"]), ("alpha", head))
+
+    def test_a_clean_merge_over_paths_both_sides_changed_parks_for_review(self):
+        tip, staged = self.stage_alpha({"shared.txt": "lane\nbeta\ngamma\n"})
+        moved = self.move_target("shared.txt", "alpha\nbeta\ntarget\n")
+        parked = self.ok("refresh", "b1", "alpha")
+        self.assertEqual((parked["kind"], parked["paths"], parked["park"]["reason"]), ("review", ["shared.txt"], "refresh-review"))
+        self.assertEqual(self.ref("alpha"), tip)
+        worktree = Path(parked["resolution"]["worktree"])
+        git(worktree, "merge", "--quiet", "--no-edit", "authority-target/dev")
+        head = git(worktree, "rev-parse", "HEAD")
+        self.assertEqual((worktree / "shared.txt").read_text(), "lane\nbeta\ntarget\n")
+        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        self.ok("resolve_refresh", "b1", "alpha", head)
+        self.assertEqual(self.ok("mark_ready", "b1", "alpha")["target_head"], moved)
+
+    def test_a_withdrawn_resolution_review_blocks_readiness(self):
+        tip, _ = self.stage_alpha({"shared.txt": "lane\nbeta\ngamma\n"})
+        self.move_target("shared.txt", "alpha\nbeta\ntarget\n")
+        worktree = Path(self.ok("refresh", "b1", "alpha")["resolution"]["worktree"])
+        git(worktree, "merge", "--quiet", "--no-edit", "authority-target/dev")
+        head = git(worktree, "rev-parse", "HEAD")
+        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-1")
+        self.ok("resolve_refresh", "b1", "alpha", head)
+        self.review("alpha", "@refresh", head, author="resolver", reviewer="reviewer-2", verdict="request_changes")
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertEqual([(item["code"], item.get("task")) for item in failure.data["reasons"]], [("review-not-passed", "@refresh")])
 
 
 MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}

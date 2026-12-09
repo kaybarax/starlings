@@ -1257,3 +1257,163 @@ def prerequisites_satisfied(ctx, gov, row):
     changing its callers (readiness and revalidation before staging).
     """
     return True, []
+
+
+def _refresh_plan(gov, tip, target_head):
+    """How a lane tip takes in a moved integration target: current, fast-forward, clean, review or conflict."""
+    if gitops.is_ancestor(gov.authority, target_head, tip):
+        return {"kind": "current"}
+    if gitops.is_ancestor(gov.authority, tip, target_head):
+        return {"kind": "fast-forward", "new": target_head}
+    tree, conflicts = gitops.merge(gov.authority, tip, target_head)
+    if conflicts:
+        return {"kind": "conflict", "paths": conflicts}
+    base = gitops.merge_base(gov.authority, tip, target_head)
+    lane_paths = set(gitops.changed_paths(gov.authority, base, tip))
+    target_paths = set(gitops.changed_paths(gov.authority, base, target_head))
+    overlap = sorted(lane_paths & target_paths)
+    # Disjoint paths: the merge leaves every reviewed lane change byte-for-byte
+    # as reviewed, so the refresh needs no new review.
+    return {"kind": "review" if overlap else "clean", "tree": tree, "paths": overlap}
+
+
+def refresh(ctx, authority, batch, lane, *, owner=None, seconds=600):
+    """Refresh a lane from the updated integration target without ending the batch.
+
+    Runs under the staging lease and then the lane lease. A target that
+    already contains the lane tip fast-forwards the lane. A clean merge whose
+    lane changes and target changes touch disjoint paths leaves the reviewed
+    lane content unchanged, so it is written at once (cause ``refresh``) with
+    no new review; a lane staged against the old target head is re-staged on
+    the refreshed tip with ``refreshed_from`` naming the stage it replaces.
+    A merge that conflicts, or that is clean but touches paths both sides
+    changed, parks the lane (``refresh-conflict`` or ``refresh-review``) and
+    ends its stage; ``resolve_refresh`` with an exactly reviewed resolution
+    head clears it.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    target_lease = staging_lease(ctx, gov, owner, seconds)
+    try:
+        lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    except BaseException:
+        _release(ctx, [target_lease])
+        raise
+    leases = [target_lease, lease]
+    try:
+        ctx.hook("managed-refresh-lease", {"batch": batch, "lane": row["name"]})
+        _unparked(c, row)
+        reconcile(ctx, gov, leases, row)
+        target_head = _target_head(gov)
+        landed = _settle_stages(ctx, gov, target_head)
+        tip = current_tip(c, row["id"])["tip"]
+        plan = _refresh_plan(gov, tip, target_head)
+        result = {"batch": batch, "lane": row["name"], "kind": plan["kind"], "old": tip, "target_head": target_head, "landed": landed, "restaged": None}
+        staged = open_stage(c, row["id"])
+        if plan["kind"] == "current":
+            result["tip"] = tip
+            return "ok", result
+        if plan["kind"] in ("conflict", "review"):
+            reason = "refresh-conflict" if plan["kind"] == "conflict" else "refresh-review"
+            branch = task_branch(row["name"], f"{RESOLUTION_TASK}-{secrets.token_hex(6)}")
+            detail = {"tip": tip, "target_head": target_head, "paths": plan["paths"], "resolution_branch": branch,
+                      "explanation": "the target change conflicts with the lane" if plan["kind"] == "conflict"
+                      else "the target changed paths the lane also changed; the merged result needs an exact-resolution review"}
+            with ctx.store.transaction() as tx:
+                _check_leases(ctx, tx, leases)
+                if staged is not None:
+                    tx.execute("UPDATE lane_stages SET ended = ?, end_reason = 'refresh-parked' WHERE id = ? AND ended IS NULL", (_now(ctx), staged["id"]))
+                clear_ready(tx, row["id"], "refresh-parked", _now(ctx))
+                park = park_lane(ctx, row["id"], reason, detail, connection=tx)
+            result.update({"tip": tip, "paths": plan["paths"], "park": park_view(park), "ended_stage": staged["id"] if staged else None})
+            resolution = json.loads(park["detail_json"])["resolution_branch"]
+            result["resolution"] = _resolution_worktree(ctx, gov, row, resolution, tip, target_head)
+            return "ok", result
+        if plan["kind"] == "fast-forward":
+            new = plan["new"]
+        else:
+            new = gitops.commit_tree(gov.authority, plan["tree"], (tip, target_head), f"starlings: refresh {row['name']} from {gov.target}", _now(ctx), _identity(gov))
+        write_tips(ctx, gov, leases, [(row, tip, new, "refresh")], batch=batch)
+        result["tip"] = new
+        if staged is not None and plan["kind"] == "clean":
+            result["restaged"] = _restage(ctx, gov, leases, staged, row, new, target_head)
+        return "ok", result
+    finally:
+        _release(ctx, leases)
+
+
+def _resolution_worktree(ctx, gov, row, branch, tip, target_head):
+    """Give the resolver a worktree on the parked lane tip with the target head fetched beside it."""
+    mirror = mirror_path(ctx, gov)
+    worktree = ctx.root / "worktrees" / "@lanes" / row["name"] / branch.rsplit("/", 1)[1]
+    if not worktree.exists():
+        gitops.fetch(mirror, gov.authority, f"+{lane_ref(row['name'])}:refs/remotes/authority-lanes/{row['name']}",
+                     f"+{gov.target_ref}:refs/remotes/authority-target/{gov.target}")
+        worktree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gitops.add_worktree(mirror, worktree, branch, tip)
+    return {"branch": branch, "worktree": str(worktree), "tip": tip, "target_head": target_head, "review_task": RESOLUTION_TASK}
+
+
+def _restage(ctx, gov, leases, staged, row, tip, target_head):
+    """Replace a stage with one on the refreshed tip, keeping its first-ready position."""
+    stage_id = "lstage_" + secrets.token_hex(16)
+    with ctx.store.transaction() as tx:
+        _check_leases(ctx, tx, leases)
+        now = _now(ctx)
+        first = tx.execute("SELECT first_ready FROM lane_ready WHERE seq = ?", (staged["ready_seq"],)).fetchone()["first_ready"]
+        tx.execute("UPDATE lane_stages SET ended = ?, end_reason = 'refreshed' WHERE id = ? AND ended IS NULL", (now, staged["id"]))
+        seq = tx.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready, cleared, clear_reason) VALUES (?, ?, ?, ?, ?, ?, 'staged')",
+                         (row["id"], tip, gov.target_ref, target_head, first, now)).lastrowid
+        tx.execute("INSERT INTO lane_stages(id, batch, lane_id, ready_seq, tip, target_ref, target_head, refreshed_from, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (stage_id, staged["batch"], row["id"], seq, tip, gov.target_ref, target_head, staged["id"], now))
+        return {"lane": row["name"], **_stage_view(tx.execute("SELECT * FROM lane_stages WHERE id = ?", (stage_id,)).fetchone())}
+
+
+def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=600):
+    """Clear a refresh park with an exactly reviewed resolution head.
+
+    The head must descend from both the parked lane tip and the target head
+    the park recorded, and carry a passing review of that exact head recorded
+    under the task name ``@refresh``. The head becomes the lane tip (cause
+    ``resolve``) and the park is resolved; the lane then becomes ready again
+    through ``mark_ready``.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    check_object(head, "--head")
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    try:
+        park = open_park(c, row["id"])
+        if park is None or park["reason"] not in ("refresh-conflict", "refresh-review"):
+            raise Failure("blocked", "no-refresh-park", f"lane {row['name']!r} has no open refresh park", {"park": park_view(park)})
+        detail = json.loads(park["detail_json"])
+        if gitops.resolve(gov.authority, head) != head:
+            mirror = mirror_path(ctx, gov)
+            branch = detail["resolution_branch"]
+            if gitops.ref_value(mirror, "refs/heads/" + branch) is not None:
+                gitops.fetch(gov.authority, mirror, f"+refs/heads/{branch}:{INCOMING_REF_PREFIX}{row['name']}/{branch.rsplit('/', 1)[1]}")
+            if gitops.resolve(gov.authority, head) != head:
+                raise invalid(f"resolution head {head} is not a commit on the resolution branch {branch}")
+        for required, label in ((detail["tip"], "the parked lane tip"), (detail["target_head"], "the target head")):
+            if not gitops.is_ancestor(gov.authority, required, head):
+                raise Failure("invalid", "ancestry", f"resolution head {head} does not descend from {label} {required}; nothing was written",
+                              {"head": head, "required": required})
+        ok, reason = review_satisfied(ctx.store, row["id"], RESOLUTION_TASK, head)
+        if not ok:
+            raise Failure("blocked", "resolution-unreviewed", f"resolution head {head} needs an exact passing review under {RESOLUTION_TASK!r}", {"reason": reason, "head": head})
+        reconcile(ctx, gov, [lease], row)
+        tip = current_tip(c, row["id"])["tip"]
+        write_tips(ctx, gov, [lease], [(row, tip, head, "resolve")], batch=batch, operation_id=park["id"])
+        with ctx.store.transaction() as tx:
+            _check_leases(ctx, tx, [lease])
+            tx.execute("UPDATE lane_parks SET resolved = ?, resolution_json = ? WHERE id = ? AND resolved IS NULL",
+                       (_now(ctx), json.dumps({"action": "resolved", "head": head, "review": RESOLUTION_TASK}, sort_keys=True), park["id"]))
+    finally:
+        _release(ctx, [lease])
+    return "ok", {"batch": batch, "lane": row["name"], "old": tip, "tip": head, "park_id": park["id"]}

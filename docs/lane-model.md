@@ -462,6 +462,33 @@ in order is considered.
 has no dependency graph and always answers satisfied; the dependency graph
 replaces the function without changing its callers.
 
+### Refresh from a moved target
+
+`refresh` takes a moved integration target into one lane without ending the
+batch. It holds the staging lease and then the lane lease, ends open stages
+the target now contains as `landed`, and then:
+
+- a lane tip the target contains fast-forwards to the target head;
+- a clean merge whose lane changes and target changes (both measured from
+  their merge base) touch disjoint paths leaves every reviewed lane change
+  exactly as reviewed, so the merge commit is written at once (cause
+  `refresh`) with no new review. A lane staged against the old target head is
+  re-staged on the refreshed tip in the same first-ready position, and the new
+  stage's `refreshed_from` names the stage it replaces (which ends as
+  `refreshed`);
+- a merge that conflicts parks the lane as `refresh-conflict`, and a clean
+  merge over paths both sides changed parks it as `refresh-review`. The lane
+  tip does not move, readiness is cleared and any open stage ends as
+  `refresh-parked`. The result names a resolution branch and worktree on the
+  parked tip with the target head fetched beside it.
+
+`resolve_refresh` clears a refresh park with a resolution head that descends
+from both the parked lane tip and the recorded target head and carries an
+exact passing review of that head recorded under the task name `@refresh`.
+The head becomes the lane tip (cause `resolve`), the park is resolved, and the
+lane is marked ready and staged again through the normal path; readiness and
+revalidation keep requiring that review.
+
 ### Publication
 
 - With `publication = "mirror"` (managed lanes under a mirror authority),
