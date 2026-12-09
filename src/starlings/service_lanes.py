@@ -87,6 +87,8 @@ METHODS = {
     "lane.group.review": Method("reviewer", "review.record", ("candidateId", "verdict"), session_or_human=True),
     "lane.group.stage": Method("staging", "candidate.stage", ("candidateId",), _LEASE),
     "lane.group.publish": Method("coordinator", "authority.publish", ("candidateId",), _LEASE),
+    "lane.group.reconcile": Method("coordinator", "recovery.reconcile", ("publicationId",)),
+    "lane.group.resolve": Method("coordinator", "recovery.resolve", ("publicationId", "outcome", "review")),
     "lane.publish": Method("coordinator", "authority.publish", (), _LEASE),
     "lane.park.resolve": Method("coordinator", "recovery.resolve", ("lane", "action", "reason"), _LEASE),
 }
@@ -120,9 +122,22 @@ class LaneError:
         return value
 
 
-def _api_code(status, code):
+_DEPENDENCY_REASONS = ("dependency-", "prerequisite-")
+
+
+def _api_code(status, code, data=None):
     if code in _API_STATUS:
         return code
+    if code == "not-ready":
+        # Not ready is not parked: a lane whose only holds are unmet
+        # prerequisites is a missing dependency; any other hold (a pending
+        # handoff, a missing review, nothing to stage) means the request's
+        # precondition does not hold yet.
+        reasons = data.get("reasons") if type(data) is dict else None
+        codes = [item.get("code", "") for item in reasons or () if type(item) is dict]
+        if codes and all(code.startswith(_DEPENDENCY_REASONS) for code in codes):
+            return "missing_dependency"
+        return "invalid_request"
     if code in ("policy_denied", "session-required", "not-assignee") or code.endswith("-refused") and "author" in code:
         return "policy_denied"
     if "prerequisite" in code or "dependency" in code:
@@ -132,7 +147,7 @@ def _api_code(status, code):
 
 
 def _refusal(status, code, message, data=None):
-    return Response(False, error=LaneError(status, code, message, data, _api_code(status, code)))
+    return Response(False, error=LaneError(status, code, message, data, _api_code(status, code, data)))
 
 
 def _owner_error(exc):
@@ -230,7 +245,8 @@ class LaneService:
         required, rule, allowed, result = self._authority(name, method, arguments)
         record = principals.audit_context(self.context, name, self.context.principal_id, required, allowed, result)
         expected = {key: value for key, value in arguments.items()
-                    if type(value) is str and key in ("batch", "lane", "task", "head", "name", "group", "candidateId") and len(value) <= 128}
+                    if type(value) is str and key in ("batch", "lane", "task", "head", "name", "group", "candidateId", "publicationId")
+                    and len(value) <= 128}
         with audit.scope(self.ctx.store, method=name, record=record, expected=expected) as scope:
             if not allowed:
                 audit.set_outcome(scope, "denied:policy_denied")
@@ -466,6 +482,29 @@ class LaneService:
         lease = self._lease(arguments)
         row = group_publish.publish_group(self.ctx, self.context, value["id"], owner=lease["owner"], seconds=lease["seconds"])
         return "ok", self._publication_view(row)
+
+    def _group_publication(self, publication_id):
+        """A group stage or publication journal row of a candidate of the bound authority."""
+        from . import group_publish
+
+        row = group_publish.publication(self.ctx.store, publication_id) if type(publication_id) is str else None
+        if row is None:
+            raise batches.invalid(f"unknown group publication {publication_id!r}")
+        self._candidate_authority(row["candidate_id"])
+        return row
+
+    def _lane_group_reconcile(self, arguments):
+        from . import group_publish
+
+        row = self._group_publication(arguments["publicationId"])
+        return "ok", self._publication_view(group_publish.reconcile(self.ctx, self.context, row["id"]))
+
+    def _lane_group_resolve(self, arguments):
+        from . import group_publish
+
+        row = self._group_publication(arguments["publicationId"])
+        resolved = group_publish.resolve(self.ctx, self.context, row["id"], outcome=arguments["outcome"], review=arguments["review"])
+        return "ok", self._publication_view(resolved)
 
     def _lane_publish(self, arguments):
         return managed_lanes.publish_lanes(self.ctx, self.authority, **self._lease(arguments))

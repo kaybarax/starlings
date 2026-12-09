@@ -244,6 +244,12 @@ class PortTests(LaneCliCase):
                 main(["--json", *argv, "--state-dir", str(self.fixture.state), "--directory", str(self.fixture.project)])
                 self.assertEqual(os.environ.get(service_lanes_env()), self.sessions["worker-a"])
 
+    def test_a_lane_that_is_not_ready_is_not_reported_as_parked(self):
+        self.open("alpha")
+        status, error = self.refused("lanes", "ready", "b1", "alpha")
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "not-ready", "invalid_request"))
+        self.assertEqual(error["data"]["reasons"][0]["code"], "nothing-to-stage")
+
     def test_token_file_help_names_the_directory_rule(self):
         from starlings import cli_lanes
         import argparse
@@ -275,6 +281,8 @@ class PortTests(LaneCliCase):
             (("lanes", "group", "review", "gcand_x", "--verdict", "pass"), "reviewer"),
             (("lanes", "group", "stage", "gcand_x"), "staging"),
             (("lanes", "group", "publish", "gcand_x"), "coordinator"),
+            (("lanes", "group", "reconcile", "gpub_x"), "coordinator"),
+            (("lanes", "group", "resolve", "gpub_x", "--outcome", "applied", "--review", "review:x"), "coordinator"),
             (("lanes", "publish"), "coordinator"),
             (("lanes", "park", "resolve", "alpha", "--action", "discard", "--reason", "x"), "coordinator"),
             (("session", "mint", "other", "--roles", "worker", "--expires-in", "60"), "coordinator"),
@@ -514,7 +522,8 @@ class CooperativeTrialTests(LaneCliCase):
         for lane in ("alpha", "beta", "gamma"):
             self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
         status, error = self.refused("lanes", "ready", "b1", "beta", token=self.sessions["staging-s"])
-        self.assertEqual(error["code"], "not-ready")
+        # Held only by its prerequisite: a missing dependency, not a park.
+        self.assertEqual((error["code"], error["data"]["apiCode"]), ("not-ready", "missing_dependency"))
         # First-ready order: gamma becomes ready before alpha, and is staged first.
         self.ok("lanes", "ready", "b1", "gamma", token=self.sessions["staging-s"])
         self.ok("lanes", "ready", "b1", "alpha", token=self.sessions["staging-s"])

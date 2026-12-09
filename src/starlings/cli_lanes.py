@@ -122,6 +122,13 @@ def add_parsers(commands, parser_class):
     group_stage.add_argument("candidate")
     group_publish = group.add_parser("publish", help="publish a staged candidate to the trusted upstream in one atomic push")
     group_publish.add_argument("candidate")
+    group_reconcile = group.add_parser("reconcile", help="decide an open or ambiguous group stage or publication from a read-back of the refs it moves (coordinator)")
+    group_reconcile.add_argument("publication", help="publication ID (the journal entry a stage or publish reported)")
+    group_resolve = group.add_parser("resolve", help="record an operator decision for an ambiguous group stage or publication (coordinator)")
+    group_resolve.add_argument("publication", help="publication ID")
+    group_resolve.add_argument("--outcome", required=True, choices=("applied", "not-applied"),
+                               help="applied only when a fresh read-back shows every moved ref at exactly its new value")
+    group_resolve.add_argument("--review", required=True, help="review reference for the decision, recorded with it")
     publish = lanes.add_parser("publish", help="publish every managed lane tip as its upstream lanes/<name> branch (mirror only)")
     park = lanes.add_parser("park", help="resolve a lane-diverged or external-movement park").add_subparsers(dest="park_action", required=True, parser_class=parser_class)
     park_resolve = park.add_parser("resolve", help="discard the outside movement or accept it as the lane tip (coordinator)")
@@ -133,7 +140,8 @@ def add_parsers(commands, parser_class):
         command.add_argument("--owner", help="lease owner label (default host:pid)")
         command.add_argument("--lease-seconds", type=int, default=600)
     sessioned = (create, batch_open, batch_join, batch_end, assign, handoff, review, assemble, ready, refresh, stage, submit, resolve,
-                 depend_add, depend_withdraw, group_create, group_build, group_review, group_stage, group_publish, publish, park_resolve)
+                 depend_add, depend_withdraw, group_create, group_build, group_review, group_stage, group_publish, group_reconcile, group_resolve,
+                 publish, park_resolve)
     for command in sessioned:
         command.add_argument("--session-file", type=Path, help=f"private file holding the session token to present (or {SESSION_ENV})")
     return (mint, status, explain, *sessioned)
@@ -188,6 +196,10 @@ def _request(args):
             return "lane.group.build", {"group": args.group}, False
         if name == "review":
             return "lane.group.review", {"candidateId": args.candidate, "verdict": args.verdict}, False
+        if name == "reconcile":
+            return "lane.group.reconcile", {"publicationId": args.publication}, False
+        if name == "resolve":
+            return "lane.group.resolve", {"publicationId": args.publication, "outcome": args.outcome, "review": args.review}, False
         return f"lane.group.{name}", {"candidateId": args.candidate, **lease}, False
     if action == "publish":
         return "lane.publish", lease, False
