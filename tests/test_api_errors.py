@@ -32,7 +32,8 @@ class ApiErrorTests(unittest.TestCase):
                 self.assertFalse(value["retryable"])
                 self.assertEqual(value["remediation"], {"action": action})
                 self.assertEqual(documented_actions[code], action)
-                self.assertEqual(value["apiVersion"], api_error["properties"]["apiVersion"]["const"])
+                self.assertIn(value["apiVersion"], api_error["properties"]["apiVersion"]["enum"])
+                self.assertEqual(value["apiVersion"], api_error["properties"]["apiVersion"]["enum"][-1])
                 self.assertEqual(value["schemaId"], api_error["properties"]["schemaId"]["const"])
 
     def test_optional_resource_reference_and_details_are_bounded_json(self):
