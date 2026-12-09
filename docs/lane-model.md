@@ -106,8 +106,9 @@ mode = "managed"
   5, the same as the other unsupported-topology refusals) and code
   `unsupported` and writes nothing, so the opted-in mode is never silently
   replaced by batch lanes. A batch prepared earlier under batch lanes stops
-  the same way once its authority trusts a managed-lane policy: `batch
-  assemble`, `freeze`, `stage` and `plan` refuse it as `unsupported`, and
+  the same way once its authority trusts a managed-lane policy: `task
+  assign`, `task handoff`, `batch assemble`, `lane resolve`, `freeze`,
+  `stage` and `plan` refuse it as `unsupported` and write nothing, and
   its existing plans and receipts are stale because they name the earlier
   policy digest, so `promote`, `release` and `publish` cannot advance it.
 - **API enum.** The frozen API 1.0 `Policy.authorityMode` enum lists

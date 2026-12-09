@@ -156,6 +156,39 @@ class ManagedLaneBatchRefusalTests(unittest.TestCase):
             lane = ctx.store.connection.execute("SELECT frozen FROM lanes WHERE batch = 'b1' AND name = 'ledger'").fetchone()
             self.assertFalse(lane["frozen"])
 
+    def test_assign_handoff_and_resolve_refuse_a_batch_once_managed_lanes_are_trusted(self):
+        source = policy_text()
+        fixture = Fixture(policy=source)
+        self.addCleanup(fixture.close)
+        with fixture.context() as ctx:
+            first = verifier.trust(ctx, str(fixture.authority), fixture.head("dev"), "review:policy")[1]
+        self.assertEqual(fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))[0], "ok")
+        work = fixture.call("assign", "b1", "solo", "ledger", "worker-a", [])[1]
+        head = fixture.work(work["worktree"], {"ledger.txt": "entry = 1\n"}, "solo change")
+        opted = managed_lanes(parse(source))
+        commit = fixture.external_commit("dev", "starlings.toml", render(opted))
+        with fixture.context() as ctx:
+            trusted = verifier.trust(ctx, str(fixture.authority), commit, "review:lanes", first["digest"])[1]
+            before = {table: ctx.store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                      for table in ("tasks", "resolutions", "requests")}
+        calls = (
+            ("assign", ("b1", "second", "ledger", "worker-b", [])),
+            ("handoff", ("b1", "solo", head, "review:solo", [])),
+            ("resolve", ("b1", "ledger", "solo", head, "review:resolution")),
+        )
+        for name, args in calls:
+            with self.subTest(command=name):
+                status, failure = fixture.call(name, *args)
+                self.assertEqual((status, failure.code), ("blocked", "unsupported"))
+                self.assertIn("managed-lane mode", str(failure))
+                self.assertEqual(failure.data["trusted_digest"], trusted["digest"])
+        with fixture.context() as ctx:
+            after = {table: ctx.store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                     for table in ("tasks", "resolutions", "requests")}
+            self.assertEqual(after, before)
+            task = ctx.store.connection.execute("SELECT state, head FROM tasks WHERE batch = 'b1' AND name = 'solo'").fetchone()
+            self.assertEqual((task["state"], task["head"]), ("assigned", None))
+
     def test_batch_prepare_still_accepts_the_default_lane_mode(self):
         fixture = Fixture()
         self.addCleanup(fixture.close)

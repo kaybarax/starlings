@@ -303,6 +303,7 @@ def assign(ctx, batch, task, lane, owner, after):
         check_name(prerequisite, "--after")
     if len(set(after)) != len(after) or task in after:
         raise invalid("--after: prerequisites must be distinct and must not name the task itself")
+    refuse_trusted_managed_lanes(ctx, load_batch(ctx.store.connection, batch), "task assign")
     with ctx.store.transaction() as c:
         b = load_batch(c, batch)
         load_lane(c, batch, lane)
@@ -342,6 +343,7 @@ def handoff(ctx, batch, task, head, review, prerequisites):
         if prerequisite in given:
             raise invalid(f"--prerequisite {prerequisite!r} given more than once")
         given[prerequisite] = sha
+    refuse_trusted_managed_lanes(ctx, load_batch(ctx.store.connection, batch), "task handoff")
     with ctx.store.transaction() as c:
         b = load_batch(c, batch)
         t = load_task(c, batch, task)
@@ -668,6 +670,7 @@ def resolve(ctx, batch, lane, task, head, review, owner=None, seconds=600):
     check_object(head, "--head")
     c = ctx.store.connection
     b = load_batch(c, batch)
+    refuse_trusted_managed_lanes(ctx, b, "lane resolve")
     mirror = Path(b["mirror"])
     t = load_task(c, batch, task)
     if t["lane"] != lane:
