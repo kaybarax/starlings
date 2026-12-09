@@ -131,11 +131,21 @@ def enforced_context_required():
 
 
 @contextmanager
-def scope(store, *, method, principal_id="cooperative-state-owner", mode="cooperative", generation="legacy", configuration_digest=None, operation_id=None, correlation_id=None, expected=None):
-    """Persist intent before dispatch and outcome before returning to a client."""
+def scope(store, *, method, principal_id="cooperative-state-owner", mode="cooperative", generation="legacy", configuration_digest=None, operation_id=None, correlation_id=None, expected=None, record=None):
+    """Persist intent before dispatch and outcome before returning to a client.
+
+    ``record`` is an already evaluated ``AuditContext`` (for example
+    ``principals.audit_context`` for a role-checked lane operation); it then
+    replaces the context built here from the protected-operation table.
+    """
     if mode == "cooperative" and enforced_store(store):
         # A cooperative owner path must not run against enforced state.
         raise enforced_context_required()
+    if record is not None:
+        if not isinstance(record, AuditContext) or record.method != method:
+            raise AuditFailure("audit scope record does not match its method", record if isinstance(record, AuditContext) else None)
+        yield from _scoped(store, record, expected)
+        return
     from importlib.resources import files
     matrix = json.loads(files("starlings").joinpath("schemas/protected-operations-v1.json").read_text(encoding="utf-8"))
     entry = next((item for item in matrix["operations"] if item["method"] == method), None)
@@ -154,6 +164,10 @@ def scope(store, *, method, principal_id="cooperative-state-owner", mode="cooper
         operation_id or "cli_" + secrets.token_hex(16), method, principal_id,
         mode, generation, configuration_digest, (evaluation,),
     )
+    yield from _scoped(store, context, expected)
+
+
+def _scoped(store, context, expected):
     token = _current.set((store, context))
     try:
         append(store, context, "intent", expected=expected or {})
