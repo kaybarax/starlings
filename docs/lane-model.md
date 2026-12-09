@@ -415,7 +415,10 @@ outside tip (`@external`) use the `staging` gate. The reason is the first
 review-binding reason, with `review-missing` reported as `unreviewed` and
 `review-rejected` as `review-not-passed`; `authors-missing`,
 `review-stale`, `authors-changed` and `reviewer-not-independent` keep their
-names.
+names. `handoff` records no author, because it is not given the worker's
+authenticated session: the command or API surface that calls it must record
+that session's principal as author of the handed-off head
+(`principals.record_author`), or the head is refused as `authors-missing`.
 
 ### Ready state and first-ready order
 
@@ -490,7 +493,10 @@ task is `integrated` when its included handoff head is in the target head;
 otherwise `parked` while its lane has an open park, `staged` or `ready` when
 the lane's open stage or readiness covers that head, and `pending` when it is
 assigned but not yet included or not ready. A task its lane has never been
-assigned is missing.
+assigned is missing. The atomic group stage also passes the other members as
+`staging_with` and every member's tip in the group candidate
+(`candidate_tips`): a member task whose included head that tip contains is
+`ready`.
 
 ### Refresh from a moved target
 
@@ -739,7 +745,9 @@ A group is reviewed as its combined result, never member by member.
   `assemble` or `refresh`, with exactly two parents that are each attributed
   work (or such a merge), and whose tree is exactly the clean merge of those
   parents. It adds no authored content, so it needs no author; a recorded
-  merge whose tree differs from the clean merge stays unattributed.
+  merge whose tree differs from the clean merge stays unattributed. The
+  decision does not depend on the order Git lists the commits in: a merge
+  whose parent is another such merge is accepted once that parent is.
 - **Who may review.** A live principal with the `reviewer` role that is
   independent of every author: not an author principal, not an author's
   session and not a session minted by an author principal (reason
@@ -764,15 +772,22 @@ A group is reviewed as its combined result, never member by member.
 that call it.
 
 - **Stage (the staging seam).** `group_publish.stage_group(ctx, context,
-  candidate_id, *, extra_updates=(), dependencies=None, owner=None,
-  seconds=600, allow_unprotected=False, release_permit=None, hook=None)`
+  candidate_id, *, extra_updates=(), owner=None, seconds=600,
+  allow_unprotected=False, release_permit=None, hook=None)`
   (`ctx` is the command context, `context` the caller's authority context)
   needs the `staging` role, a trusted managed-lane policy whose integration
   (staging) branch is the candidate's target (a managed trunk is refused:
   only release promotion writes it), a current candidate and an `ok`
-  `group_review_decision` under that policy. With `dependencies=(edges,
-  tasks)` it also asks `lane_deps.prerequisites_satisfied` for every member
-  with the other members as `staging_with`. It passes the same guards as
+  `group_review_decision` under that policy. Under the target lease it
+  revalidates every member's recorded prerequisites from the authority's own
+  dependency graph, never from the caller: it asks the dependency seam
+  (`managed_lanes.prerequisites_satisfied`) for every member with the other
+  members as `staging_with` and each member's tip in the candidate, so a
+  member task whose included head that tip contains counts as `ready`. A
+  member with a prerequisite outside the group that is not staged or
+  integrated, or that is parked or missing, is refused as
+  `missing_dependency` (`prerequisites-unsatisfied`, with the reasons per
+  member) before any journal row. It passes the same guards as
   `stage`: it holds the target lease `target:<authority>:<ref>` (shared with
   `stage`, `promote`, trust and protect), whose admission refuses a write
   inside an open release window or ahead of a queued stage request
@@ -823,13 +838,18 @@ that call it.
   policy's; the caller cannot name one. It holds every target lease (as
   `authority publish` does, with release-window admission) across the
   read-back, the intent, the push and the final read-back, re-checks them
-  before the push, and refuses a parked target or a changed trusted policy.
+  and every lane lease before the intent and before the push, and refuses a parked target or a changed trusted policy.
   Each verified lane ref is published as its member's lane branch
   `refs/heads/lanes/<lane name>` (`managed_lanes.lane_branch`; the authority
   lane ref itself is never pushed), under that lane's managed-lane lease:
-  the lane must be unparked and still record the staged tip (`lane-moved`),
-  after finishing or dropping any interrupted lane tip write, and its branch
-  must not collide with a configured target. The journal names each item
+  after finishing or dropping any interrupted lane tip write, the lane must
+  be unparked, its staged tip must be a tip the managed-lane operations
+  recorded for it, and its current recorded tip (which its authority lane
+  ref must hold) must equal or contain the staged tip (`lane-moved`
+  otherwise). A lane that advanced legitimately after the group stage
+  therefore still publishes exactly its staged tip, a fast-forward its next
+  publication continues from. Its branch must not collide with a configured
+  target (`lane-publication-unsupported`). The journal names each item
   twice, the authority ref (`ref`) and the upstream ref (`remote`). The
   upstream target must still hold the stage's expected old value; a lane
   branch must hold the tip the authority last published there (or already
