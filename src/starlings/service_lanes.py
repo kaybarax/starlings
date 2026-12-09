@@ -1,12 +1,16 @@
-"""Pre-1.1 in-process client port for managed lanes, dependencies, groups and session principals.
+"""The managed-lane client port of authority API 1.1: lanes, dependencies, groups and session principals.
 
 This is the seam the ``starlings lanes`` and ``starlings session`` commands
 call, the same way the other commands reach the authority service through a
-client port. It is deliberately **not** part of authority API 1.0: none of
-these methods is in ``AuthorityService.supported_methods`` or the frozen
-schemas, and the request, result and error shapes here are provisional. The
-API 1.1 minor version defines their wire shapes; until then this port is
-in-process only.
+client port. API 1.1 defines it as a separate port beside the authority
+service: the ``lanePort`` section of ``schemas/authority-api-v1.json`` gives
+each method's request, result and error shape, the protected-operation row it
+follows (``Method.rule``) and how its caller is presented, and
+``authority-api-v1.1-freeze.json`` freezes them. None of these methods is in
+``AuthorityService.supported_methods``: the authority service's frozen 1.0
+rules (an idempotency key and an expected fence on every mutation, no session
+binding) do not apply here, and the lane port's own rules below are the
+contract. The port is in-process only; no socket serves it yet.
 
 **Identity.** A client is bound once to the trusted account context its
 startup configuration grants (``cooperativeRoles``). Before its first call it
@@ -43,9 +47,10 @@ from pathlib import Path
 
 from . import audit, batches, managed_lanes, principals
 from .batches import Failure
+from .errors import SCHEMA_ID
 from .service import Request, Response
 
-PORT_VERSION = "pre-1.1"
+API_VERSION = "1.1"
 
 
 @dataclass(frozen=True)
@@ -87,6 +92,8 @@ METHODS = {
     "lane.group.review": Method("reviewer", "review.record", ("candidateId", "verdict"), session_or_human=True),
     "lane.group.stage": Method("staging", "candidate.stage", ("candidateId",), _LEASE),
     "lane.group.publish": Method("coordinator", "authority.publish", ("candidateId",), _LEASE),
+    "lane.group.reconcile": Method("coordinator", "recovery.reconcile", ("publicationId",)),
+    "lane.group.resolve": Method("coordinator", "recovery.resolve", ("publicationId", "outcome", "review")),
     "lane.publish": Method("coordinator", "authority.publish", (), _LEASE),
     "lane.park.resolve": Method("coordinator", "recovery.resolve", ("lane", "action", "reason"), _LEASE),
 }
@@ -105,7 +112,7 @@ _API_STATUS = {
 
 @dataclass(frozen=True)
 class LaneError:
-    """A provisional pre-1.1 refusal: the owner's status, stable code, message and data, and the API error code it maps to."""
+    """A lane port refusal (``LanePortError``): the owner's status, stable code, message and data, and the API error code it maps to."""
 
     status: str
     code: str
@@ -120,9 +127,32 @@ class LaneError:
         return value
 
 
-def _api_code(status, code):
+# Each not-ready hold reason and the frozen API error code whose remediation
+# fits it. A refusal whose holds all fall in one class maps to that class's
+# code; mixed holds, or any other hold (a pending handoff, a missing or
+# rejected review, nothing to stage), map to invalid_request.
+_HOLD_CODES = {
+    "review-stale": "stale_review", "authors-changed": "stale_review",
+    "refresh-required": "stale_candidate", "target-moved": "stale_candidate", "candidate-moved": "stale_candidate",
+    "lane-parked": "parked_conflict",
+}
+_DEPENDENCY_REASONS = ("dependency-", "prerequisite-", "prerequisites-")
+
+
+def _hold_code(code):
+    if code.startswith(_DEPENDENCY_REASONS):
+        return "missing_dependency"
+    return _HOLD_CODES.get(code, "invalid_request")
+
+
+def _api_code(status, code, data=None):
     if code in _API_STATUS:
         return code
+    if code == "not-ready":
+        # Not ready is not parked: map the holds to the closest frozen code.
+        reasons = data.get("reasons") if type(data) is dict else None
+        classes = {_hold_code(item.get("code", "")) for item in reasons or () if type(item) is dict}
+        return classes.pop() if len(classes) == 1 else "invalid_request"
     if code in ("policy_denied", "session-required", "not-assignee") or code.endswith("-refused") and "author" in code:
         return "policy_denied"
     if "prerequisite" in code or "dependency" in code:
@@ -132,7 +162,7 @@ def _api_code(status, code):
 
 
 def _refusal(status, code, message, data=None):
-    return Response(False, error=LaneError(status, code, message, data, _api_code(status, code)))
+    return Response(False, error=LaneError(status, code, message, data, _api_code(status, code, data)))
 
 
 def _owner_error(exc):
@@ -150,7 +180,7 @@ def _owner_error(exc):
 
 
 class LaneService:
-    """Dispatch the pre-1.1 lane methods to their owners for one bound authority and principal."""
+    """Dispatch the API 1.1 lane port methods to their owners for one bound authority and principal."""
 
     def __init__(self, ctx, authority_context, authority):
         self.ctx = ctx
@@ -183,10 +213,10 @@ class LaneService:
         return Response(True, self._identity())
 
     def _identity(self):
-        return {"portVersion": PORT_VERSION, "principalId": self.context.principal_id,
+        return {"apiVersion": API_VERSION, "schemaId": SCHEMA_ID, "principalId": self.context.principal_id,
                 "sessionId": None if self.session is None else self.session.session_id,
                 "harness": None if self.session is None else self.session.harness,
-                "roles": sorted(self.context.roles), "methods": sorted(METHODS)}
+                "roles": sorted(self.context.roles), "supportedMethods": sorted(METHODS)}
 
     @property
     def actor(self):
@@ -230,7 +260,8 @@ class LaneService:
         required, rule, allowed, result = self._authority(name, method, arguments)
         record = principals.audit_context(self.context, name, self.context.principal_id, required, allowed, result)
         expected = {key: value for key, value in arguments.items()
-                    if type(value) is str and key in ("batch", "lane", "task", "head", "name", "group", "candidateId") and len(value) <= 128}
+                    if type(value) is str and key in ("batch", "lane", "task", "head", "name", "group", "candidateId", "publicationId")
+                    and len(value) <= 128}
         with audit.scope(self.ctx.store, method=name, record=record, expected=expected) as scope:
             if not allowed:
                 audit.set_outcome(scope, "denied:policy_denied")
@@ -467,6 +498,29 @@ class LaneService:
         row = group_publish.publish_group(self.ctx, self.context, value["id"], owner=lease["owner"], seconds=lease["seconds"])
         return "ok", self._publication_view(row)
 
+    def _group_publication(self, publication_id):
+        """A group stage or publication journal row of a candidate of the bound authority."""
+        from . import group_publish
+
+        row = group_publish.publication(self.ctx.store, publication_id) if type(publication_id) is str else None
+        if row is None:
+            raise batches.invalid(f"unknown group publication {publication_id!r}")
+        self._candidate_authority(row["candidate_id"])
+        return row
+
+    def _lane_group_reconcile(self, arguments):
+        from . import group_publish
+
+        row = self._group_publication(arguments["publicationId"])
+        return "ok", self._publication_view(group_publish.reconcile(self.ctx, self.context, row["id"]))
+
+    def _lane_group_resolve(self, arguments):
+        from . import group_publish
+
+        row = self._group_publication(arguments["publicationId"])
+        resolved = group_publish.resolve(self.ctx, self.context, row["id"], outcome=arguments["outcome"], review=arguments["review"])
+        return "ok", self._publication_view(resolved)
+
     def _lane_publish(self, arguments):
         return managed_lanes.publish_lanes(self.ctx, self.authority, **self._lease(arguments))
 
@@ -476,7 +530,7 @@ class LaneService:
 
 
 class LaneClient:
-    """In-process client port for the pre-1.1 lane methods of one bound ``LaneService``."""
+    """In-process client port for the API 1.1 lane methods of one bound ``LaneService``."""
 
     def __init__(self, service):
         self._service = service

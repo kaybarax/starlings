@@ -16,8 +16,13 @@ class GitError(RuntimeError):
         self.returncode = returncode
 
 
-# Bearer secrets of the calling command that no Git, ssh or credential-helper child may inherit.
+# Bearer secrets of the calling command that no child process may inherit.
 SECRET_ENVIRONMENT = frozenset({"STARLINGS_SESSION_TOKEN"})
+
+
+def without_secrets(environ=None):
+    """A copy of ``environ`` (the process environment by default) without the bearer secrets."""
+    return {key: value for key, value in (os.environ if environ is None else environ).items() if key not in SECRET_ENVIRONMENT}
 
 
 def environment(date=None, identity=None):

@@ -446,6 +446,67 @@ class GroupPublicationTests(GroupPublishCase):
         self.assertEqual((self.remote("refs/heads/dev"), self.remote(REMOTE_LANE)), (self.candidate["commit_id"], outside))
         self.assertEqual(managed_lanes.last_publication(self.store.connection, "ledger")["tip"], advanced)
 
+    def moved_verified_branch(self):
+        """Publish while someone else moves the verified ledger lane branch; return the ambiguous row and the outside tip."""
+        advanced = self.beyond(self.ledger_tip, "ledger advances after the group stage")
+        self.authority.move_lane("ledger", advanced)
+        managed_lanes.publish_lanes(self.authority.ctx, str(self.repository))
+        outside = self.beyond(advanced, "someone else moves the upstream lane branch")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{outside}:refs/heads/scratch-outside")
+
+        def move_branch(name, data):
+            if name == "group-before-push":
+                git(self.upstream, "update-ref", REMOTE_LANE, outside, advanced)
+
+        with self.assertRaises(GroupError):
+            self.publish(hook=move_branch)
+        row = self.only("publish")
+        self.assertEqual((row["state"], row["outcome"]["verifiedMoved"]), ("ambiguous", [REMOTE_LANE]))
+        return row, advanced, outside
+
+    def port(self, roles=None):
+        from starlings import service_lanes
+
+        service = service_lanes.LaneService(self.authority.ctx, self.authority.context if roles is None else context(roles=roles), self.repository)
+        return service_lanes.LaneClient(service)
+
+    def test_a_moved_verified_lane_branch_is_settled_by_reconcile_through_the_lane_port(self):
+        # The target was published; the moved lane branch is outside movement
+        # that the next lane verification parks, never published again.
+        from starlings.service import Request
+
+        row, advanced, outside = self.moved_verified_branch()
+        retry = self.port().call(Request("lane.group.publish", {"candidateId": self.candidate["id"]}))
+        self.assertEqual((retry.error.code, retry.error.api_code, retry.error.data), ("publication-pending", "ambiguous_publication", {"publicationId": row["id"]}))
+        denied = self.port(roles={"staging"}).call(Request("lane.group.reconcile", {"publicationId": row["id"]}))
+        self.assertEqual((denied.error.code, denied.error.data["requiredRole"]), ("policy_denied", "coordinator"))
+        settled = self.port().call(Request("lane.group.reconcile", {"publicationId": row["id"]}))
+        self.assertTrue(settled.ok, settled.error)
+        self.assertEqual((settled.data["publication_id"], settled.data["state"]), (row["id"], "applied"))
+        self.assertEqual(settled.data["outcome"]["verifiedMoved"], [REMOTE_LANE])
+        self.assertTrue(settled.data["outcome"]["reconciled"])
+        self.assertEqual((self.remote("refs/heads/dev"), self.remote(REMOTE_LANE)), (self.candidate["commit_id"], outside))
+        self.assertEqual(managed_lanes.last_publication(self.store.connection, "ledger")["tip"], advanced)
+        # Publishing again is a no-op on the applied journal, and the moved branch is parked for an operator.
+        self.assertEqual(self.port().call(Request("lane.group.publish", {"candidateId": self.candidate["id"]})).data["state"], "applied")
+        _, verified = managed_lanes.verify_lanes(self.authority.ctx, str(self.repository))
+        self.assertEqual([item["lane"] for item in verified["parked"]], ["ledger"])
+        self.assertIsNotNone(managed_lanes.open_park(self.store.connection, "ledger"))
+
+    def test_a_moved_verified_lane_branch_can_be_resolved_by_an_operator_through_the_lane_port(self):
+        from starlings.service import Request
+
+        row, _, _ = self.moved_verified_branch()
+        refused = self.port().call(Request("lane.group.resolve", {"publicationId": row["id"], "outcome": "maybe", "review": "review:op"}))
+        self.assertEqual((refused.error.status, refused.error.api_code), ("invalid", "invalid_request"))
+        resolved = self.port().call(Request("lane.group.resolve", {"publicationId": row["id"], "outcome": "applied", "review": "review:op"}))
+        self.assertTrue(resolved.ok, resolved.error)
+        self.assertEqual((resolved.data["state"], resolved.data["outcome"]["resolution"]["outcome"]), ("applied", "applied"))
+        again = self.port().call(Request("lane.group.resolve", {"publicationId": row["id"], "outcome": "applied", "review": "review:op"}))
+        self.assertEqual(again.error.code, "not-ambiguous")
+        unknown = self.port().call(Request("lane.group.reconcile", {"publicationId": "gpub_unknown"}))
+        self.assertEqual((unknown.error.status, unknown.error.api_code), ("invalid", "invalid_request"))
+
     def test_a_lost_lane_lease_is_caught_right_before_the_push(self):
         def take_lane_leases(name, data):
             if name == "group-before-push":

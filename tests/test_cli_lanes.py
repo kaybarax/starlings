@@ -1,4 +1,4 @@
-"""Public CLI for managed lanes over the pre-1.1 lane client port: roles, sessions, status, explain and a cooperative trial."""
+"""Public CLI for managed lanes over the API 1.1 lane client port: roles, sessions, status, explain and a cooperative trial."""
 
 import copy
 from contextlib import redirect_stderr, redirect_stdout
@@ -112,7 +112,7 @@ def service_lanes_env():
 class PortTests(LaneCliCase):
     def test_lane_methods_stay_outside_the_frozen_api(self):
         self.assertTrue(set(service_lanes.METHODS).isdisjoint(service.AuthorityService.supported_methods.fget(None)))
-        self.assertEqual(service_lanes.PORT_VERSION, "pre-1.1")
+        self.assertEqual(service_lanes.API_VERSION, "1.1")
         # The authority service itself refuses them and never advertises them.
         from starlings.service import AuthorityContext, InProcessClient, ModeConfiguration
 
@@ -233,6 +233,92 @@ class PortTests(LaneCliCase):
             self.assertNotIn(service_lanes_env(), gitops.environment())
             self.assertNotIn(service_lanes_env(), upstream.environment())
 
+    def test_an_in_process_caller_keeps_its_session_variable(self):
+        # The command reads the token from a copy; the caller's environment is unchanged.
+        self.mint("worker-a", ["worker"])
+        environment = {key: value for key, value in os.environ.items() if key != service_lanes_env()}
+        environment[service_lanes_env()] = self.sessions["worker-a"]
+        for argv in (("lanes", "create", "alpha", "--owner", "x"), ("lanes", "status")):
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, environment, clear=True), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                main(["--json", *argv, "--state-dir", str(self.fixture.state), "--directory", str(self.fixture.project)])
+                self.assertEqual(os.environ.get(service_lanes_env()), self.sessions["worker-a"])
+
+    def test_no_probe_or_check_child_inherits_the_session_variable(self):
+        from starlings import cli as cli_module, runner
+
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append((argv[1], kwargs.get("env")))
+            return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.dict(os.environ, {service_lanes_env(): "secret-token-value", "KEPT": "1"}), \
+                mock.patch("shutil.which", return_value="/bin/true"), mock.patch("subprocess.run", side_effect=run):
+            runner.docker("info")
+            cli_module.colima_probe()
+            check_env = runner.candidate_environment(Path("/job"), {"pass": [service_lanes_env(), "KEPT"]})
+        self.assertEqual([name for name, _ in seen], ["info", "status"])
+        for _, env in seen:
+            self.assertIsNotNone(env)
+            self.assertNotIn(service_lanes_env(), env)
+            self.assertEqual(env["KEPT"], "1")
+        self.assertNotIn(service_lanes_env(), check_env)
+        self.assertEqual(check_env["KEPT"], "1")
+
+    def test_a_lane_that_is_not_ready_is_not_reported_as_parked(self):
+        self.open("alpha")
+        status, error = self.refused("lanes", "ready", "b1", "alpha")
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "not-ready", "invalid_request"))
+        self.assertEqual(error["data"]["reasons"][0]["code"], "nothing-to-stage")
+
+    def test_a_lane_held_by_a_moved_target_is_a_stale_candidate(self):
+        self.mint("worker-a", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.open("alpha")
+        self.task("alpha", "ta", "worker-a", {"alpha.txt": "1\n"})
+        self.ok("lanes", "assemble", "b1", "alpha")
+        self.fixture.commit({"shared.txt": "moved\n"})
+        self.ok("authority", "sync")
+        status, error = self.refused("lanes", "ready", "b1", "alpha")
+        self.assertEqual([reason["code"] for reason in error["data"]["reasons"]], ["refresh-required"])
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "not-ready", "stale_candidate"))
+
+    def test_not_ready_holds_map_to_the_closest_frozen_error_code(self):
+        def code(*reasons):
+            return service_lanes._api_code("blocked", "not-ready", {"reasons": [{"code": reason} for reason in reasons]})
+
+        cases = (
+            (("review-stale",), "stale_review"),
+            (("authors-changed", "review-stale"), "stale_review"),
+            (("refresh-required",), "stale_candidate"),
+            (("target-moved",), "stale_candidate"),
+            (("candidate-moved", "refresh-required"), "stale_candidate"),
+            (("prerequisites-unsatisfied",), "missing_dependency"),
+            (("prerequisite-pending", "dependency-cycle"), "missing_dependency"),
+            (("lane-parked",), "parked_conflict"),
+            (("nothing-to-stage",), "invalid_request"),
+            (("handoff-pending",), "invalid_request"),
+            (("review-missing",), "invalid_request"),
+            (("review-stale", "refresh-required"), "invalid_request"),
+            (("prerequisites-unsatisfied", "handoff-pending"), "invalid_request"),
+            ((), "invalid_request"),
+        )
+        for reasons, expected in cases:
+            with self.subTest(reasons=reasons):
+                self.assertEqual(code(*reasons), expected)
+
+    def test_token_file_help_names_the_directory_rule(self):
+        from starlings import cli_lanes
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        cli_lanes.add_parsers(parser.add_subparsers(dest="command"), argparse.ArgumentParser)
+        session = next(action for action in parser._subparsers._group_actions[0].choices["session"]._actions
+                       if isinstance(action, argparse._SubParsersAction))
+        text = " ".join(session.choices["mint"].format_help().split())
+        self.assertIn("directory must be owned by you with mode 0700", text)
+
     def test_every_mutation_needs_its_role_and_is_audited(self):
         self.open("alpha")
         self.mint("worker-a", ["worker"])
@@ -253,6 +339,8 @@ class PortTests(LaneCliCase):
             (("lanes", "group", "review", "gcand_x", "--verdict", "pass"), "reviewer"),
             (("lanes", "group", "stage", "gcand_x"), "staging"),
             (("lanes", "group", "publish", "gcand_x"), "coordinator"),
+            (("lanes", "group", "reconcile", "gpub_x"), "coordinator"),
+            (("lanes", "group", "resolve", "gpub_x", "--outcome", "applied", "--review", "review:x"), "coordinator"),
             (("lanes", "publish"), "coordinator"),
             (("lanes", "park", "resolve", "alpha", "--action", "discard", "--reason", "x"), "coordinator"),
             (("session", "mint", "other", "--roles", "worker", "--expires-in", "60"), "coordinator"),
@@ -492,7 +580,8 @@ class CooperativeTrialTests(LaneCliCase):
         for lane in ("alpha", "beta", "gamma"):
             self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
         status, error = self.refused("lanes", "ready", "b1", "beta", token=self.sessions["staging-s"])
-        self.assertEqual(error["code"], "not-ready")
+        # Held only by its prerequisite: a missing dependency, not a park.
+        self.assertEqual((error["code"], error["data"]["apiCode"]), ("not-ready", "missing_dependency"))
         # First-ready order: gamma becomes ready before alpha, and is staged first.
         self.ok("lanes", "ready", "b1", "gamma", token=self.sessions["staging-s"])
         self.ok("lanes", "ready", "b1", "alpha", token=self.sessions["staging-s"])
@@ -515,6 +604,8 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertEqual(target, candidate["commit"])
         status = self.ok("lanes", "status")
         self.assertEqual([(lane["lane"], lane["state"]) for lane in status["lanes"]], [("alpha", "integrated"), ("beta", "integrated"), ("gamma", "staged")])
+        self.assertEqual(self.lane(status, "gamma")["reasons"],
+                         [{"code": "target-moved-since-stage", "stage_target_head": pinned, "target_head": target}])
         self.assertEqual(status["groups"][0]["name"], group["name"])
         self.assertEqual(status["groups"][0]["candidate"]["stage"], "applied")
         self.assertTrue(status["dependencies"][0]["satisfied"])
@@ -523,6 +614,7 @@ class CooperativeTrialTests(LaneCliCase):
         self.assertEqual((refreshed["kind"], refreshed["target_head"]), ("clean", target))
         status = self.ok("lanes", "status")
         self.assertEqual((self.lane(status, "gamma")["state"], self.lane(status, "gamma")["stage"]["target_head"]), ("refreshed", target))
+        self.assertEqual(self.lane(status, "gamma")["reasons"], [])
         self.assertIsNone(status["batch"]["ended"])
         # Publication through the authority only.
         published = self.ok("lanes", "group", "publish", candidate["candidate_id"])

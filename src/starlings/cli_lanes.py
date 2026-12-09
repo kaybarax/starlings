@@ -1,4 +1,4 @@
-"""Public CLI adapter for managed lanes and session principals over the pre-1.1 lane client port.
+"""Public CLI adapter for managed lanes and session principals over the API 1.1 lane client port.
 
 ``starlings lanes ...`` and ``starlings session mint`` build one typed
 request per invocation and send it through ``service_lanes.LaneClient``,
@@ -41,16 +41,17 @@ def _prerequisite(value):
 
 def add_parsers(commands, parser_class):
     """Register ``lanes`` and ``session``; return the subparsers that take ``--state-dir``/``--directory``."""
-    session = commands.add_parser("session", help="mint cooperative session principals (pre-1.1 lane client port)").add_subparsers(
+    session = commands.add_parser("session", help="mint cooperative session principals (API 1.1 lane client port)").add_subparsers(
         dest="action", required=True, parser_class=parser_class)
     mint = session.add_parser("mint", help="mint a session principal with a subset of the caller's roles; the token is disclosed once")
     mint.add_argument("session_id", help="caller-chosen session ID; an identical retry returns the principal without a token")
     mint.add_argument("--roles", required=True, type=_list, help="comma-separated session roles (worker, reviewer, staging, policy_role, operator)")
     mint.add_argument("--expires-in", required=True, type=int, help="seconds until the session expires (at most 86400)")
     mint.add_argument("--harness", help="harness label recorded with the session; never an identity")
-    mint.add_argument("--token-file", type=Path, help="write the token to this new private file (mode 0600, never replaced) instead of printing it")
+    mint.add_argument("--token-file", type=Path, help="write the token to this new absolute path (mode 0600, never replaced) instead of printing it; "
+                      "its directory must be owned by you with mode 0700 (no group or other access)")
 
-    lanes = commands.add_parser("lanes", help="managed lanes, dependencies, atomic groups and their status (pre-1.1 lane client port)").add_subparsers(
+    lanes = commands.add_parser("lanes", help="managed lanes, dependencies, atomic groups and their status (API 1.1 lane client port)").add_subparsers(
         dest="action", required=True, parser_class=parser_class)
     status = lanes.add_parser("status", help="every managed lane with its state, first-ready order, dependencies and groups; read-only")
     status.add_argument("--batch", help="batch whose membership and first-ready order to show (default: the open batch)")
@@ -121,6 +122,13 @@ def add_parsers(commands, parser_class):
     group_stage.add_argument("candidate")
     group_publish = group.add_parser("publish", help="publish a staged candidate to the trusted upstream in one atomic push")
     group_publish.add_argument("candidate")
+    group_reconcile = group.add_parser("reconcile", help="decide an open or ambiguous group stage or publication from a read-back of the refs it moves (coordinator)")
+    group_reconcile.add_argument("publication", help="publication ID (the journal entry a stage or publish reported)")
+    group_resolve = group.add_parser("resolve", help="record an operator decision for an ambiguous group stage or publication (coordinator)")
+    group_resolve.add_argument("publication", help="publication ID")
+    group_resolve.add_argument("--outcome", required=True, choices=("applied", "not-applied"),
+                               help="applied only when a fresh read-back shows every moved ref at exactly its new value")
+    group_resolve.add_argument("--review", required=True, help="review reference for the decision, recorded with it")
     publish = lanes.add_parser("publish", help="publish every managed lane tip as its upstream lanes/<name> branch (mirror only)")
     park = lanes.add_parser("park", help="resolve a lane-diverged or external-movement park").add_subparsers(dest="park_action", required=True, parser_class=parser_class)
     park_resolve = park.add_parser("resolve", help="discard the outside movement or accept it as the lane tip (coordinator)")
@@ -132,7 +140,8 @@ def add_parsers(commands, parser_class):
         command.add_argument("--owner", help="lease owner label (default host:pid)")
         command.add_argument("--lease-seconds", type=int, default=600)
     sessioned = (create, batch_open, batch_join, batch_end, assign, handoff, review, assemble, ready, refresh, stage, submit, resolve,
-                 depend_add, depend_withdraw, group_create, group_build, group_review, group_stage, group_publish, publish, park_resolve)
+                 depend_add, depend_withdraw, group_create, group_build, group_review, group_stage, group_publish, group_reconcile, group_resolve,
+                 publish, park_resolve)
     for command in sessioned:
         command.add_argument("--session-file", type=Path, help=f"private file holding the session token to present (or {SESSION_ENV})")
     return (mint, status, explain, *sessioned)
@@ -187,6 +196,10 @@ def _request(args):
             return "lane.group.build", {"group": args.group}, False
         if name == "review":
             return "lane.group.review", {"candidateId": args.candidate, "verdict": args.verdict}, False
+        if name == "reconcile":
+            return "lane.group.reconcile", {"publicationId": args.publication}, False
+        if name == "resolve":
+            return "lane.group.resolve", {"publicationId": args.publication, "outcome": args.outcome, "review": args.review}, False
         return f"lane.group.{name}", {"candidateId": args.candidate, **lease}, False
     if action == "publish":
         return "lane.publish", lease, False
@@ -211,17 +224,22 @@ def _read_private(path):
     return raw.decode("ascii", "replace").strip()
 
 
-def session_token(args):
+def session_token(args, environment=None):
     """The presented session token, or None for the account context.
 
     A set but empty ``STARLINGS_SESSION_TOKEN`` or an empty session file is a
     refusal, never "no session": a token variable that expanded to nothing
-    must not run the command with every account role. The variable is
-    removed from this process's environment once read, so no child process
-    (Git, ssh, credential helpers) inherits it.
+    must not run the command with every account role. The variable is read
+    from ``environment`` (a copy of the process environment by default) and
+    the process environment is never changed, so an in-process caller of
+    ``main`` keeps its variables. No child process inherits the token: Git
+    and upstream commands, the signer and the GitHub adapter build their own
+    environments without it, the docker and colima probes pass
+    ``gitops.without_secrets()``, and a policy ``pass`` list never forwards
+    it to a check (``gitops.SECRET_ENVIRONMENT``).
     """
     path = getattr(args, "session_file", None)
-    env = os.environ.pop(SESSION_ENV, None)
+    env = dict(os.environ if environment is None else environment).pop(SESSION_ENV, None)
     if path is not None and env is not None:
         raise batches.invalid(f"present one session: --session-file or {SESSION_ENV}, not both")
     token = _read_private(path) if path is not None else env
@@ -284,13 +302,9 @@ def perform(args):
     from .cli_service_bootstrap import BootstrapError, local_lane_client
 
     method, arguments, read = _request(args)
-    # Read (and remove from the environment) before anything can spawn a child.
-    if read:
-        # Reads present no session; the token is still kept from any child.
-        os.environ.pop(SESSION_ENV, None)
-        token = None
-    else:
-        token = session_token(args)
+    # Read the token from a copy of the environment: the process environment
+    # is never changed, and every child environment drops the token.
+    token = None if read else session_token(args, dict(os.environ))
     token_path = getattr(args, "token_file", None) if method == "principal.session.mint" else None
     token_fd = _prepare_token_file(token_path) if token_path is not None else None
     try:

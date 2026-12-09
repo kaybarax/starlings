@@ -6,13 +6,21 @@ contract code and may attach narrowly bounded, already-safe structured context.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import json
 import math
 from types import MappingProxyType
 
 
-API_VERSION = "1.0"
+# The newest minor this package defines, the minors a caller may select, and
+# the minor a caller that selects none gets. The authority service's frozen
+# surface is the same in 1.0 and 1.1, so each response names the minor its
+# caller selected (``InProcessClient(api_version=...)``), never simply the
+# newest: a 1.0 caller receives "1.0" in errors and capabilities.
+API_VERSION = "1.1"
+SUPPORTED_API_VERSIONS = ("1.0", "1.1")
+DEFAULT_API_VERSION = "1.0"
 SCHEMA_ID = "urn:starlings:authority-api:1"
 MAX_RESOURCE_REF_LENGTH = 512
 MAX_DETAILS_BYTES = 4096
@@ -98,10 +106,13 @@ class ApiError:
     retryable: bool
     remediation: Remediation
     details: dict | None = None
+    api_version: str = DEFAULT_API_VERSION
 
     def __post_init__(self):
         if type(self.code) is not str or self.code not in _CATALOG:
             raise ValueError("unknown authority API error code")
+        if self.api_version not in SUPPORTED_API_VERSIONS:
+            raise ValueError("unsupported authority API version")
         message, action = _CATALOG[self.code]
         if type(self.message) is not str or self.message != message:
             raise ValueError("authority API error message must come from its stable catalog")
@@ -141,13 +152,21 @@ class ApiError:
                 raise ValueError("error details must be an object")
         return cls(code, message, False, Remediation(action, resource_ref), details)
 
+    def for_version(self, api_version):
+        """The same error as reported to a connection that selected ``api_version``."""
+        if api_version not in SUPPORTED_API_VERSIONS:
+            raise ValueError("unsupported authority API version")
+        clone = copy.copy(self)
+        object.__setattr__(clone, "api_version", api_version)
+        return clone
+
     def to_dict(self):
         value = {
             "code": self.code,
             "message": self.message,
             "retryable": self.retryable,
             "remediation": self.remediation.to_dict(),
-            "apiVersion": API_VERSION,
+            "apiVersion": self.api_version,
             "schemaId": SCHEMA_ID,
         }
         if self.details is not None:

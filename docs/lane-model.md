@@ -114,9 +114,10 @@ mode = "managed"
 - **API enum.** The frozen API 1.0 `Policy.authorityMode` enum lists
   `"managed-lane"` beside `"mirror"` and `"local-bare"`. `authorityMode`
   reports `authority.mode`; the `"managed-lane"` value is reserved and unused,
-  because lane mode is orthogonal to the authority mode. Lane mode will be
-  exposed through an additive field in a later API minor version. No method
-  returns a `Policy` resource yet.
+  because lane mode is orthogonal to the authority mode. API 1.1 keeps it
+  reserved: the managed-lane port reports and accepts no authority mode.
+  Lane mode may be exposed through an additive field in a later API minor
+  version. No method returns a `Policy` resource yet.
 
 `starlings.policy.lane_mode` reads the selector and returns
 `LaneMode(mode, schema, publication)`. The tests are in
@@ -660,11 +661,12 @@ state (`park-outdated` otherwise) and nothing else is written on a refusal.
 ### Public CLI and client port
 
 Every operation above is reachable through `starlings lanes ...` and
-`starlings session mint`, which call the pre-1.1 in-process lane client port
+`starlings session mint`, which call the in-process lane client port
 (`service_lanes.LaneClient`) the way other commands reach the authority
-service. The port is not part of authority API 1.0: its methods are not in
-the frozen `supportedMethods` and its shapes are provisional until the API
-1.1 minor version defines them. Roles, sessions and outputs are described in
+service. Authority API 1.1 defines and freezes that port as its own section
+of the contract (see "API 1.1: the managed-lane port" in
+[authority-api.md](authority-api.md)); its methods are not authority service
+methods. Roles, sessions and outputs are described in
 [cli-lanes.md](cli-lanes.md).
 
 ### Operation tables

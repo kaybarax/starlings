@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import audit, batches, gitops, promotion, release_windows, verifier
+from starlings import audit, batches, errors, gitops, promotion, release_windows, verifier
 from starlings.policy import preset, render
 from starlings.service import (
     AuthorityContext,
@@ -312,6 +312,18 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertEqual(abandoned.data["evidence"]["resolution"], "not-applied")
         self.assertFalse(abandoned.data["evidence"]["inputsFrozen"])
         self.assertIsNone(release_windows.active(self.context.store, authority, target))
+
+    def test_each_connection_receives_the_minor_it_selected(self):
+        service = self.client._service
+        for client, version in ((self.client, "1.0"), (InProcessClient(service, api_version="1.0"), "1.0"),
+                                (InProcessClient(service, api_version="1.1"), "1.1")):
+            with self.subTest(version=version):
+                self.assertEqual(client.call(Request("capabilities.get")).data["apiVersion"], version)
+                self.assertEqual(client.call(Request("assignment.create")).error.to_dict()["apiVersion"], version)
+                self.assertEqual(client.get_operation("op_missing").error.to_dict()["apiVersion"], version)
+        with self.assertRaises(ValueError):
+            InProcessClient(service, api_version="1.2")
+        self.assertEqual(errors.ApiError.create("unsupported").to_dict()["apiVersion"], "1.0")
 
     def test_immediate_errors_use_owned_versioned_messages_and_remediations(self):
         results = (

@@ -434,7 +434,7 @@ class AuthorityContractTests(unittest.TestCase):
         self.assertEqual(params["properties"]["minorRange"]["$ref"], "#/$defs/MinorRange")
         result = self.api["$defs"]["ApiResponse"]["properties"]["result"]
         self.assertEqual(set(result["required"]), {"apiVersion", "schemaId", "data"})
-        self.assertEqual(result["properties"]["apiVersion"]["const"], "1.0")
+        self.assertEqual(result["properties"]["apiVersion"]["enum"], ["1.0", "1.1"])
         self.assertEqual(result["properties"]["schemaId"]["const"], "urn:starlings:authority-api:1")
         handshake_result = self.api["$defs"]["HandshakeResult"]
         self.assertIn("serviceMode", handshake_result["required"])

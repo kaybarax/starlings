@@ -12,7 +12,7 @@ An accepted operation is conditionally claimed once before owner dispatch. A han
 
 ## Managed lanes
 
-`starlings lanes ...` (lanes, rolling batches, assignment, handoff, review, assembly, readiness, staging, refresh and resolutions, dependencies, atomic stage groups, publication, park resolution, `status` and `explain`) and `starlings session mint` drive the managed-lane model of [lane-model.md](lane-model.md) through the provisional pre-1.1 lane client port; they are not part of authority API 1.0. Roles, session presentation, outputs and examples are in [cli-lanes.md](cli-lanes.md). The 0.2 `batch`, `task`, `lane`, `stage` and `status` commands keep refusing a managed-lane policy.
+`starlings lanes ...` (lanes, rolling batches, assignment, handoff, review, assembly, readiness, staging, refresh and resolutions, dependencies, atomic stage groups, publication, park resolution, `status` and `explain`) and `starlings session mint` drive the managed-lane model of [lane-model.md](lane-model.md) through the lane client port of authority API 1.1, a separately versioned port beside the authority service (its methods are not in the authority service's `supportedMethods`). Roles, session presentation, outputs and examples are in [cli-lanes.md](cli-lanes.md). The 0.2 `batch`, `task`, `lane`, `stage` and `status` commands keep refusing a managed-lane policy.
 
 ## Local assembly
 

@@ -3,12 +3,16 @@
 `starlings lanes ...` and `starlings session mint` drive the managed-lane
 operations described in [lane-model.md](lane-model.md) through the public
 CLI. Each command builds one typed request and sends it through the
-**pre-1.1** in-process lane client port (`service_lanes.LaneClient`); the
-command adapter (`cli_lanes.py`) has no store access and makes no decision of
-its own. Status: provisional. These methods are not part of authority API
-1.0, are absent from its frozen `supportedMethods` and schemas, and their
-request, result and error shapes may change when the API 1.1 minor version
-defines them.
+in-process lane client port of **authority API 1.1**
+(`service_lanes.LaneClient`); the command adapter (`cli_lanes.py`) has no
+store access and makes no decision of its own. API 1.1 defines and freezes
+the port as its own section of the contract (`lanePort` in
+`authority-api-v1.json`, record `authority-api-v1.1-freeze.json`): each
+method's arguments, result and error shape, its protected-operation row and
+how its caller is presented. The lane methods are not authority service
+methods and are absent from its `supportedMethods`; the port's handshake
+reports them in its own `supportedMethods`. See "API 1.1: the managed-lane
+port" in [authority-api.md](authority-api.md).
 
 ## Startup, identity and roles
 
@@ -17,13 +21,21 @@ The commands use the same trusted startup as the other converted commands:
 the authority and the account roles (`cooperativeRoles`). The authority comes
 from that record, never from the request.
 
+The startup record must grant the account every role its commands and the
+sessions it mints need. Minting refuses roles the account does not hold, so
+for a worker and a reviewer session the account needs `worker` and
+`reviewer` besides `coordinator`, the policy role and `staging`; for example
+`"cooperativeRoles": ["coordinator", "policy_role", "staging", "worker",
+"reviewer"]`. A missing role refuses the mint (`blocked/policy_denied`).
+
 A worker, reviewer or stager acts as a **session principal**. A coordinator
 mints one with `starlings session mint`; its token is disclosed once. A
 command presents a token once, before its call, as the API handshake
 presents `sessionToken`:
 
 - `--session-file PATH`: a regular file you own with mode 0600 holding the
-  token; or
+  token, in a directory you own with mode 0700 (no group or other access);
+  or
 - the `STARLINGS_SESSION_TOKEN` environment variable.
 
 Never both, and never as a command-line argument. A set but empty
@@ -31,9 +43,11 @@ variable, or an empty session file, is refused (`invalid`); it never means
 "no session". A presented token the store does not accept (unknown,
 expired, revoked, another mode or generation) refuses the command as
 `conflict/expired_authority`; it never falls back to the account. The
-variable is removed from the command's environment as soon as it is read,
-and the Git and upstream child environments drop it as well, so no `git`,
-ssh or credential-helper child inherits the token. Without a token the command runs as the account
+command reads the variable from a copy of its environment and never changes
+the process environment, so an in-process caller keeps its own variable. No
+child process inherits it: the Git and upstream child environments drop it,
+the docker and colima probes run without it, and a policy `pass` list never
+forwards it to a check. Without a token the command runs as the account
 with its configured roles. `status` and `explain` are role-free reads and
 present no session.
 
@@ -55,6 +69,8 @@ leases, parks, review binding, reviewer independence, dependencies).
 | `lanes refresh` | `lane.refresh` | staging (`candidate.refresh`) |
 | `lanes resolution resolve` | `lane.resolution.resolve` | staging (`lane.resolve`) |
 | `lanes publish`, `lanes group publish` | `lane.publish`, `lane.group.publish` | coordinator (`authority.publish`) |
+| `lanes group reconcile` | `lane.group.reconcile` | coordinator (`recovery.reconcile`) |
+| `lanes group resolve` | `lane.group.resolve` | coordinator (`recovery.resolve`) |
 | `lanes park resolve --action discard` | `lane.park.resolve` | coordinator (`recovery.resolve`) |
 | `lanes park resolve --action accept` | `lane.park.resolve` | uid 0 (`history.accept_out_of_band`): the cooperative local state owner without a session; refused in enforced mode |
 | `lanes status`, `lanes explain` | `lane.status`, `lane.explain` | none (read-only) |
@@ -96,7 +112,14 @@ Output follows the CLI's `--json` envelope (`{"schema": 1, "ok", "status",
 add `caller` (`principal`, `session`) to their data. A refusal carries the
 owner's status, stable code and message; its `data` keeps the owner's data
 and adds `apiCode`, the API error code the refusal maps to (for example
-`policy_denied` for `self-review`).
+`policy_denied` for `self-review`). `apiCode` is always one of the frozen
+API error codes; clients branch on it. A lane that is not ready (`not-ready`)
+maps its holds to the closest code when they are all of one class:
+`stale_review` (a stale or withdrawn review), `stale_candidate` (a moved
+target or candidate, `refresh-required`), `missing_dependency` (unmet
+dependencies or prerequisites) or `parked_conflict` (an open park). Mixed or
+other holds, such as `nothing-to-stage` or `handoff-pending`, map to
+`invalid_request`.
 
 ## Commands
 
@@ -126,6 +149,8 @@ starlings lanes group build ledger-reports
 starlings lanes group review <candidate ID> --verdict pass --session-file /abs/reviewer.token
 starlings lanes group stage <candidate ID>
 starlings lanes group publish <candidate ID>
+starlings lanes group reconcile <publication ID>
+starlings lanes group resolve <publication ID> --outcome applied --review review:operator-check
 starlings lanes publish
 starlings lanes park resolve ledger --action discard --reason "stray manual update"
 starlings lanes status
@@ -142,6 +167,17 @@ session ID; a refused mint removes the empty file. `group stage` always verifies
 lane ref at its tip in the candidate in the same ref transaction, so the
 target moves only while each member lane still holds that tip, and the
 publication then pushes those lane branches.
+
+A group publication whose outcome cannot be proven (for example a verified
+lane branch moved upstream during the atomic push, or the read-back failed)
+is recorded `ambiguous` and refused as `pending/ambiguous_publication` with
+its publication ID. The coordinator settles it with `lanes group reconcile`,
+which classifies it from the refs that would move (a verified lane branch
+that moved is reported in the outcome and parked by the next lane
+verification, not counted against the target), or with `lanes group resolve
+--outcome applied|not-applied --review REF`, which records a reviewed
+operator outcome once. Publishing again then returns the settled
+publication.
 
 ## Status and explain
 
@@ -166,7 +202,10 @@ plain-language `summary`.
 
 Both only read. A lane ref that differs from the recorded tip is reported
 (`ref_matches: false`, reason `lane-diverged`) but not parked; the next lane
-write parks it.
+write parks it. A staged or refreshed lane whose stage was made against an
+older integration target head keeps its state and adds the note
+`target-moved-since-stage` (with the stage's and the current target head);
+`lanes refresh` takes the moved target in.
 
 ## Not yet covered
 

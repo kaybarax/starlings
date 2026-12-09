@@ -455,7 +455,8 @@ def colima_probe():
     binary = shutil.which("colima")
     if binary is None:
         raise ValueError("colima not found")
-    result = subprocess.run([binary, "status"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False)
+    result = subprocess.run([binary, "status"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False,
+                            env=gitops.without_secrets())
     if result.returncode:
         raise ValueError("colima is not running")
     return "running"

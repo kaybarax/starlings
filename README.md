@@ -185,7 +185,7 @@ starlings authority protect --authority <authority-path>   # optional: refuse di
 starlings doctor --authority <authority-path>
 ```
 
-The startup record is required, as described in [docs/local-service-bootstrap.md](docs/local-service-bootstrap.md); `signer init` must run before `policy trust` because it creates the state store. `<policy-sha>` is the full commit ID on the authority that contains the reviewed `starlings.toml`, and `<review-ref>` is any reference to the review that approved it, such as a pull request URL.
+The startup record is required, as described in [docs/local-service-bootstrap.md](docs/local-service-bootstrap.md); `signer init` must run before `policy trust` because it creates the state store. For managed lanes, also grant `worker` and `reviewer` in `cooperativeRoles`, because the sessions the account mints can hold only roles it holds (see [docs/cli-lanes.md](docs/cli-lanes.md)). `<policy-sha>` is the full commit ID on the authority that contains the reviewed `starlings.toml`, and `<review-ref>` is any reference to the review that approved it, such as a pull request URL.
 
 ### 3. Run a batch
 
@@ -297,7 +297,7 @@ Workers can come from one harness or several. Tell your agents in your project's
 | --- | --- | --- |
 | Setup and policy | `init`, `policy show`, `policy validate`, `policy trust`, `signer init`, `examples init`, `demo`, `authority protect`, `doctor` | Create project files, register the policy, manage the signer, run the demo, protect the authority and check the setup. |
 | Batch, tasks and lanes | `batch prepare`, `task assign`, `task handoff`, `lane assemble`, `lane resolve`, `lane freeze`, `stage`, `status` | Move work from task worktrees into lanes and onto staging. |
-| Managed lanes (provisional) | `lanes ...`, `session mint` | Durable lanes with rolling batches, first-ready staging, refresh, dependencies and atomic stage groups, with `lanes status` and `lanes explain`. Pre-1.1 and not part of API 1.0; a single-lane stage does not yet land through `promote`. See [docs/cli-lanes.md](docs/cli-lanes.md). |
+| Managed lanes | `lanes ...`, `session mint` | Durable lanes with rolling batches, first-ready staging, refresh, dependencies and atomic stage groups, with `lanes status` and `lanes explain`. Served by the managed-lane port of API 1.1; a single-lane stage does not yet land through `promote`. Minting worker and reviewer sessions needs `worker` and `reviewer` in the startup record's `cooperativeRoles` as well. See [docs/cli-lanes.md](docs/cli-lanes.md). |
 | Verification | `plan`, `run`, `cancel`, `check` | Plan a gate, run its checks and validate the receipt. |
 | Landing and recovery | `approve`, `revoke`, `promote`, `recover` | Record approvals, land a verified candidate and reconcile after an interruption. |
 | Diagnostics | `diagnose` | Find the task or lane responsible for a failed release gate. Results never authorize a promotion. |
