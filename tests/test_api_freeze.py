@@ -10,6 +10,7 @@ holds a small JSON Schema validator for the keywords this contract uses.
 
 import importlib.resources
 import json
+import re
 from pathlib import Path
 import unittest
 
@@ -242,6 +243,151 @@ class ApiFreezeRecordTests(unittest.TestCase):
         self.assertNotIn("API v1 is not frozen", text)
         versioning = " ".join((DOCS / "versioning.md").read_text(encoding="utf-8").split())
         self.assertIn(f"`{self.record_path.name}`", versioning)
+
+
+def next_minor(api):
+    """A copy of ``api`` whose every apiVersion property also accepts the next minor."""
+    api = json.loads(json.dumps(api))
+    major, minor = freeze.version_key(freeze.schema_api_version(api))
+    following = f"{major}.{minor + 1}"
+
+    def widen(value):
+        if isinstance(value, dict):
+            properties = value.get("properties")
+            if isinstance(properties, dict) and "apiVersion" in properties:
+                schema = properties["apiVersion"]
+                values = [schema["const"]] if "const" in schema else list(schema["enum"])
+                properties["apiVersion"] = {"enum": values + [following]}
+            for item in value.values():
+                widen(item)
+        elif isinstance(value, list):
+            for item in value:
+                widen(item)
+
+    widen(api)
+    return api
+
+
+class MonotonicityTests(unittest.TestCase):
+    """The shape-monotonicity checker passes only contracts that widen the 1.0 freeze, for each kind of narrowing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.previous = freeze.load_json(freeze.record_path("1.0"))
+        cls.earlier = freeze.load_json(freeze.snapshot_path("1.0"))
+        cls.api = next_minor(freeze.load_json(freeze.SCHEMA_DIR / freeze.API_SCHEMA))
+        cls.table = freeze.load_json(freeze.SCHEMA_DIR / freeze.AUTHORITY_TABLE)
+        cls.supported = set(AuthorityService.supported_methods.fget(None))
+        cls.catalog = {code: action for code, (_, action) in errors.CATALOG.items()}
+
+    def violations(self, api=None, table=None, supported=None, catalog=None):
+        return freeze.widening_violations(self.previous, self.earlier, api or self.api, table or self.table,
+                                          self.supported if supported is None else supported,
+                                          self.catalog if catalog is None else catalog)
+
+    def changed(self, edit, *, table=False):
+        value = json.loads(json.dumps(self.table if table else self.api))
+        edit(value)
+        return self.violations(table=value) if table else self.violations(api=value)
+
+    def assertRejected(self, violations, fragment):
+        self.assertTrue(any(fragment in item for item in violations), (fragment, violations))
+
+    def test_the_snapshot_is_exactly_what_the_1_0_record_froze(self):
+        self.assertEqual(freeze.snapshot_mismatches(self.earlier, self.previous), [])
+        self.assertEqual(self.earlier["apiVersion"], "1.0")
+        frozen_rows = {name[len("row:"):] for name in self.previous["digests"]["items"] if name.startswith("row:")}
+        self.assertLessEqual(frozen_rows, {row["method"] for row in self.earlier["table"]["operations"]})
+
+    def test_an_unchanged_contract_at_the_next_minor_only_widens(self):
+        self.assertEqual(self.violations(), [])
+
+    def test_the_version_must_move_forward_within_the_major(self):
+        for pinned in ("1.0", "2.1"):
+            with self.subTest(version=pinned):
+                api = json.loads(re.sub(r'"apiVersion": \{"(const|enum)": [^}]*\}', f'"apiVersion": {{"const": "{pinned}"}}',
+                                        json.dumps(self.api)))
+                self.assertEqual(freeze.schema_api_version(api), pinned)
+                self.assertRejected(self.violations(api=api), "is not a later minor of 1.0")
+
+    def test_a_removed_method_or_binding_is_rejected(self):
+        self.assertRejected(self.changed(lambda api: api.__setitem__("oneOf", [
+            variant for variant in api["oneOf"] if variant["properties"]["method"]["const"] != "plan.get"])),
+            "method plan.get: request removed")
+        self.assertRejected(self.changed(lambda api: api.__setitem__("readOnlyMethods", [
+            entry for entry in api["readOnlyMethods"] if entry["method"] != "plan.get"])), "read binding removed")
+        self.assertRejected(self.changed(lambda api: api.__setitem__("mutationResults", [
+            entry for entry in api["mutationResults"] if entry["method"] != "policy.trust"])), "mutation result binding removed")
+        self.assertRejected(self.violations(supported=self.supported - {"run.get"}), "no longer advertised")
+
+    def test_a_changed_binding_is_rejected(self):
+        def rebind(api):
+            next(entry for entry in api["mutationResults"] if entry["method"] == "policy.trust")["resultSchema"] = "Operation"
+        self.assertRejected(self.changed(rebind), "result:policy.trust: changed")
+
+    def test_a_removed_error_code_or_changed_remediation_is_rejected(self):
+        catalog = dict(self.catalog)
+        del catalog["unsupported"]
+        self.assertRejected(self.violations(catalog=catalog), "error code unsupported: removed")
+        self.assertRejected(self.violations(catalog={**self.catalog, "unsupported": "try_again"}), "remediation changed")
+        self.assertRejected(self.changed(lambda api: api["$defs"]["ApiError"]["properties"]["code"]["enum"].remove("unsupported")),
+                            "values removed")
+
+    def test_a_removed_enum_value_is_rejected(self):
+        self.assertRejected(self.changed(lambda api: api["$defs"]["Capabilities"]["properties"]["serviceMode"]["enum"].remove("enforced")),
+                            "def:Capabilities.properties.serviceMode: values removed")
+
+    def test_a_request_field_made_required_is_rejected(self):
+        self.assertRejected(self.changed(lambda api: api["$defs"]["HandshakeParams"]["required"].append("sessionToken")),
+                            "request fields made required: ['sessionToken']")
+
+    def test_a_removed_or_no_longer_guaranteed_result_field_is_rejected(self):
+        self.assertRejected(self.changed(lambda api: api["$defs"]["Capabilities"]["properties"].pop("deferredFeatures")),
+                            "property 'deferredFeatures' removed")
+        self.assertRejected(self.changed(lambda api: api["$defs"]["Capabilities"]["required"].remove("modeSource")),
+                            "result fields no longer guaranteed: ['modeSource']")
+
+    def test_a_narrowed_shape_is_rejected(self):
+        cases = (
+            (lambda api: api["$defs"]["ApiError"]["properties"]["message"].__setitem__("maxLength", 256), "upper bound tightened"),
+            (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("minLength", 64), "lower bound tightened"),
+            (lambda api: api["$defs"]["Capabilities"]["properties"]["modeConfigurationDigest"].__setitem__("type", "string"), "types narrowed"),
+            (lambda api: api["$defs"]["ApprovalResult"].__setitem__("additionalProperties", False), "an open object was closed"),
+            (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("pattern", "^[a-z]+$"), "pattern changed"),
+            (lambda api: api["$defs"]["Capabilities"]["properties"]["capabilityIds"].__setitem__("$ref", "#/$defs/MethodId"), "reference changed"),
+        )
+        for edit, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assertRejected(self.changed(edit), fragment)
+
+    def test_a_changed_or_removed_row_or_table_section_is_rejected(self):
+        def change_row(table):
+            next(row for row in table["operations"] if row["method"] == "release.execute")["authority"] = "worker"
+
+        def change_declared_row(table):
+            next(row for row in table["operations"] if row["method"] == "principal.session.mint")["authority"] = "worker"
+
+        cases = (
+            (change_row, "row release.execute: changed"),
+            (change_declared_row, "row principal.session.mint: changed"),
+            (lambda table: table.__setitem__("operations", [row for row in table["operations"] if row["method"] != "task.handoff"]), "row task.handoff: removed"),
+            (lambda table: table["operations"].append({"method": "lane.invented", "authority": "worker"}), "added for a method the schema does not declare"),
+            (lambda table: table.__setitem__("defaultPolicy", "uid-0"), "table defaultPolicy: changed"),
+            (lambda table: table.__setitem__("laneRules", {}), "table laneRules: changed, added or removed"),
+        )
+        for edit, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assertRejected(self.changed(edit, table=True), fragment)
+
+    def test_widening_changes_pass(self):
+        def widen(api):
+            api["$defs"]["HandshakeParams"]["properties"]["note"] = {"type": "string"}
+            api["$defs"]["Capabilities"]["properties"]["serviceMode"]["enum"].append("hosted")
+            api["$defs"]["Capabilities"]["properties"]["laneInfo"] = {"type": "string"}
+            api["$defs"]["ApiError"]["properties"]["message"]["maxLength"] = 1024
+            api["$defs"]["HandshakeParams"]["properties"]["sessionToken"]["minLength"] = 16
+            api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]["anyOf"].append({"$ref": "#/$defs/Lane"})
+        self.assertEqual(self.changed(widen), [])
 
 
 class ValidatorTests(unittest.TestCase):

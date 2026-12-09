@@ -98,23 +98,28 @@ def _version_schemas(value, found):
 
 
 def schema_api_version(api):
-    """Return the one API version every ``apiVersion`` property accepts, at its highest minor.
+    """Return the current API version: the highest minor every ``apiVersion`` property accepts.
 
     Each ``apiVersion`` property is a ``const`` or an ``enum`` of ``major.minor``
-    strings. All of them must accept the same versions; the current version is
-    the highest one.
+    strings of one major. Every property must accept the same newest version,
+    and each accepts every minor from the one that introduced its shape up to
+    that newest version (a shape first defined in ``1.1`` accepts ``1.1`` and
+    later, never ``1.0``). The current version is the common newest one.
     """
-    accepted = set()
+    newest = None
     for schema in _version_schemas(api, []):
         values = {schema["const"]} if "const" in schema else set(schema["enum"])
-        if any(type(value) is not str or not re.fullmatch(r"\d+\.\d+", value) for value in values):
+        if not values or any(type(value) is not str or not re.fullmatch(r"\d+\.\d+", value) for value in values):
             raise ValueError(f"malformed apiVersion schema {schema!r}")
-        if accepted and values != accepted:
+        keys = sorted(version_key(value) for value in values)
+        if len({major for major, _ in keys}) != 1 or [minor for _, minor in keys] != list(range(keys[0][1], keys[-1][1] + 1)):
+            raise ValueError(f"apiVersion schema {schema!r} must accept consecutive minors of one major")
+        if newest is not None and keys[-1] != newest:
             raise ValueError("apiVersion properties disagree")
-        accepted = values
-    if not accepted:
+        newest = keys[-1]
+    if newest is None:
         raise ValueError("schema declares no apiVersion")
-    return max(accepted, key=version_key)
+    return f"{newest[0]}.{newest[1]}"
 
 
 def normalize_versions(value):
@@ -156,6 +161,26 @@ def lifecycle_bindings(api):
 def response_union(api):
     data = api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]
     return [member["$ref"][len("#/$defs/"):] for member in data["anyOf"]]
+
+
+def lane_port(api):
+    """The ``lanePort`` section (API 1.1 and later), or None."""
+    return api.get("lanePort")
+
+
+def port_entries(port):
+    return {entry["method"]: entry for entry in port["methods"]}
+
+
+def port_seeds(port, polarity):
+    """The ``$defs`` names the lane port section names for requests (INPUT) or results (OUTPUT)."""
+    if polarity == INPUT:
+        names = [port["requestSchema"], port["handshake"]["paramsSchema"]]
+        names += [entry["paramsSchema"] for entry in port["methods"]]
+    else:
+        names = [port["responseSchema"], port["errorResponseSchema"], port["errorSchema"], port["handshake"]["resultSchema"]]
+        names += [entry["resultSchema"] for entry in port["methods"]]
+    return set(names)
 
 
 def result_schema(api, method):
@@ -297,6 +322,309 @@ def record_paths(schema_dir=SCHEMA_DIR):
 
 def record_path(version, schema_dir=SCHEMA_DIR):
     return Path(schema_dir) / f"authority-api-v{version}-freeze.json"
+
+
+# Snapshots of frozen versions. A later schema file replaces the earlier one in
+# place (same file, same ``$id``), so the monotonicity check compares it with a
+# snapshot of every item the earlier record froze, plus the whole earlier
+# protected-operation table. Each snapshot item is verified against the item
+# digest its record pins, so the snapshot cannot drift from what was frozen.
+
+SNAPSHOT_DIR = ROOT / "tests" / "api_snapshots"
+
+
+def snapshot_path(version, snapshot_dir=SNAPSHOT_DIR):
+    return Path(snapshot_dir) / f"authority-api-v{version}-frozen.json"
+
+
+def snapshot(api, table, record):
+    """The frozen items of ``record`` as ``api`` and ``table`` hold them, and the whole table."""
+    return {"apiVersion": record["apiVersion"], "items": frozen_items(api, table, record), "table": table}
+
+
+def render_snapshot(value):
+    """Deterministic text: one item per line, so a reviewer can read a diff of it."""
+    lines = ["{", f'"apiVersion": {json.dumps(value["apiVersion"])},', '"items": {']
+    names = sorted(value["items"])
+    for index, name in enumerate(names):
+        comma = "," if index < len(names) - 1 else ""
+        lines.append(f"{json.dumps(name)}: {json.dumps(value['items'][name], sort_keys=True, ensure_ascii=True)}{comma}")
+    lines += ["},", f'"table": {json.dumps(value["table"], sort_keys=True, ensure_ascii=True)}', "}"]
+    return "\n".join(lines) + "\n"
+
+
+def snapshot_mismatches(value, record):
+    """Item names whose snapshot value does not hash to the digest the record pins."""
+    items, pinned = value["items"], record["digests"]["items"]
+    names = set(items) | set(pinned)
+    return sorted(name for name in names if name not in items or name not in pinned
+                  or canonical_digest(normalize_versions(items[name])) != pinned[name])
+
+
+# Shape monotonicity. A minor may only widen: every earlier frozen method,
+# binding, error code and table rule stays, and every earlier frozen shape
+# accepts at least what it accepted (a request shape) and promises at least
+# what it promised (a result shape). The check is structural over the JSON
+# Schema keywords this contract uses; any other keyword must stay identical.
+
+INPUT, OUTPUT, BOTH = "request", "result", "request and result"
+INPUT_ENVELOPES = ("HandshakeRequest", "HandshakeParams")
+OUTPUT_ENVELOPES = ("ApiResponse", "ApiErrorResponse", "HandshakeResult", "HandshakeErrorResponse", "HandshakeError")
+_MISSING = object()
+_LOWER_BOUNDS = ("minLength", "minItems", "minimum", "minProperties")
+_UPPER_BOUNDS = ("maxLength", "maxItems", "maximum", "maxProperties")
+# Item kinds whose value must stay identical within a major: a binding names
+# what a method means, and the protected-operation table is authority.
+_IDENTICAL_PREFIXES = ("api:", "readOnly:", "result:", "lanePort:", "row:", "table:")
+
+
+def polarities(api, mutations, reads, lane_methods=()):
+    """Map each ``$defs`` name reached by the given methods to INPUT, OUTPUT or BOTH."""
+    variants, read_entries, mutation_entries = request_variants(api), read_bindings(api), mutation_bindings(api)
+    inputs, outputs = set(INPUT_ENVELOPES), set(OUTPUT_ENVELOPES)
+    for method in ("handshake", *mutations, *reads):
+        if method in variants:
+            references(variants[method], inputs)
+    for method in reads:
+        entry = read_entries.get(method, {})
+        inputs.update([entry["paramsSchema"]] if "paramsSchema" in entry else [])
+        outputs.update([entry["responseSchema"]] if "responseSchema" in entry else [])
+    for method in mutations:
+        if method in mutation_entries:
+            outputs.add(mutation_entries[method]["resultSchema"])
+    outputs.update(lifecycle_bindings(api).values())
+    if lane_methods:
+        port = lane_port(api)
+        inputs.update(port_seeds(port, INPUT))
+        outputs.update(port_seeds(port, OUTPUT))
+    defs = api["$defs"]
+    inputs = closure(api, {name for name in inputs if name in defs})
+    outputs = closure(api, {name for name in outputs if name in defs})
+    return {name: BOTH if name in inputs and name in outputs else INPUT if name in inputs else OUTPUT
+            for name in inputs | outputs}
+
+
+def _accepted_values(schema):
+    if "const" in schema:
+        return [schema["const"]]
+    if "enum" in schema:
+        return list(schema["enum"])
+    return None
+
+
+def _types(value):
+    return set(value) if type(value) is list else {value}
+
+
+def schema_violations(old, new, path, polarity):
+    """Every way ``new`` narrows ``old`` for a shape of the given polarity.
+
+    A request shape (INPUT) narrows when it accepts less: a newly required
+    field, a removed property, a closed object, a removed type or value, or a
+    tighter bound. A result shape (OUTPUT) narrows when it promises less: a
+    removed property or a field no longer required. A shape used both ways
+    must keep its required list exactly. Annotations never matter.
+    """
+    if old == new:
+        return []
+    if new is True or new == {}:
+        return []
+    if old is False:
+        return []
+    if old is True or old == {} or new is False:
+        return [f"{path}: an unconstrained schema became constrained"]
+    violations = []
+    keys = (set(old) | set(new)) - _ANNOTATIONS
+    if keys & {"const", "enum"}:
+        before, after = _accepted_values(old), _accepted_values(new)
+        if after is not None:
+            lost = [value for value in (before or [None]) if before is None or not any(_equal(value, item) for item in after)]
+            if before is None:
+                violations.append(f"{path}: values are now limited to {after!r}")
+            elif lost:
+                violations.append(f"{path}: values removed: {lost!r}")
+    for key in sorted(keys - {"const", "enum"}):
+        before, after = old.get(key, _MISSING), new.get(key, _MISSING)
+        if before == after:
+            continue
+        where = f"{path}.{key}"
+        if key == "$ref":
+            violations.append(f"{where}: reference changed from {before!r} to {after!r}")
+        elif key == "type":
+            if after is not _MISSING and (before is _MISSING or _types(before) - _types(after)):
+                violations.append(f"{where}: types narrowed from {before!r} to {after!r}")
+        elif key in _LOWER_BOUNDS:
+            if after is not _MISSING and (before is _MISSING or after > before):
+                violations.append(f"{where}: lower bound tightened from {None if before is _MISSING else before!r} to {after!r}")
+        elif key in _UPPER_BOUNDS:
+            if after is not _MISSING and (before is _MISSING or after < before):
+                violations.append(f"{where}: upper bound tightened from {None if before is _MISSING else before!r} to {after!r}")
+        elif key == "pattern":
+            if after is not _MISSING:
+                violations.append(f"{where}: pattern changed from {None if before is _MISSING else before!r} to {after!r}")
+        elif key == "uniqueItems":
+            if after is True:
+                violations.append(f"{where}: items must now be unique")
+        elif key == "required":
+            was = set([] if before is _MISSING else before)
+            now = set([] if after is _MISSING else after)
+            if polarity in (INPUT, BOTH) and now - was:
+                violations.append(f"{where}: request fields made required: {sorted(now - was)}")
+            if polarity in (OUTPUT, BOTH) and was - now:
+                violations.append(f"{where}: result fields no longer guaranteed: {sorted(was - now)}")
+        elif key == "properties":
+            was = {} if before is _MISSING else before
+            now = {} if after is _MISSING else after
+            for name in sorted(was):
+                if name not in now:
+                    violations.append(f"{where}: property {name!r} removed")
+                else:
+                    violations += schema_violations(was[name], now[name], f"{where}.{name}", polarity)
+        elif key == "additionalProperties":
+            was = True if before is _MISSING else before
+            now = True if after is _MISSING else after
+            if now is False and was is not False:
+                violations.append(f"{where}: an open object was closed")
+            elif was is not False:
+                violations += schema_violations(was, now, where, polarity)
+        elif key in ("items", "propertyNames"):
+            if after is not _MISSING:
+                violations += schema_violations(True if before is _MISSING else before, after, where, polarity)
+        elif key in ("oneOf", "anyOf"):
+            if after is not _MISSING:
+                if before is _MISSING or len(after) < len(before):
+                    violations.append(f"{where}: union members removed or a union added")
+                else:
+                    for index, member in enumerate(before):
+                        violations += schema_violations(member, after[index], f"{where}[{index}]", polarity)
+        elif key == "allOf":
+            if after is not _MISSING:
+                if before is _MISSING or len(after) != len(before):
+                    violations.append(f"{where}: conjunction members changed")
+                else:
+                    for index, member in enumerate(before):
+                        violations += schema_violations(member, after[index], f"{where}[{index}]", polarity)
+        else:
+            violations.append(f"{where}: {key} changed; only the widening keywords may change in a minor")
+    return violations
+
+
+def _item_values(api, table, record):
+    """The values ``api`` and ``table`` now hold for every item ``record`` froze (missing items omitted)."""
+    values = {}
+    variants, reads, mutations = request_variants(api), read_bindings(api), mutation_bindings(api)
+    rows = {row["method"]: row for row in table["operations"]}
+    port = lane_port(api)
+    for name in record["digests"]["items"]:
+        kind, _, key = name.partition(":")
+        source = {
+            "api": {"$id": api.get("$id"), "operationResults": api.get("operationResults")},
+            "request": variants, "readOnly": reads, "result": mutations, "row": rows,
+            "def": api["$defs"], "lanePort": port_entries(port) if port else {},
+            "table": {**{section: table[section] for section in table if section != "operations"}, "$id": table.get("$id")},
+        }.get(kind, {})
+        if key in source and source[key] is not None:
+            values[name] = source[key]
+    return values
+
+
+def widening_violations(previous, earlier, api, table, supported_methods, error_catalog, lane_methods=()):
+    """Every way the current contract narrows the ``previous`` record's frozen surface; empty when it only widens.
+
+    ``earlier`` is the verified snapshot of ``previous``. Checked: no frozen
+    method, binding, error code or remediation removed; no protected-operation
+    row or table section changed or removed, and a new row only for a method
+    the earlier table did not have; every frozen shape only widens for its
+    polarity; and the version moves forward within the major.
+    """
+    violations = []
+    version = schema_api_version(api)
+    if version.split(".")[0] != previous["apiVersion"].split(".")[0] or version_key(version) <= version_key(previous["apiVersion"]):
+        violations.append(f"apiVersion {version} is not a later minor of {previous['apiVersion']}")
+    frozen = previous["frozen"]
+    variants, reads, mutations = request_variants(api), read_bindings(api), mutation_bindings(api)
+    supported = set(supported_methods)
+    for method in frozen["mutations"] + frozen["reads"]:
+        if method not in variants:
+            violations.append(f"method {method}: request removed")
+        if method not in supported:
+            violations.append(f"method {method}: no longer advertised in supportedMethods")
+    violations += [f"method {method}: read binding removed" for method in frozen["reads"] if method not in reads]
+    violations += [f"method {method}: mutation result binding removed" for method in frozen["mutations"] if method not in mutations]
+    previous_ports = set(frozen.get("lanePortMethods", ()))
+    violations += [f"lane port method {method}: removed" for method in sorted(previous_ports - set(lane_methods))]
+    for code, action in frozen["errorCatalog"].items():
+        if code not in error_catalog:
+            violations.append(f"error code {code}: removed")
+        elif error_catalog[code] != action:
+            violations.append(f"error code {code}: remediation changed from {action!r} to {error_catalog[code]!r}")
+    # The protected-operation table: authority changes only in a new major.
+    before_table = earlier["table"]
+    before_rows = {row["method"]: row for row in before_table["operations"]}
+    after_rows = {row["method"]: row for row in table["operations"]}
+    for method, row in before_rows.items():
+        if method not in after_rows:
+            violations.append(f"row {method}: removed")
+        elif after_rows[method] != row:
+            violations.append(f"row {method}: changed; authority rows change only in a new major")
+    for section in sorted((set(before_table) | set(table)) - {"operations"}):
+        if before_table.get(section, _MISSING) != table.get(section, _MISSING):
+            violations.append(f"table {section}: changed, added or removed; table sections change only in a new major")
+    for method in sorted(set(after_rows) - set(before_rows)):
+        if method not in variants:
+            violations.append(f"row {method}: added for a method the schema does not declare")
+    # Frozen items.
+    now = _item_values(api, table, previous)
+    shapes = polarities(api, frozen["mutations"], frozen["reads"], lane_methods if previous_ports else ())
+    for name, before in sorted(earlier["items"].items()):
+        if name not in now:
+            violations.append(f"{name}: removed")
+            continue
+        after = now[name]
+        old, new = normalize_versions(before), normalize_versions(after)
+        if name.startswith(_IDENTICAL_PREFIXES):
+            if old != new:
+                violations.append(f"{name}: changed; a binding, row or table rule is identical within a major")
+        elif name.startswith("request:"):
+            violations += schema_violations(old, new, name, INPUT)
+        elif name.startswith("def:"):
+            violations += schema_violations(old, new, name, shapes.get(name[len("def:"):], BOTH))
+        elif old != new:
+            violations.append(f"{name}: changed")
+    return violations
+
+
+def open_objects(api, names):
+    """Paths of every object schema inside the named ``$defs`` that accepts properties it does not list.
+
+    An open object (``additionalProperties`` absent or true) is owner detail
+    outside the contract; the monotonicity check forbids closing one in a
+    minor, and each must be reviewed. A typed map (``additionalProperties``
+    is a schema) is not open.
+    """
+    found = []
+
+    def walk(schema, path):
+        if type(schema) is not dict:
+            return
+        kinds = _types(schema.get("type", []))
+        if ("object" in kinds or "properties" in schema) and schema.get("additionalProperties", True) is True:
+            found.append(path)
+        for key, value in schema.items():
+            if key == "properties":
+                for name, member in value.items():
+                    walk(member, f"{path}.{name}")
+            elif key == "items":
+                walk(value, f"{path}[]")
+            elif key in ("additionalProperties", "propertyNames", "not"):
+                walk(value, f"{path}.{key}")
+            elif key in ("oneOf", "anyOf", "allOf"):
+                for index, member in enumerate(value):
+                    walk(member, f"{path}.{key}[{index}]")
+
+    for name in sorted(names):
+        walk(api["$defs"][name], name)
+    return found
 
 
 # A deliberately small JSON Schema 2020-12 validator for the keywords this
