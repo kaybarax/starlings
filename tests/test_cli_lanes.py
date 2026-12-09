@@ -113,6 +113,20 @@ class PortTests(LaneCliCase):
     def test_lane_methods_stay_outside_the_frozen_api(self):
         self.assertTrue(set(service_lanes.METHODS).isdisjoint(service.AuthorityService.supported_methods.fget(None)))
         self.assertEqual(service_lanes.PORT_VERSION, "pre-1.1")
+        # The authority service itself refuses them and never advertises them.
+        from starlings.service import AuthorityContext, InProcessClient, ModeConfiguration
+
+        mode = ModeConfiguration("cooperative", "gen-1", "sha256:" + "a" * 64, "trusted_startup_configuration")
+        with self.fixture.context() as ctx:
+            authority_service = service.AuthorityService(ctx, AuthorityContext(mode, principal_id="p", roles=frozenset(ACCOUNT_ROLES)), self.fixture.authority)
+            client = InProcessClient(authority_service)
+            for method in ("lane.status", "lane.task.handoff", "principal.session.mint"):
+                with self.subTest(method=method):
+                    response = client.call(Request(method, {}))
+                    self.assertFalse(response.ok)
+                    self.assertEqual(response.error.code, "unsupported")
+            advertised = authority_service.capabilities()["supportedMethods"]
+        self.assertFalse([name for name in advertised if name.startswith(("lane.", "principal.session."))])
 
     def test_handoff_and_resolution_need_a_presented_worker_session(self):
         self.open("alpha")
@@ -243,14 +257,19 @@ class PortTests(LaneCliCase):
             (("lanes", "park", "resolve", "alpha", "--action", "discard", "--reason", "x"), "coordinator"),
             (("session", "mint", "other", "--roles", "worker", "--expires-in", "60"), "coordinator"),
         ]
+        def denials():
+            with self.fixture.context() as ctx:
+                return ctx.store.connection.execute(
+                    "SELECT json_extract(record, '$.method') FROM audit_events WHERE event = 'outcome' "
+                    "AND json_extract(record, '$.outcome') = 'denied:policy_denied' ORDER BY rowid").fetchall()
+
         for argv, role in cases:
             with self.subTest(argv=argv):
+                before = len(denials())
                 status, error = self.refused(*argv, token=token)
                 self.assertEqual((status, error["code"], error["data"]["requiredRole"]), ("blocked", "policy_denied", role))
-        with self.fixture.context() as ctx:
-            denied = ctx.store.connection.execute(
-                "SELECT count(*) FROM audit_events WHERE event = 'outcome' AND json_extract(record, '$.outcome') = 'denied:policy_denied'").fetchone()[0]
-        self.assertGreaterEqual(denied, len(cases) - 1)
+                # Exactly one audited denial per refused call.
+                self.assertEqual(len(denials()), before + 1)
 
     def test_the_port_refuses_identity_fields_and_unknown_methods(self):
         with self.fixture.context() as ctx:
