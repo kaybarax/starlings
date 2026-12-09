@@ -101,16 +101,29 @@ mode = "managed"
 - **Fail closed.** Unknown fields, other `[lanes]` schema versions, other
   modes and `[lanes]` under policy schema 1 are policy errors. Nothing infers
   the mode from branch names, remote layout or the presence of a harness.
-- **Not yet operational.** Until managed-lane operations ship, `batch
-  prepare` refuses a managed-lane policy with status `blocked` (exit status
-  5, the same as the other unsupported-topology refusals) and code
-  `unsupported` and writes nothing, so the opted-in mode is never silently
-  replaced by batch lanes. A batch prepared earlier under batch lanes stops
-  the same way once its authority trusts a managed-lane policy: `task
-  assign`, `task handoff`, `batch assemble`, `lane resolve`, `freeze`,
-  `stage` and `plan` refuse it as `unsupported` and write nothing, and
-  its existing plans and receipts are stale because they name the earlier
-  policy digest, so `promote`, `release` and `publish` cannot advance it.
+- **Batches under managed lanes.** Under a trusted managed-lane policy,
+  `batch prepare` makes only two kinds of 0.2 batch, and refuses anything
+  else with status `blocked` (exit status 5, the same as the other
+  unsupported-topology refusals) and code `unsupported`, writing nothing, so
+  the opted-in mode is never silently replaced by batch lanes:
+  - `--lanes release` prepares a release batch. Only release planning,
+    `run`, `check` and `promote` apply to it, so a release under `[lanes]`
+    goes through the same plan, run, check and promote path, signed receipt
+    and journalled promotion as any other release, and `starlings release`
+    runs that chain end to end on a mirror authority. A managed lane named
+    `release` is landed by its lane ID.
+  - The name or ID of one managed lane with an open stage prepares that
+    lane's landing batch (see "Landing a single lane" below). Only `stage`,
+    staging planning, `run`, `check` and `promote` apply to it.
+
+  Task assignment, handoff, assembly, `lane resolve` and `freeze` refuse
+  both kinds as `unsupported`, because managed lanes carry their own tasks,
+  assembly and stages. A batch prepared earlier under batch lanes stops the
+  same way once its authority trusts a managed-lane policy: `task assign`,
+  `task handoff`, `batch assemble`, `lane resolve`, `freeze`, `stage` and
+  `plan` refuse it as `unsupported` and write nothing, and its existing
+  plans and receipts are stale because they name the earlier policy digest,
+  so `promote`, `release` and `publish` cannot advance it.
 - **API enum.** The frozen API 1.0 `Policy.authorityMode` enum lists
   `"managed-lane"` beside `"mirror"` and `"local-bare"`. `authorityMode`
   reports `authority.mode`; the `"managed-lane"` value is reserved and unused,
@@ -464,27 +477,60 @@ that is still validly first-ready. At most one lane is staged per call: the
 stage records the exact lane tip and target head and the readiness record it
 came from. Open stages whose tip the target now contains end as `landed`.
 
-**Open: landing.** Nothing in these operations lands a single-lane stage on
-the integration target. A stage is a recorded candidate only; wiring
-`lane_stages` into the gated promotion path (plan, run, check, `promote`) is
-open and belongs to the closure work. Until then a stage ends as `landed`
-only when the target comes to contain its tip by other means (an atomic
-group stage writes the target itself, see below). What remains, precisely:
+### Landing a single lane
 
-- planning: `verifier.plan` selects its candidate from the 0.2 `batches` and
-  `staging_candidates` rows; it needs a managed source that takes an open
-  `lane_stages` row (exact tip and target head) as the candidate, with the
-  stage ID in the plan record;
-- run and check: unchanged once a plan exists, since a receipt binds the
-  candidate commit, tree and plan;
-- promotion: `promote` must re-check, under the target lease and in the
-  journalled ref transaction, that the stage is still open, the lane ref
-  still holds the staged tip and the target still holds the staged target
-  head, then fast-forward the target to the tip and end the stage `landed`
-  in the same commit as the journal outcome; a refreshed stage replaces the
-  plan's candidate and must invalidate it;
-- recovery: the promotion journal's recover and resolve paths must decide
-  the stage end the same way.
+A stage is a recorded candidate; it lands on the integration target through
+the lane's landing batch, so a single lane reaches the target only through
+the paths that already land batch candidates. Nothing new writes the target:
+
+1. `batch prepare <batch> --lanes <lane name or ID> --authority <path>`
+   prepares the landing batch of the lane's open stage. It requires the
+   trusted policy (`untrusted-policy` otherwise), an open stage
+   (`not-staged`), the stage still current (the lane unparked, its recorded
+   tip and its authority ref equal to the staged tip; `stale-source`
+   otherwise) and the target still at the stage's target head
+   (`target-moved`: refresh the lane and land the refreshed stage). The
+   batch's base is that target head and its one lane is frozen at the staged
+   tip, so it needs no assignment, assembly or freeze. Trunk-only topology
+   is refused as `trunk-promotion-required`. A repeated prepare returns the
+   recorded batch, also after the stage has landed.
+2. `stage <batch> --lanes <lane>` builds the candidate, a merge of the target
+   head and the staged tip with the tip's tree, so the target's first-parent
+   history stays a chain of recorded candidates. On an ungated target it
+   writes the target exactly as batch-lane staging does: under the target
+   lease, release-window admission, park, provenance and hook guards, with
+   the candidate recorded as intent before the compare-and-swap ref write
+   and reconciled by the next `stage` after a crash. On a gated target it
+   records a pending candidate and writes nothing.
+3. On a gated target, `plan <batch> --gate staging`, `run`, `check` and
+   `promote` land the candidate with a signed receipt (or, for an
+   approval-only gate, an independent approval of the lane's recorded
+   author principals) and one journalled ref transaction. Only `promote`
+   advances a gated target.
+
+Under the target lease, `stage` and `promote` both recheck that the stage is
+still open and current; `promote` also puts the authority lane ref at the
+staged tip as a verify line in its ref transaction, so a lane moved after the
+check fails the transaction and nothing is written. A refreshed stage ends
+the old one as `refreshed`, so a landing batch prepared for it can no longer
+land; the refreshed stage gets a new landing batch. The transaction that
+records the landing (the staging candidate in `stage`, the journal outcome in
+`promote`, and the same completion in `recover` and in operator resolution)
+also ends the stage as `landed`, and `lanes status` then reports the lane
+`integrated`.
+
+**Open: publishing single-lane landings.** On a mirror authority a
+single-lane landing stays on the authority: `authority publish` publishes only
+landed release promotions verified against heads the upstream holds, and an
+atomic group's own publication publishes only that group. So `starlings
+release`, which follows the upstream, refuses the authority's staging as
+`staging-ahead`; the release chain (`batch prepare <batch> --lanes release`,
+`plan --gate release`, `run`, `check`, `promote`) can still release it on the
+authority, but `authority publish` refuses that release as `upstream-moved`
+and pushes nothing. Until a publication path for single-lane landings exists,
+a mirror authority feeds its upstream staging only through atomic groups
+(two to sixteen lanes), and single-lane landing is for a local bare
+authority.
 
 ### Revalidation before staging
 

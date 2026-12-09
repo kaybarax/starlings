@@ -207,8 +207,18 @@ older integration target head keeps its state and adds the note
 `target-moved-since-stage` (with the stage's and the current target head);
 `lanes refresh` takes the moved target in.
 
+## Landing and releasing
+
+A single-lane stage lands through the lane's landing batch with the existing
+commands: `starlings batch prepare <batch> --lanes <lane> --authority <path>`,
+then `starlings stage <batch> --lanes <lane>`, and on a gated target `plan
+--gate staging`, `run`, `check` and `promote`. Atomic group stages write the
+integration target themselves. A release batch (`--lanes release`) and
+`starlings release` release the integration target to the release branch.
+See "Landing a single lane" in [lane-model.md](lane-model.md).
+
 ## Not yet covered
 
-Landing a single-lane stage through plan, run, check and `promote` is open
-(see "Open: landing" in [lane-model.md](lane-model.md)). Atomic group
-stages write the integration target themselves.
+Publishing a single-lane landing to a mirror upstream is open (see "Open:
+publishing single-lane landings" in [lane-model.md](lane-model.md)); a
+mirror authority feeds its upstream through atomic group publication.

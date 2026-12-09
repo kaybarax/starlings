@@ -683,6 +683,11 @@ class LandingReleaseTrialTests(LaneCliCase):
         promoted = self.ok("promote", plan["plan_id"], "--receipt", run["receipt_id"])
         self.assertEqual(promoted["state"], "landed")
         self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/heads/main"), plan["candidate"]["commit"])
+        # Its staging was never published, so authority publish refuses it and pushes nothing.
+        upstream_main = self.fixture.head("main", self.fixture.upstream)
+        status_name, error = self.refused("authority", "publish")
+        self.assertEqual((status_name, error["code"]), ("stale", "upstream-moved"))
+        self.assertEqual(self.fixture.head("main", self.fixture.upstream), upstream_main)
 
 
 if __name__ == "__main__":
