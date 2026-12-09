@@ -84,6 +84,11 @@ class ManagedCase(unittest.TestCase):
         self.ok("handoff", batch, lane, task, head)
         if reviewed:
             self.review(lane, task, head, author=principal)
+        else:
+            # Review binding needs the head's author on record; the review comes later or never.
+            lane_id = self.lane_id(lane)
+            with self.fixture.context() as ctx:
+                principals.record_author(ctx.store, authority_context(), authority_context(principal_id=principal), lane_id=lane_id, task=task, head=head)
         return head
 
 
