@@ -177,6 +177,23 @@ def effective_targets(policy: Mapping) -> tuple[str, ...]:
     return (policy["release"], policy["staging"])
 
 
+def gate_required(policy: Mapping, name: str) -> bool:
+    """Whether the policy's ``name`` gate is a protected gate that only ``promote`` may pass.
+
+    A gate whose scope is not ``none``, or that requires approvals, is
+    protected (the rule ``stage`` applies to the staging gate). Fails closed: a
+    gate that cannot be read counts as protected.
+    """
+    try:
+        gate = policy["gates"][name]
+        scope, approvals = gate["scope"], gate.get("approvals", 0)
+    except (KeyError, TypeError, AttributeError):
+        return True
+    if type(scope) is not str or type(approvals) is not int:
+        return True
+    return scope != "none" or approvals != 0
+
+
 def strings(value, path, nonempty=True):
     require(type(value) is list and (bool(value) or not nonempty), path, "expected an array of strings" + (" with at least one entry" if nonempty else ""))
     for i, item in enumerate(value):

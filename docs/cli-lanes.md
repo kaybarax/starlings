@@ -168,6 +168,16 @@ lane ref at its tip in the candidate in the same ref transaction, so the
 target moves only while each member lane still holds that tip, and the
 publication then pushes those lane branches.
 
+Only `promote` advances a gated target. When the trusted policy's staging
+gate is protected (a `scope` other than `none`, or `approvals` above 0, the
+rule batch-lane `stage` uses), `lanes group stage` and `lanes group publish`
+refuse with status `blocked`, code `gated-target` and `apiCode`
+`policy_denied` (exit 5), audited once, and write or push nothing; a gate
+that cannot be read counts as protected. `lanes stage`, `lanes refresh` and
+`lanes publish` never write the integration target, so they run unchanged
+under a gated policy. A group stage that applies also ends, as landed, any
+open single-lane stage whose tip the new target contains.
+
 A group publication whose outcome cannot be proven (for example a verified
 lane branch moved upstream during the atomic push, or the read-back failed)
 is recorded `ambiguous` and refused as `pending/ambiguous_publication` with
