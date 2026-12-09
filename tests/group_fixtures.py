@@ -135,6 +135,18 @@ class Authority:
             c.execute("INSERT INTO lane_tips VALUES (?, ?, ?, ?, ?, 'b1', NULL, ?)", (lane_id, seq + 1, tip, previous, cause, self.clock()))
         git(self.repository, "update-ref", managed_lanes.lane_ref(lane_id), tip)
 
+    def include_task(self, lane_id, task, head):
+        """Record ``task`` of ``lane_id`` as included at ``head``: an assignment, its handoff and the assemble tip write that took it in."""
+        with self.store.transaction() as c:
+            c.execute("INSERT OR IGNORE INTO managed_lane_batches VALUES ('b-fixture', ?, 'refs/heads/dev', ?, 'fixture', 1, 1)",
+                      (str(self.repository), head))
+            assignment, handoff = f"asg-{lane_id}-{task}", f"hnd-{lane_id}-{task}"
+            start = c.execute("SELECT tip FROM lane_tips WHERE lane_id = ? ORDER BY seq LIMIT 1", (lane_id,)).fetchone()[0]
+            c.execute("INSERT INTO lane_assignments VALUES (?, ?, ?, 'fixture-worker', NULL, ?, NULL, 1)", (assignment, lane_id, task, start))
+            c.execute("INSERT INTO lane_handoffs VALUES (?, ?, ?, ?, ?, ?, 'b-fixture', 1)", (handoff, assignment, lane_id, task, head, start))
+            seq, previous = c.execute("SELECT seq, tip FROM lane_tips WHERE lane_id = ? ORDER BY seq DESC LIMIT 1", (lane_id,)).fetchone()
+            c.execute("INSERT INTO lane_tips VALUES (?, ?, ?, ?, 'assemble', 'b-fixture', ?, ?)", (lane_id, seq + 1, head, previous, handoff, self.clock()))
+
     def session(self, session_id, roles=("worker",), harness="harness-a"):
         grant = principals.mint_session(self.store, self.context, session_id=session_id, roles=list(roles),
                                         expires_at=iso(self.clock() + 3600), harness=harness)

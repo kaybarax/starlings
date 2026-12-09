@@ -687,6 +687,12 @@ def handoff(ctx, authority, batch, lane, task, head):
     The head must descend from the exact lane tip recorded when the task was
     assigned (this replaces the 0.2 batch-base invariant). It is fetched from
     the worker's branch into the authority and pinned by a task ref.
+
+    It records no author: an author attribution needs the authenticated
+    session principal of the worker (``principals.record_author``), which
+    this function is not given. The command or API surface that calls it
+    must record that principal as author of the head, or review binding
+    refuses the head as ``authors-missing``.
     """
     check_object(head, "--head")
     gov = governing(ctx, authority)
@@ -1313,14 +1319,16 @@ def revalidate(ctx, gov, b, row, ready, leases):
     return stale
 
 
-def task_state(ctx, gov, lane_id, task, target_head):
+def task_state(ctx, gov, lane_id, task, target_head, *, candidate_tips=None):
     """The ``lane_deps`` state of one task of a managed lane, or None when the lane has no such task.
 
     ``integrated`` when the task's included handoff head is in
     ``target_head``; otherwise ``parked`` while the lane has an open park;
     ``staged`` or ``ready`` when the lane's open stage or readiness covers the
     included head; ``pending`` for a task that is assigned but not yet
-    included, or included but not ready.
+    included, or included but not ready. ``candidate_tips`` maps the member
+    lanes of a group candidate to their tips in it: a task whose included
+    head that tip contains is also ``ready``, because the group stages it.
     """
     c = ctx.store.connection
     included = included_handoff(c, lane_id, task)
@@ -1335,17 +1343,22 @@ def task_state(ctx, gov, lane_id, task, target_head):
         for record, state in ((open_stage(c, lane_id), "staged"), (open_ready(c, lane_id), "ready")):
             if record is not None and gitops.is_ancestor(gov.authority, included["head"], record["tip"]):
                 return state
+        tip = (candidate_tips or {}).get(lane_id)
+        if tip is not None and gitops.is_ancestor(gov.authority, included["head"], tip):
+            return "ready"
     return "pending"
 
 
-def prerequisites_satisfied(ctx, gov, row, *, staging_with=frozenset()):
+def prerequisites_satisfied(ctx, gov, row, *, staging_with=frozenset(), candidate_tips=None):
     """Whether a lane's cross-lane prerequisites are satisfied: an adapter over ``lane_deps``.
 
     Reads the authority's active dependency edges, observes the state of
     every task they name (``task_state``) against the current integration
     target head and asks ``lane_deps.prerequisites_satisfied``. Returns
-    ``(ok, reasons)`` with the ``lane_deps`` reason records; readiness and
-    revalidation before staging call it.
+    ``(ok, reasons)`` with the ``lane_deps`` reason records; readiness,
+    revalidation before staging and the atomic group stage call it. A group
+    stage passes the other members as ``staging_with`` and every member's
+    tip in the candidate as ``candidate_tips``.
     """
     from . import lane_deps
 
@@ -1355,7 +1368,7 @@ def prerequisites_satisfied(ctx, gov, row, *, staging_with=frozenset()):
     target_head = _target_head(gov)
     tasks = []
     for lane_id, task in sorted({(edge.lane_id, edge.task) for edge in edges} | {(edge.prerequisite_lane_id, edge.prerequisite_task) for edge in edges}):
-        state = task_state(ctx, gov, lane_id, task, target_head)
+        state = task_state(ctx, gov, lane_id, task, target_head, candidate_tips=candidate_tips)
         if state is not None:
             tasks.append(lane_deps.TaskState(lane_id, task, state))
     decision = lane_deps.prerequisites_satisfied(edges, tuple(tasks), row["id"], staging_with=frozenset(staging_with))

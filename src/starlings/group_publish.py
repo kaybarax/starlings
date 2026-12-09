@@ -52,7 +52,7 @@ from pathlib import Path
 import re
 import secrets
 
-from . import enforcement, gitops, lane_deps, managed_lanes, promotion, provenance, release_windows, stage_groups, upstream
+from . import enforcement, gitops, managed_lanes, promotion, provenance, release_windows, stage_groups, upstream
 from .batches import Failure, _guard_staging_provenance, default_owner, stage_write_admission
 from .contracts import Assembly, Candidate, name as contract_name
 from .policy import effective_targets, lane_mode, managed_topology
@@ -272,6 +272,27 @@ def _member_parks(store, value):
     return sorted(member["laneId"] for member in value["members"] if managed_lanes.open_park(store.connection, member["laneId"]) is not None)
 
 
+def _unmet_prerequisites(ctx, authority, value):
+    """Members whose recorded cross-lane prerequisites the group would not satisfy, with the reasons.
+
+    Asks the store-backed adapter, never the caller: the authority's active
+    dependency edges and observed task states, the other members staging
+    with each member, and every member's tip in the candidate.
+    """
+    try:
+        gov = managed_lanes.governing(ctx, authority)
+    except Failure as exc:
+        raise GroupError("policy_denied", exc.message, exc.code) from exc
+    tips = {member["laneId"]: member["tip"] for member in value["members"]}
+    blocked = {}
+    for lane_id in sorted(tips):
+        row = managed_lanes.load_lane(ctx.store.connection, gov.authority, lane_id)
+        ok, reasons = managed_lanes.prerequisites_satisfied(ctx, gov, row, staging_with=frozenset(tips) - {lane_id}, candidate_tips=tips)
+        if not ok:
+            blocked[lane_id] = reasons
+    return blocked
+
+
 def _provenance_records(store, value, policy, review_ids):
     """The Candidate and Assembly contract records of a group candidate, for staged-candidate provenance."""
     repository = Path(stage_groups.group(store, value["group_id"])["authority"])
@@ -328,7 +349,7 @@ def _provenance_writer(ctx, value, digest, review_ids, outcome):
     return record_provenance
 
 
-def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=None, owner=None, seconds=600,
+def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, seconds=600,
                 allow_unprotected=False, release_permit=None, hook=None):
     """Stage a reviewed, current group candidate in one local all-or-nothing ref transaction.
 
@@ -337,10 +358,13 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
     ``AuthorityContext``, which must hold the staging role. The group's
     authority must trust a managed-lane policy whose integration branch is
     the candidate's target. The candidate must be current and
-    ``group_review_decision`` (under that trusted policy) must be ok.
-    ``dependencies`` is an optional ``(edges, tasks)`` pair; when given, each
-    member's prerequisites are checked with the other members as
-    ``staging_with``. ``extra_updates`` are further ``(ref, new, expected old
+    ``group_review_decision`` (under that trusted policy) must be ok. Under
+    the target lease every member's recorded cross-lane prerequisites are
+    revalidated from the authority's own dependency graph
+    (``managed_lanes.prerequisites_satisfied``), with the other members as
+    ``staging_with`` and a member task whose included head is in that
+    member's tip in the candidate counted ``ready``; a member with an
+    unsatisfied prerequisite is refused. ``extra_updates`` are further ``(ref, new, expected old
     or None)`` updates in the same transaction; each must be the authority
     lane ref of a member (``managed_lanes.lane_ref``) verified at that
     member's tip in the candidate (expected old equal to new), which the
@@ -391,17 +415,6 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
         _refuse(store, context, value, GroupError("stale_candidate" if stale else "stale_review",
                                                   "the group candidate has no valid review for its current inputs",
                                                   "candidate-stale" if stale else "review-invalid", {"reasons": review["reasons"]}))
-    if dependencies is not None:
-        edges, tasks = dependencies
-        lanes = [member["laneId"] for member in value["members"]]
-        blocked = {}
-        for lane in lanes:
-            decision = lane_deps.prerequisites_satisfied(edges, tasks, lane, staging_with=frozenset(lanes) - {lane})
-            if not decision.ok:
-                blocked[lane] = list(decision.reasons)
-        if blocked:
-            _refuse(store, context, value, GroupError("missing_dependency", f"members {', '.join(sorted(blocked))} have unsatisfied prerequisites",
-                                                      "prerequisites-unsatisfied", {"lanes": blocked}))
     review_ids = list(review["reviews"])
     # Build the provenance records now, so a candidate they cannot describe is refused before any write.
     _provenance_records(store, value, policy, review_ids)
@@ -425,6 +438,10 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
             _refuse(store, context, value, GroupError("parked_conflict", str(exc), exc.code))
         except Failure as exc:
             _refuse(store, context, value, GroupError("parked_conflict", exc.message, exc.code))
+        blocked = _unmet_prerequisites(ctx, authority, value)
+        if blocked:
+            _refuse(store, context, value, GroupError("missing_dependency", f"members {', '.join(sorted(blocked))} have unsatisfied prerequisites",
+                                                      "prerequisites-unsatisfied", {"lanes": blocked}))
         publication_id = _open(store, context, value, "stage", authority, updates, lambda connection: store.check(connection, lease),
                                reviews=review_ids, policyDigest=digest)
         hook("group-before-write", {"publicationId": publication_id, "updates": updates})
@@ -503,6 +520,28 @@ def _lane_publication_writer(ctx, rows, leases, updates, outcome):
     return record
 
 
+def _publishable_lane_tip(store, repository, row, staged_tip):
+    """The lane's recorded tip if the staged tip may still be published to its lane branch, else None.
+
+    The lane must be unparked, and the staged tip must be a tip the
+    managed-lane operations recorded for this lane that the current recorded
+    tip contains: a lane that advanced legitimately after the group stage
+    still publishes exactly the staged tip, a fast-forward its later
+    publication continues from. A lane whose record left the staged tip's
+    history is not published.
+    """
+    connection = store.connection
+    recorded = managed_lanes.current_tip(connection, row["id"])
+    if managed_lanes.open_park(connection, row["id"]) is not None or recorded is None:
+        return None
+    if recorded["tip"] == staged_tip:
+        return staged_tip
+    known = connection.execute("SELECT 1 FROM lane_tips WHERE lane_id = ? AND tip = ? LIMIT 1", (row["id"], staged_tip)).fetchone()
+    if known is None or not gitops.is_ancestor(repository, staged_tip, recorded["tip"]):
+        return None
+    return recorded["tip"]
+
+
 def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, release_permit=None, hook=None):
     """Publish a locally staged group to the trusted upstream in one atomic push, all or nothing.
 
@@ -513,9 +552,13 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
     still hold that stage's expected old values (or already hold every new
     value, which is recorded as ``applied`` without a push). Every target
     lease is held across the read, the intent, the push and the read-back,
-    and passes the release-window admission. Every ref must fast-forward from
-    the upstream value to the staged value; the push then carries a lease on
-    every exact upstream value. ``hook(point, data)`` (default ``ctx.hook``)
+    and passes the release-window admission. Each member lane ref is
+    published as its lane branch under that lane's lease: the lane must be
+    unparked and its recorded tip must equal or contain the staged tip, which
+    is what is pushed. Every target and lane lease is re-checked right before
+    the intent and the push. Every ref must fast-forward from the upstream
+    value to the staged value; the push then carries a lease on every exact
+    upstream value. ``hook(point, data)`` (default ``ctx.hook``)
     is called at ``group-before-push`` and ``group-after-push``. The journal
     records Git's per-ref porcelain report and the per-ref read-back.
     """
@@ -558,16 +601,17 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
         lease_context = upstream.target_leases(ctx, repository, policy, owner, seconds, leases_result, release_permit=release_permit)
         with lease_context as still_held:
             gov, lane_rows, lane_leases = _hold_lanes(ctx, authority, lane_names, owner, seconds)
-            if lane_rows:
-                # The lane branch namespace must not collide with a gated target.
-                managed_lanes._require_mirror_publication(gov)
+            if lane_rows and not managed_lanes._require_mirror_publication(gov):
+                # Lane branches are published only to a mirror upstream whose branch namespace no gated target uses.
+                _refuse(store, context, value, GroupError("unsupported", "the trusted policy does not publish managed lane branches; nothing was pushed", "lane-publication-unsupported"), **audit_kwargs)
+            lane_tips = {}
             for name, row in lane_rows.items():
                 # Finish or drop any interrupted lane tip write, and park a lane whose ref left its record.
                 managed_lanes.reconcile(ctx, gov, [lane_leases[name]], row)
-                recorded = managed_lanes.current_tip(store.connection, row["id"])
                 staged_tip = next(item["new"] for item in staged_updates if _lane_name(item["ref"]) == name)
-                if managed_lanes.open_park(store.connection, row["id"]) is not None or recorded is None or recorded["tip"] != staged_tip:
-                    _refuse(store, context, value, GroupError("stale_candidate", f"lane {name!r} no longer records the staged tip or is parked; nothing was pushed",
+                lane_tips[name] = _publishable_lane_tip(store, repository, row, staged_tip)
+                if lane_tips[name] is None:
+                    _refuse(store, context, value, GroupError("stale_candidate", f"lane {name!r} is parked, or its recorded tip no longer contains the staged tip; nothing was pushed",
                                                               "lane-moved", {"lane": name}), **audit_kwargs)
             current = current_trust(store.connection, authority)
             if current is None or current["digest"] != digest:
@@ -578,7 +622,8 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
                 except provenance.ProvenanceError as exc:
                     _refuse(store, context, value, GroupError("parked_conflict", str(exc), exc.code), **audit_kwargs)
             local = _local_refs(repository, refs)
-            moved = [ref for ref, item in zip(refs, staged_updates) if local[ref] != item["new"]]
+            # The target must hold its staged value; a lane ref its recorded tip, which contains the staged tip.
+            moved = [ref for ref, item in zip(refs, staged_updates) if local[ref] != lane_tips.get(_lane_name(ref), item["new"])]
             if moved:
                 _refuse(store, context, value, GroupError("stale_candidate", f"the authority no longer holds the staged values of {', '.join(moved)}; nothing was pushed",
                                                           "authority-moved", {"refs": moved}), **audit_kwargs)
@@ -614,10 +659,17 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
                             or not gitops.is_ancestor(repository, remote[item["remote"]], item["new"]))]
             if rewinds:
                 _refuse(store, context, value, GroupError("policy_denied", f"publishing would not fast-forward {', '.join(rewinds)}; nothing was pushed", "non-fast-forward", {"refs": rewinds}), **audit_kwargs)
-            still_held()
+            def held():
+                # Every target lease and every lane lease, re-checked right before the intent and the push.
+                still_held()
+                if lane_leases:
+                    with store.transaction() as connection:
+                        managed_lanes._check_leases(ctx, connection, list(lane_leases.values()))
+
+            held()
             publication_id = _open(store, context, value, "publish", destination, updates)
             hook("group-before-push", {"publicationId": publication_id, "updates": updates})
-            still_held()
+            held()
             try:
                 status, porcelain = upstream.push_atomic(repository, url, [(item["remote"], item["new"], item["old"]) for item in updates])
             except OSError as exc:
