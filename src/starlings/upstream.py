@@ -1853,20 +1853,35 @@ def _landing_candidate(ctx, authority, staging, commit, parent):
 def landed_landing(ctx, authority, policy, commit, parent, head):
     """The landed staging promotion of a single-lane landing ``parent`` -> ``commit`` whose proof still holds, or None.
 
-    The same proof checks as ``landed_release``: a CI receipt must still be
-    passing and either valid or stale only because the authority target has
-    moved on to ``head``, which must contain ``commit``, with the plan's
-    required approvals still live; an approval-only proof needs enough live
-    independent approvals now.
+    The same proof checks as ``landed_release``. The recorded edge must
+    verify as of its intent (``provenance.verify_landed_landing_edge``:
+    promotion record, staged-candidate provenance, real parents and tree,
+    plan and policy trusted at intent, approvals valid at intent, the
+    weakening proof, and the approval authorization or the receipt evidence
+    and signature). Then, now: a CI receipt must still be passing and either
+    valid or stale only because the authority target has moved on to
+    ``head``, with the plan's required approvals still live; an
+    approval-only proof needs enough live independent approvals. In place of
+    the release check that the target is still exactly that commit (landings
+    stack), ``commit`` must lie on the first-parent path from ``parent`` to
+    the authority ``head``, whose every other commit the caller verifies as
+    a landing of the same publication.
     """
     staging = policy["staging"]
     target = f"refs/heads/{staging}"
     candidate = _landing_candidate(ctx, authority, staging, commit, parent)
-    if candidate is None or not gitops.is_ancestor(authority, commit, head):
+    if candidate is None or commit not in _first_parent_chain(authority, parent, head):
+        return None
+    try:
+        # The recorded evidence of this exact edge, as of the promotion intent
+        # (the staging counterpart of the release edge check).
+        verified = provenance.verify_landed_landing_edge(ctx, authority, str(authority), target, parent, commit)
+    except (ValueError, KeyError, TypeError, provenance.ProvenanceError, gitops.GitError):
+        return None
+    if verified["candidate_id"] != candidate["id"]:
         return None
     c = ctx.store.connection
-    rows = c.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND gate = 'staging' AND state = 'landed' AND new = ? AND old = ? AND candidate_id = ? ORDER BY created DESC",
-                     (str(authority), target, commit, parent, candidate["id"])).fetchall()
+    rows = [verified]
     from .promotion import active_deployment_mode, gate_approvals, required_approvals
     for row in rows:
         plan_row = c.execute("SELECT * FROM plans WHERE id = ?", (row["plan_id"],)).fetchone()
@@ -1898,6 +1913,14 @@ def landed_landing(ctx, authority, policy, commit, parent, head):
         if (status == "valid" and head == parent) or (status == "stale" and checked["reasons"] == moved):
             return row
     return None
+
+
+def _first_parent_chain(authority, parent, head):
+    """The first-parent commits from ``parent`` (exclusive) to ``head``; empty unless ``parent`` is on that path."""
+    commits = gitops.git(authority, "rev-list", "--first-parent", f"{parent}..{head}").stdout.split()
+    if not commits or gitops.git(authority, "rev-parse", f"{commits[-1]}^1").stdout.strip() != parent:
+        return []
+    return commits
 
 
 def staged_landing(ctx, authority, policy, commit, parent):

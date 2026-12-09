@@ -58,13 +58,14 @@ class LandingCase(tv.VerifierCase):
     """A local-bare authority trusting a managed-lane policy, with lanes alpha and beta in open batch b1."""
 
     policy = managed_policy()
+    names = ("alpha", "beta")
 
     def setUp(self):
         self.f = self.make(self.policy, files={})
         self.authority = str(self.f.authority)
         self.ready(self.f)
-        self.ids = {name: self.lanes("create_lane", name, owner=f"principal-{name}")["lane_id"] for name in ("alpha", "beta")}
-        self.pinned = self.lanes("open_batch", "b1", ["alpha", "beta"])["pinned_head"]
+        self.ids = {name: self.lanes("create_lane", name, owner=f"principal-{name}")["lane_id"] for name in self.names}
+        self.pinned = self.lanes("open_batch", "b1", list(self.names))["pinned_head"]
 
     def lanes(self, name, *args, expected="ok", **kwargs):
         with self.f.context(kwargs.pop("hook", None), kwargs.pop("clock", None)) as ctx:
@@ -249,6 +250,29 @@ class UngatedLandingTests(LandingCase):
         self.assertEqual(self.stages("alpha")[0]["tip"], stage["tip"])
 
 
+class LaneNamedReleaseTests(LandingCase):
+    names = ("release", "beta")
+
+    def test_a_lane_named_release_lands_through_its_landing_batch_by_lane_id(self):
+        stage = self.staged(lane="release")
+        # --lanes release always names the release batch; the lane is landed by its ID.
+        prepared = self.batch("prepare", "land-release", [self.ids["release"]], self.authority)
+        self.assertEqual((prepared["lanes"], prepared["landing"]["stage_id"]), (["release"], stage["stage_id"]))
+        with self.f.context() as ctx:
+            c = ctx.store.connection
+            self.assertEqual(batches.managed_batch_kind(c, batches.load_batch(c, "land-release")), "landing")
+        self.assertTrue(self.batch("prepare", "land-release", [self.ids["release"]], self.authority)["repeated"])
+        landed = self.batch("stage", "land-release", ["release"])
+        self.assertEqual(self.f.head("dev"), landed["candidates"][0]["commit"])
+        self.assertEqual(self.state("release"), "integrated")
+        # The release batch is still the release batch, and lands only through the release gate.
+        self.batch("prepare", "r1", ["release"], self.authority)
+        with self.f.context() as ctx:
+            c = ctx.store.connection
+            self.assertEqual(batches.managed_batch_kind(c, batches.load_batch(c, "r1")), "release")
+        self.assertEqual(self.batch("stage", "r1", ["release"], expected="blocked").code, "unsupported")
+
+
 class GatedLandingTests(LandingCase):
     policy = managed_policy(staging="full")
 
@@ -299,6 +323,19 @@ class GatedLandingTests(LandingCase):
         refused = self.call(promotion.promote, plan["plan_id"], run["receipt_id"], expected="stale", hook=move)
         self.assertEqual((refused.code, refused.data["state"]), ("stale", "not-applied"))
         self.assertEqual(self.f.head("dev"), self.pinned)
+        self.assertEqual([row["end_reason"] for row in self.stages("alpha")], [None])
+
+    def test_a_lane_parked_between_stage_and_promote_is_refused(self):
+        stage, candidate = self.pending()
+        plan = self.call(verifier.plan, "land-alpha", "staging")
+        run = self.call(runner.run, plan["plan_id"])
+        with self.f.context() as ctx:
+            managed_lanes.park_lane(ctx, self.ids["alpha"], "external-movement", "moved outside the record")
+        refused = self.call(promotion.promote, plan["plan_id"], run["receipt_id"], expected="stale")
+        self.assertEqual(refused.code, "stale-source")
+        self.assertIn("parked", refused.message)
+        self.assertEqual(self.f.head("dev"), self.pinned)
+        self.assertEqual(self.counts("promotions")["promotions"], 0)
         self.assertEqual([row["end_reason"] for row in self.stages("alpha")], [None])
 
     def test_ungated_stage_never_writes_a_gated_target(self):
@@ -400,7 +437,13 @@ class LandingPublicationCase(LaneCliCase):
         self.ok("signer", "init")
         self.ok("batch", "prepare", "land-gamma", "--lanes", "gamma", "--authority", str(self.fixture.authority))
         code, payload = self.cli("stage", "land-gamma", "--lanes", "gamma")
-        if self.gated:
+        if self.gated == "approval":
+            self.assertEqual(payload["status"], "pending", payload)
+            plan = self.ok("plan", "land-gamma", "--gate", "staging")
+            with self.fixture.context() as ctx:
+                self.approval = promotion.approve_principal(ctx, plan["plan_id"], "reviewer-2", 86400, "review:landing")[1]
+            self.ok("promote", plan["plan_id"])
+        elif self.gated:
             self.assertEqual(payload["status"], "pending", payload)
             plan = self.ok("plan", "land-gamma", "--gate", "staging")
             self.run_record = self.ok("run", plan["plan_id"])
@@ -492,6 +535,41 @@ class GatedLandingPublicationTests(LandingPublicationCase):
         self.assertEqual(published["landings"], [{"commit": self.landed, "promotion_id": published["landings"][0]["promotion_id"],
                                                   "receipt_id": self.run_record["receipt_id"], "proof_kind": "ci-receipt"}])
         self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.landed)
+
+
+
+def approval_staging_policy():
+    policy = gated_staging_policy()
+    policy["gates"]["staging"].update({"scope": "none", "checks": [], "approvals": 1})
+    return policy
+
+
+class ApprovalLandingPublicationTests(LandingPublicationCase):
+    """An approval-only staging gate: the landing is published only while its recorded edge and live approvals both hold."""
+
+    gated = "approval"
+    policy = approval_staging_policy()
+
+    def test_an_approved_landing_is_published_with_its_authorization(self):
+        published = self.publish()
+        self.assertEqual([(item["commit"], item["proof_kind"]) for item in published["landings"]], [(self.landed, "approval-authorization")])
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.landed)
+
+    def test_a_revoked_approval_is_not_published(self):
+        with self.fixture.context() as ctx:
+            promotion.revoke(ctx, self.approval["approval_id"])
+        refused = self.publish(expected="blocked")
+        self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [self.landed]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+
+    def test_a_landing_whose_recorded_edge_no_longer_verifies_is_not_published(self):
+        # The approval is still live, but its grant row no longer matches the canonical record bound at intent.
+        with self.fixture.context() as ctx:
+            ctx.store.connection.execute("UPDATE approvals SET review = 'review:other' WHERE id = ?", (self.approval["approval_id"],))
+        refused = self.publish(expected="blocked")
+        self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [self.landed]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+        self.assertEqual(self.journals(), [])
 
 
 if __name__ == "__main__":

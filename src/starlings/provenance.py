@@ -760,7 +760,7 @@ def verify_release_history(ctx, repository, authority, target_ref, head, *, requ
     }
 
 
-def _validate_approval_authorization(ctx, promotion_row, plan_model, candidate, policy):
+def _validate_approval_authorization(ctx, promotion_row, plan_model, candidate, policy, gate_name="release"):
     """Validate an approval-only landing against grants live at intent time."""
     from .contracts import ApprovalAuthorization
 
@@ -769,7 +769,7 @@ def _validate_approval_authorization(ctx, promotion_row, plan_model, candidate, 
     # Its content ID, checked by the caller and bound by the intent below,
     # freezes the authors when current staging baselines or assignments change.
     authors = plan_model.authors
-    gate = policy["gates"]["release"]
+    gate = policy["gates"][gate_name]
     if ((plan_model.target, plan_model.base, plan_model.commit, plan_model.tree)
             != (candidate.target, candidate.base, candidate.commit, candidate.tree)
             or gate["scope"] != "none" or plan_model.required_approvals != gate.get("approvals", 0)):
@@ -1235,6 +1235,151 @@ def verify_landed_release_edge(ctx, repository, authority, target_ref, previous,
     ):
         raise ValueError("release receipt SSHSIG does not verify against its recorded verifier fingerprint")
     return f"refs/heads/{policy['staging']}", row["finished"]
+
+
+def verify_landed_landing_edge(ctx, repository, authority, target_ref, previous, commit):
+    """Validate the evidence of one landed single-lane landing ``previous`` -> ``commit`` on a staging target.
+
+    The staging counterpart of ``verify_landed_release_edge``, as of the
+    recorded promotion intent: the unique landed staging promotion and its
+    canonical record, the staging candidate and its immutable staged-candidate
+    provenance, the real Git parents and tree, the plan bound to that
+    candidate under the policy trusted at intent, every recorded approval
+    valid at intent, the test-weakening intent proof, and the proof itself:
+    the approval authorization for an approval-only gate, or a passing
+    receipt whose recorded evidence and signature still verify. Raises
+    ``ValueError`` when anything differs. It does not decide liveness now.
+    """
+    store = ctx.store
+    rows = store.connection.execute(
+        "SELECT * FROM promotions WHERE authority=? AND repository=? AND target=? AND old=? AND new=? "
+        "AND gate='staging' AND state='landed'",
+        (authority, str(repository), target_ref, previous, commit),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("landing transition has no unique landed staging promotion")
+    row = rows[0]
+    from .contracts import Approval, ApprovalOnlyPromotion, ApprovalPlan, Promotion, Receipt
+    from .verifier import assess, stored_approval_plan, trusted_policy
+
+    parents = tuple(json.loads(row["parents"]))
+    promotion_value = json.loads(row["record"])
+    if row["proof_kind"] == "approval-authorization":
+        promotion = ApprovalOnlyPromotion(
+            promotion_value["plan_id"], promotion_value["approval_authorization_id"],
+            tuple(promotion_value["approvals"]), promotion_value["target"],
+            promotion_value["old"], promotion_value["new"], promotion_value["tree"],
+            tuple(promotion_value["parents"]), promotion_value["landed_at"],
+        )
+        proof_id = promotion.approval_authorization_id
+    else:
+        promotion = Promotion(
+            promotion_value["plan_id"], promotion_value["receipt_id"],
+            tuple(promotion_value["approvals"]), promotion_value["target"],
+            promotion_value["old"], promotion_value["new"], promotion_value["tree"],
+            tuple(promotion_value["parents"]), promotion_value["landed_at"],
+        )
+        proof_id = promotion.receipt_id
+    if (row["observed"] != commit or row["record_id"] != promotion.id or promotion.to_dict() != promotion_value
+            or (promotion.plan_id, proof_id, promotion.target, promotion.old, promotion.new, promotion.tree, promotion.parents)
+            != (row["plan_id"], row["proof_id"], target_ref, previous, commit, row["tree"], parents)
+            or row["finished"] is None or promotion.landed_at != row["finished"]):
+        raise ValueError("landed staging promotion record conflicts with its journal row")
+    candidate_row = store.connection.execute(
+        "SELECT * FROM candidates WHERE id=? AND commit_sha=? AND state='staged'", (row["candidate_id"], commit),
+    ).fetchone()
+    if candidate_row is None:
+        raise ValueError("staging candidate record is missing")
+    candidate_value = json.loads(candidate_row["record"])
+    candidate = Candidate(
+        candidate_value["repository"], candidate_value["authority"], candidate_value["target"],
+        candidate_value["base"], tuple(candidate_value["parents"]), candidate_value["tree"], candidate_value["commit"],
+    )
+    if (candidate.id != row["candidate_id"] or candidate.to_dict() != candidate_value
+            or (candidate.authority, candidate.target, candidate.base, candidate.commit, candidate.tree, candidate.parents)
+            != (authority, target_ref, previous, commit, row["tree"], parents)
+            or candidate_row["base"] != previous or candidate_row["batch"] != row["batch"]):
+        raise ValueError("staging candidate does not match its promotion")
+    staged = get_staged_candidate(store, authority, target_ref, candidate.id)
+    if staged is None or _plain_json(staged["candidate"]) != _plain_json(candidate.to_dict()):
+        raise ValueError("staging candidate has no matching staged-candidate provenance")
+    if gitops.parents_of(repository, commit) != parents or gitops.tree_of(repository, commit) != candidate.tree:
+        raise ValueError("actual staging Git parents/tree differ from the landed candidate")
+    plan = store.connection.execute("SELECT * FROM plans WHERE id=?", (row["plan_id"],)).fetchone()
+    if (plan is None or plan["gate"] != "staging" or plan["target"] != target_ref
+            or plan["candidate_id"] != candidate.id or plan["authority"] != authority or plan["batch"] != row["batch"]
+            or json.loads(plan["candidate"]) != candidate.to_dict()):
+        raise ValueError("staging plan is missing or bound to another candidate/target")
+    policy = json.loads(plan["policy"])
+    batch = store.connection.execute("SELECT * FROM batches WHERE name=?", (row["batch"],)).fetchone()
+    if (batch is None or batch["authority"] != authority or batch["project"] != candidate.repository
+            or batch["staging"] != policy["staging"] or target_ref != f"refs/heads/{policy['staging']}"):
+        raise ValueError("staging candidate, batch and policy belong to different repositories or targets")
+    plan_record = json.loads(plan["record"])
+    plan_model = stored_approval_plan(plan) if plan_record.get("kind") == "approval-plan" else plan_from_dict(plan_record)
+    if plan_model.to_dict() != plan_record or plan_model.id != plan["id"]:
+        raise ValueError("staging plan content ID or canonical record is invalid")
+    if plan_model.candidate_id != candidate.id or plan_model.gate != "staging" or plan_model.policy_digest != batch["policy_digest"]:
+        raise ValueError("staging plan record is not bound to its policy and candidate")
+    trusted_at_intent = store.connection.execute(
+        "SELECT digest FROM trusted_policies WHERE authority=? AND trusted_at<=? ORDER BY seq DESC LIMIT 1",
+        (authority, row["created"]),
+    ).fetchone()
+    if trusted_at_intent is None or trusted_at_intent["digest"] != plan_record.get("policy_digest"):
+        raise ValueError("staging policy was not the trusted policy when promotion intent was journalled")
+    if trusted_policy(ctx, plan_model.policy_digest) != policy:
+        raise ValueError("staging plan policy differs from the retained policy trusted at intent")
+    approval_ids = tuple(json.loads(row["approvals"]))
+    if (promotion.approvals != approval_ids or len(set(approval_ids)) != len(approval_ids)
+            or len(approval_ids) < policy["gates"]["staging"].get("approvals", 0)):
+        raise ValueError("promotion does not contain the required recorded approval identities")
+    for approval_id in approval_ids:
+        approval = store.connection.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if (approval is None or approval["plan_id"] != plan["id"] or approval["candidate_id"] != candidate.id
+                or approval["granted_at"] > row["created"] or approval["expires_at"] <= row["created"]
+                or (approval["revoked_at"] is not None and approval["revoked_at"] <= row["created"])):
+            raise ValueError("an approval was not valid for this candidate at promotion intent")
+        grant_value = json.loads(approval["record"])
+        grant = Approval(grant_value["plan_id"], grant_value["candidate_id"], grant_value["by"],
+                         grant_value["review"], grant_value["granted_at"], grant_value["expires_at"])
+        if (grant.id != approval_id or grant.to_dict() != grant_value
+                or (grant.plan_id, grant.candidate_id, grant.by, grant.review, grant.granted_at, grant.expires_at)
+                != (approval["plan_id"], approval["candidate_id"], approval["by_identity"],
+                    approval["review"], approval["granted_at"], approval["expires_at"])):
+            raise ValueError("approval row differs from its canonical recorded grant")
+    from .batches import Failure
+    from .verifier import verify_weakening_intent_proof
+
+    try:
+        verify_weakening_intent_proof(store.connection, row)
+    except Failure as exc:
+        raise ValueError("staging test-weakening authorization proof cannot be validated") from exc
+    if row["proof_kind"] == "approval-authorization":
+        if not isinstance(plan_model, ApprovalPlan) or row["receipt_id"] is not None:
+            raise ValueError("approval-only promotion proof discriminator is malformed")
+        _validate_approval_authorization(ctx, row, plan_model, candidate, policy, "staging")
+        return row
+    if row["proof_kind"] != "ci-receipt" or row["receipt_id"] is None:
+        raise ValueError("CI promotion proof discriminator is malformed")
+    receipt_row = store.connection.execute("SELECT * FROM receipts WHERE id=?", (row["receipt_id"],)).fetchone()
+    if (receipt_row is None or receipt_row["plan_id"] != plan["id"] or receipt_row["authority"] != authority
+            or receipt_row["outcome"] != "passed" or receipt_row["issued_at"] > row["created"]):
+        raise ValueError("staging receipt is missing or bound to another plan/authority")
+    receipt_value = json.loads(receipt_row["record"])
+    receipt = Receipt.from_dict(receipt_value)
+    if (receipt.to_dict() != receipt_value or receipt.issued_at != receipt_row["issued_at"]
+            or receipt.id != row["receipt_id"] or receipt.plan_id != plan["id"] or receipt.candidate_id != candidate.id
+            or receipt.target != target_ref or receipt.base != previous or receipt.commit != commit
+            or receipt.tree != candidate.tree or receipt.outcome != "passed"):
+        raise ValueError("staging receipt does not record a passing result for this exact candidate")
+    receipt_status, receipt_check = assess(ctx, receipt.id, target=target_ref, historical=True)
+    if receipt_status != "evidence-valid" or receipt_check.get("outcome") != "passed":
+        raise ValueError("staging receipt evidence cannot be validated")
+    from . import signer
+
+    if not signer.verify_historical(ctx.root, receipt.payload(), receipt_row["signature"], receipt.verifier["fingerprint"]):
+        raise ValueError("staging receipt SSHSIG does not verify against its recorded verifier fingerprint")
+    return row
 
 
 def _insert_immutable(connection, table, identity, values, created):
