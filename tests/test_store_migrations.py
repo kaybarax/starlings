@@ -371,6 +371,28 @@ class StoreMigrationTests(unittest.TestCase):
         with store.Store(self.path) as resumed:
             self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], 22)
 
+    def test_a_failure_in_the_group_step_of_a_two_step_migration_restores_schema20(self):
+        # 20 -> 21 succeeds, 21 -> 22 fails: the whole migration rolls back, leaving no half-migrated 21.
+        self.schema20()
+
+        def fail(point, step):
+            if step["from_version"] == 21:
+                raise RuntimeError("injected group migration failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected group"):
+            store.Store(self.path, _migration_hook=fail)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+        self.assertEqual(raw.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 20)
+        names = {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger', 'index')")}
+        self.assertFalse({name for name in names if name.startswith("lane_group_")})
+        self.assertFalse(names & set(self.MANAGED_LANE_TABLES))
+        raw.close()
+        with store.Store(self.path) as resumed:
+            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], 22)
+            self.assertEqual([row[0] for row in resumed.connection.execute("SELECT version FROM schema_migrations WHERE version >= 20 ORDER BY version")],
+                             [20, 21, 22])
+
     def test_tampered_group_publication_guard_or_index_is_refused(self):
         for drop in ("DROP INDEX lane_group_publications_open", "DROP TRIGGER lane_group_publications_resolve_only",
                      "DROP TRIGGER lane_group_candidates_no_update", "DROP TRIGGER lane_group_reviews_no_delete"):
