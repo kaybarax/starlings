@@ -194,6 +194,11 @@ def validate(data):
             require(type(data["authority"]["publish_staging"]) is bool, "authority.publish_staging", "expected a boolean")
     else:
         require(set(data["authority"]) == {"mode"}, "authority", "upstream and publish_staging apply only to mode mirror")
+    if lane_mode(data).managed and data["authority"]["mode"] == "mirror":
+        # Managed lanes are published as upstream branches lanes/<name>; a
+        # target in that namespace would be overwritten or parked by them.
+        clash = [target for target in effective_targets(data) if target == "lanes" or target.startswith("lanes/")]
+        require(not clash, "lanes", f"targets {', '.join(clash)} collide with the published lane branch namespace lanes/")
     if "assembly" in data:
         table(data["assembly"], "assembly", (), ("excluded",))
         if "excluded" in data["assembly"]:

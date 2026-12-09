@@ -22,7 +22,7 @@ import subprocess
 
 from . import audit, gitops, provenance, release_windows, signer
 from .batches import Failure, default_owner, invalid
-from .policy import PolicyError, effective_targets, managed_topology, parse, valid_branch_name
+from .policy import PolicyError, effective_targets, lane_mode, managed_topology, parse, valid_branch_name
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, current_trust, trusted_policy
 
@@ -183,6 +183,58 @@ def fetch(authority, policy, expected):
 
 def has_commit(authority, commit):
     return gitops.git(authority, "cat-file", "-e", commit + "^{commit}", ok=(0, 1, 128)).returncode == 0
+
+
+# Managed lane branches. The managed-lane operations decide what to publish
+# and how to explain what they read; these helpers are the only network Git
+# commands they use.
+
+def lane_branch_heads(authority, url, branches):
+    """Read upstream heads for the given branch names; an absent branch maps to None."""
+    if not branches:
+        return {}
+    wanted = {f"refs/heads/{branch}": branch for branch in branches}
+    found = {branch: None for branch in branches}
+    for line in git(authority, "ls-remote", "--", url, *wanted).splitlines():
+        sha, separator, ref = line.partition("\t")
+        if not separator or ref not in wanted or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) or found[wanted[ref]] is not None:
+            raise Failure("failed", "upstream-readback", "the upstream returned an invalid or duplicate read-back for a lane branch")
+        found[wanted[ref]] = sha
+    return found
+
+
+def fetch_lane_branches(authority, url, branches):
+    """Bring upstream lane branch objects in under refs/upstream/, which no lane operation reads as a tip."""
+    if branches:
+        git(authority, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--", url,
+            *(f"+refs/heads/{branch}:refs/upstream/{branch}" for branch in branches))
+
+
+def push_lane_branches(authority, url, updates):
+    """Push lane tips with one atomic, non-forced push; ``updates`` is ``[(branch, commit)]``.
+
+    Returns the porcelain outcome; a rejected push changes nothing upstream.
+    """
+    pushed = run(authority, "push", "--atomic", "--porcelain", "--", url, *(f"{commit}:refs/heads/{branch}" for branch, commit in updates))
+    return {"status": pushed.returncode, "output": redact(pushed.stdout.strip()), "error": redact(pushed.stderr.strip()),
+            "replaced": _pushed_old_values(authority, pushed.stdout) if pushed.returncode == 0 else {}}
+
+
+def _pushed_old_values(authority, porcelain):
+    """Map each pushed branch to the value the upstream held when the push landed (None for a new branch)."""
+    replaced = {}
+    for line in porcelain.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 3 or ":refs/heads/" not in fields[1]:
+            continue
+        branch = fields[1].split(":refs/heads/", 1)[1]
+        summary = fields[2].split(" ", 1)[0]
+        if summary == "[new" or fields[2].startswith("[new branch]"):
+            replaced[branch] = None
+        elif ".." in summary:
+            old = summary.split("..", 1)[0]
+            replaced[branch] = gitops.resolve(authority, old) if re.fullmatch(r"[0-9a-f]{4,64}", old) else None
+    return replaced
 
 
 def ahead(authority, ours, theirs):
@@ -1628,6 +1680,30 @@ def _verify_trunk_edge_chain(ctx, authority, ref, previous, head):
 
 
 def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
+    status, result = _sync_targets(ctx, authority, owner, seconds, _release_permit=_release_permit, _service_fence=_service_fence)
+    lanes = _verify_managed_lanes(ctx, authority)
+    if lanes is not None:
+        result["lanes"] = lanes
+    return status, result
+
+
+def _verify_managed_lanes(ctx, authority):
+    """After a sync, verify managed lane refs and branches when the trusted policy opts in to managed lanes."""
+    path = (Path(authority) if authority is not None else ctx.root / "authority.git").resolve()
+    trusted = current_trust(ctx.store.connection, str(path))
+    if trusted is None or not lane_mode(trusted_policy(ctx, trusted["digest"])).managed:
+        return None
+    from . import managed_lanes
+    try:
+        return managed_lanes.verify_lanes(ctx, path)[1]
+    except (Failure, gitops.GitError) as exc:
+        # The targets have already moved and been journalled: a lane check
+        # that cannot finish is reported, never turned into a failed sync.
+        code = exc.code if isinstance(exc, Failure) else "git"
+        return {"error": {"code": code, "message": redact(str(getattr(exc, "message", exc)))}, "verified": [], "parked": [], "deferred": []}
+
+
+def _sync_targets(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     wanted = Path(authority) if authority is not None else ctx.root / "authority.git"
     result = {}
     identity = str(wanted.resolve())

@@ -67,6 +67,7 @@ def append(store, context, event, *, connection=None, **fields):
         # A session token never appears in an audit event.
         "principal-session-mint": {"sessionId", "sessionPrincipalId", "roles", "expiresAt", "harness", "outcome", "reason"},
         "lane-attribution": {"laneId", "task", "head", "kind", "sessionId", "harness", "verdict", "outcome", "reason"},
+        "lane-park-resolution": {"laneId", "parkId", "parkReason", "action", "recordedTip", "observedTip", "reviewReason", "outcome", "refusalCode"},
     }
     if event not in allowed_fields or set(fields) - allowed_fields[event]:
         raise AuditFailure("audit event shape is unsupported", context)

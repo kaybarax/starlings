@@ -125,12 +125,13 @@ class StoreMigrationTests(unittest.TestCase):
     def test_schema19_to20_adds_session_principals_and_lane_attributions(self):
         self.schema19()
         preview = store.migration_preview(self.path)
-        self.assertEqual((preview["from_version"], preview["to_version"], preview["steps"]), (19, 20, [19]))
+        self.assertEqual((preview["from_version"], preview["to_version"], preview["steps"]), (19, store.SCHEMA_VERSION, list(range(19, store.SCHEMA_VERSION))))
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                             [(19, "initialize-schema-19"), (20, "add-session-principals-and-lane-attribution")])
+                             [(19, "initialize-schema-19"), (20, "add-session-principals-and-lane-attribution"),
+                              *((version, store.MIGRATION_NAMES[version - 1]) for version in range(21, store.SCHEMA_VERSION + 1))])
             self.assertEqual(tuple(connection.execute("SELECT id, name FROM lane_identities").fetchone()), ("lane-1", "ledger"))
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertLessEqual({"session_principals", "lane_attributions"}, tables)
@@ -186,7 +187,122 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertFalse({name for name in names if name.startswith(("session_principals", "lane_attributions"))})
         raw.close()
         with store.Store(self.path) as resumed:
-            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
+
+    def schema20(self):
+        connection = sqlite3.connect(self.path)
+        for statement in store._schema_statements(store.SCHEMA_V20):
+            connection.execute(statement)
+        connection.execute("CREATE UNIQUE INDEX operations_idempotency_key_unique ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL")
+        connection.execute("INSERT INTO schema_version(version) VALUES (20)")
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO schema_migrations(version,name) VALUES (20,'initialize-schema-20')")
+        connection.execute("INSERT INTO lane_identities VALUES ('lane-1', '/authority.git', 'ledger', 'coordinator', 1)")
+        connection.execute("INSERT INTO lane_tips VALUES ('lane-1', 1, 'tip-a', NULL, 'initialize', NULL, NULL, 1)")
+        connection.execute("INSERT INTO lane_assignments VALUES ('as-1', 'lane-1', 'task-a', 'principal-a', 'harness-a', 'tip-a', NULL, 1)")
+        connection.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES ('lane-1', 'tip-a', 'refs/heads/dev', 'head-a', 1)")
+        connection.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES ('lane-1', 'tip-b', 'refs/heads/dev', 'head-a', 2)")
+        connection.commit()
+        connection.close()
+
+    def test_schema20_to21_adds_managed_lane_batches_handoffs_parks_stages_and_publications(self):
+        self.schema20()
+        preview = store.migration_preview(self.path)
+        self.assertEqual((preview["from_version"], preview["to_version"], preview["steps"]), (20, 21, [20]))
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 21)
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
+                             [(20, "initialize-schema-20"), (21, "add-managed-lane-batches-handoffs-parks-and-stages")])
+            self.assertEqual(tuple(connection.execute("SELECT id, name FROM lane_identities").fetchone()), ("lane-1", "ledger"))
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertLessEqual(set(self.MANAGED_LANE_TABLES), tables)
+            # One open batch per authority; ending is one-way and keeps every other column.
+            batch = "INSERT INTO managed_lane_batches(name, authority, target_ref, pinned_head, policy_digest, created) VALUES (?, '/authority.git', 'refs/heads/dev', 'head-a', 'digest', 1)"
+            connection.execute(batch, ("b1",))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(batch, ("b2",))
+            connection.execute("UPDATE managed_lane_batches SET ended = 2 WHERE name = 'b1'")
+            connection.execute(batch, ("b2",))
+            for statement in ("UPDATE managed_lane_batches SET ended = 3 WHERE name = 'b1'",
+                              "UPDATE managed_lane_batches SET pinned_head = 'other' WHERE name = 'b2'",
+                              "DELETE FROM managed_lane_batches"):
+                with self.subTest(statement=statement):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "managed lane batch"):
+                        connection.execute(statement)
+            connection.execute("INSERT INTO managed_lane_batch_lanes VALUES ('b2', 'lane-1', 'head-a', 0, 2)")
+            connection.execute("INSERT INTO lane_handoffs VALUES ('h-1', 'as-1', 'lane-1', 'task-a', 'head-t', 'tip-a', 'b2', 3)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute("INSERT INTO lane_handoffs VALUES ('h-2', 'as-1', 'lane-1', 'task-a', 'head-t', 'tip-a', 'b2', 3)")
+            # One open park per lane, resolved once, never deleted.
+            park = "INSERT INTO lane_parks(id, lane_id, reason, detail_json, created) VALUES (?, 'lane-1', ?, '{}', 4)"
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(park, ("p-0", "pushed"))
+            connection.execute(park, ("p-1", "external-movement"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(park, ("p-2", "refresh-conflict"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute("UPDATE lane_parks SET resolved = 5 WHERE id = 'p-1'")
+            connection.execute("UPDATE lane_parks SET resolved = 5, resolution_json = '{}' WHERE id = 'p-1'")
+            connection.execute(park, ("p-2", "refresh-conflict"))
+            # One open stage per lane, each bound to one readiness record.
+            stage = "INSERT INTO lane_stages(id, batch, lane_id, ready_seq, tip, target_ref, target_head, refreshed_from, created) VALUES (?, 'b2', 'lane-1', ?, 'tip-a', 'refs/heads/dev', 'head-a', ?, 6)"
+            connection.execute(stage, ("s-1", 1, None))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(stage, ("s-2", 2, None))
+            connection.execute("UPDATE lane_stages SET ended = 7, end_reason = 'refreshed' WHERE id = 's-1'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(stage, ("s-2", 1, "s-1"))
+            connection.execute(stage, ("s-2", 2, "s-1"))
+            connection.execute("INSERT INTO lane_publications VALUES ('lane-1', 1, 'lanes/ledger', 'tip-a', NULL, 8)")
+            for statement in ("UPDATE managed_lane_batch_lanes SET joined_tip = 'x'", "DELETE FROM managed_lane_batch_lanes",
+                              "UPDATE lane_handoffs SET head = 'x'", "DELETE FROM lane_handoffs",
+                              "UPDATE lane_parks SET resolved = 9, resolution_json = '{}' WHERE id = 'p-1'", "DELETE FROM lane_parks",
+                              "UPDATE lane_stages SET ended = 9, end_reason = 'again' WHERE id = 's-1'",
+                              "UPDATE lane_stages SET tip = 'x' WHERE id = 's-2'", "DELETE FROM lane_stages",
+                              "UPDATE lane_publications SET tip = 'x'", "DELETE FROM lane_publications"):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        connection.execute(statement)
+            # Tip intents are working records, removed once the tip is recorded.
+            connection.execute("INSERT INTO lane_tip_intents VALUES ('lane-1', 'tip-a', 'tip-b', 'assemble', 'b2', 'h-1', 9)")
+            connection.execute("DELETE FROM lane_tip_intents")
+        backup = sqlite3.connect(next((self.root / "migration-backups").glob("*.sqlite3")))
+        self.assertEqual(backup.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+        backup.close()
+
+    def test_schema20_to21_step_failure_rolls_back(self):
+        self.schema20()
+
+        def fail(point, step):
+            if step["from_version"] == 20:
+                raise RuntimeError("injected managed-lane migration failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected managed-lane"):
+            store.Store(self.path, _migration_hook=fail)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+        names = {row[0] for row in raw.execute("SELECT name FROM sqlite_master")}
+        self.assertFalse(names & set(self.MANAGED_LANE_TABLES))
+        raw.close()
+        with store.Store(self.path) as resumed:
+            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], 21)
+
+    def test_tampered_managed_lane_index_or_guard_is_refused(self):
+        for drop in ("DROP INDEX managed_lane_batches_open", "DROP INDEX lane_parks_open", "DROP INDEX lane_stages_open",
+                     "DROP TRIGGER lane_stages_end_only", "DROP TRIGGER lane_parks_resolve_only",
+                     "DROP TRIGGER managed_lane_batches_end_only", "DROP TRIGGER lane_handoffs_no_update"):
+            with self.subTest(drop=drop):
+                if self.path.exists():
+                    self.path.unlink()
+                with store.Store(self.path):
+                    pass
+                connection = sqlite3.connect(self.path)
+                connection.execute(drop)
+                connection.commit()
+                connection.close()
+                with self.assertRaisesRegex(ValueError, "malformed|unsupported"):
+                    store.Store(self.path)
 
     def test_lane_tables_keep_durable_identity_history_and_order(self):
         with store.Store(self.path) as current:
@@ -350,8 +466,25 @@ class StoreMigrationTests(unittest.TestCase):
         connection.execute("DROP INDEX provenance_park_resolutions_target")
         connection.execute("DROP TABLE provenance_park_resolutions")
 
+    MANAGED_LANE_TABLES = (
+        "managed_lane_batches", "managed_lane_batch_lanes", "lane_tip_intents", "lane_handoffs",
+        "lane_parks", "lane_stages", "lane_publications",
+    )
+
+    @staticmethod
+    def drop_schema21(connection):
+        connection.execute("PRAGMA foreign_keys=OFF")
+        for prefix in store._SCHEMA21_TRIGGER_PREFIXES:
+            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND substr(name, 1, ?) = ?", (len(prefix), prefix)).fetchall():
+                connection.execute(f"DROP TRIGGER {name}")
+        for name in store._SCHEMA21_INDEXES:
+            connection.execute(f"DROP INDEX {name}")
+        for name in reversed(StoreMigrationTests.MANAGED_LANE_TABLES):
+            connection.execute(f"DROP TABLE {name}")
+
     @staticmethod
     def drop_schema20(connection):
+        StoreMigrationTests.drop_schema21(connection)
         connection.execute("PRAGMA foreign_keys=OFF")
         for name in ("session_principals", "lane_attributions"):
             connection.execute(f"DROP TRIGGER {name}_no_update")

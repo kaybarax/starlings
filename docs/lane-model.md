@@ -106,8 +106,9 @@ mode = "managed"
   5, the same as the other unsupported-topology refusals) and code
   `unsupported` and writes nothing, so the opted-in mode is never silently
   replaced by batch lanes. A batch prepared earlier under batch lanes stops
-  the same way once its authority trusts a managed-lane policy: `batch
-  assemble`, `freeze`, `stage` and `plan` refuse it as `unsupported`, and
+  the same way once its authority trusts a managed-lane policy: `task
+  assign`, `task handoff`, `batch assemble`, `lane resolve`, `freeze`,
+  `stage` and `plan` refuse it as `unsupported` and write nothing, and
   its existing plans and receipts are stale because they name the earlier
   policy digest, so `promote`, `release` and `publish` cannot advance it.
 - **API enum.** The frozen API 1.0 `Policy.authorityMode` enum lists
@@ -317,3 +318,300 @@ launcher; they are recorded and checked, not enforced against a misbehaving
 coordinator. The `principal.session.mint` method is declared in the API
 contract but not advertised in `supportedMethods`; exposing it is an API
 minor-version change. Session revocation is not part of this schema.
+
+## Managed-lane operations
+
+**Implemented** in `starlings.managed_lanes` as in-process operations (tests
+in `tests/test_managed_lanes.py`). **Design:** the CLI and API surface for
+them. Every operation first requires that the authority's trusted policy opts
+in to managed lanes; otherwise it refuses with `untrusted-policy` or
+`not-managed-lanes` and writes nothing.
+
+### Lane identity and ownership
+
+- `create_lane` records a lane with an opaque, permanent ID (`lane_` and 32
+  hexadecimal digits) and its first owner. The name is unique per authority;
+  an identical repeat returns the same lane and a different one is refused as
+  `lane-exists`. A lane is looked up by ID or name, never by harness label.
+- `set_owner` reassigns a lane to another principal and harness label by
+  appending to the ownership history. The lane ID, tip history, assignments,
+  reviews and provenance stay attached to the lane ID.
+- `lanes_for_harness` answers "the lanes of a harness" as a query over current
+  owners and active assignments. One harness may run many lanes; a harness
+  may run none.
+
+### Lane tips and rolling batches
+
+- A managed lane's tip is held in the authority at
+  `refs/starlings/@lanes/<lane name>`, a namespace no batch name can reach.
+  The recorded tip (`lane_tips`) is the truth and the ref its projection.
+  Every tip change records an intent, moves the refs in one `update-ref
+  --stdin` transaction that verifies each expected old tip, then appends the
+  tips and removes the intents. A refused transaction writes nothing; an
+  interrupted one is finished or dropped from the intent, and only by a
+  holder of the lane lease. A reader without the lease (for example the
+  pre-check in `open_batch`) never finishes or drops an intent: it reports
+  `write-in-flight` and leaves it to the next lease holder. A lane ref that
+  differs from the record without an intent to explain it parks the lane as
+  `lane-diverged`.
+- `open_batch` reads the integration target head once (the staging branch,
+  or the trunk under trunk-only), records it as the batch's pinned head and
+  brings every named lane in from that head: a new lane is initialized at it,
+  an integrated lane moves to it (cause `refresh`), and a lane carrying
+  unintegrated work keeps its tip and is recorded as carried; it must refresh
+  from the pinned head before it can become ready. `join_lane` adds a lane to
+  an open batch from the same pinned head, even after the target has moved.
+  There is at most one open batch per authority.
+- `end_batch` applies the lifecycle rules above (`lanes.batch_end`) to the
+  recorded state, ends the batch and clears open readiness with reason
+  `batch-ended`; lanes, tips, assignments and parks carry.
+
+### Assignment and handoff
+
+- `assign_task` assigns a task to a lane of the open batch and records the
+  exact lane tip the task starts from (the recorded tip, checked against the
+  authority ref under the lane lease). The worker gets a worktree on branch
+  `starlings-lanes/<lane>/<task>` at that tip in the coordinator object store.
+  A task name has one active assignment per authority (`claimed` otherwise),
+  and task names are unique per authority: a task already included in a lane
+  is never assigned again (`task-included`). A repeated identical assignment
+  returns the same assignment and recreates its worktree if it is missing.
+- `reassign_task` moves a task to another principal or harness label. The new
+  assignment supersedes exactly one earlier assignment and keeps the same
+  start tip; earlier handoffs, attributions and tips stay recorded.
+- `handoff` records a task head for assembly. The head must descend from the
+  task's recorded start tip and differ from it (`ancestry` otherwise); this
+  replaces the 0.2 rule that a head descends from the batch base. The head is
+  fetched from the task branch into the authority and pinned by
+  `refs/starlings/@tasks/<lane>/<task>`. A task already included in its lane
+  takes no further handoff.
+
+### Assembly
+
+`assemble` includes reviewed task handoffs into a lane under the lane lease
+(`managed-lane:<authority>:<lane ID>`). A second assembler of the same lane is
+refused as `lease-held`; lanes are assembled independently. Pending handoffs
+(the latest handoff of each active assignment whose task is not yet included)
+are taken in handoff order. A handoff is included only when its exact head
+has a passing review (see the review seam below), touches no path the
+policy's `[assembly] excluded` globs name, and merges cleanly with the lane
+tip: a head that descends from the tip becomes the tip, otherwise a merge
+commit of tip and head does. Each inclusion is its own compare-and-swap tip
+write whose operation ID is the handoff ID, which is how a task is known to
+be included. A writer whose lease was taken over fails the swap
+(`lane-moved`) or the record (`lease-lost`) and records nothing; an
+interrupted write is finished by the next lease holder. Skipped handoffs
+stay pending with `unreviewed`, `review-not-passed`, `excluded-path` or
+`conflict`. A parked or staged lane is not assembled.
+
+**Review seam.** `review_satisfied(store, lane_id, task, head)` answers
+`(ok, reason)`: at least one recorded reviewer of the exact lane, task and
+head, and every recorded verdict `pass` (`principals.record_review` already
+refuses the head's authors). Review binding replaces this function without
+changing its callers.
+
+### Ready state and first-ready order
+
+Managed lanes are never frozen. `mark_ready` records, under the lane lease,
+that the lane's exact current tip is ready to stage against the current
+integration target head. It refuses (`not-ready`, with reasons) a parked lane,
+a tip the target already contains (`nothing-to-stage`), a tip that does not
+contain the target head (`refresh-required`), pending handoffs
+(`handoff-pending`), any lane tip not yet in the target whose review is not
+satisfied (an assembled task head, or a refresh resolution reviewed under the
+task name `@refresh`), and unsatisfied prerequisites (see the dependency seam
+below). A repeat for the same tip and target head returns the same record; a
+readiness against an older target head is cleared as `superseded`. Readiness
+is cleared when the lane tip moves (`tip-moved`), when the lane stages
+(`staged`) and at a batch end (`batch-ended`), and a lane becomes ready again
+with new work: the ready state is reusable.
+
+`stage` takes the staging lease, which is the integration target's lease
+(`target:<authority>:<target ref>`, shared with batch-lane staging and
+promotion, and refused while a release window is unresolved). Only while it
+holds that lease does it read the open readiness of the batch's lanes in
+recorded first-ready order (`first_ready`, then the durable sequence), not
+lane names or join order, so lanes that became eligible at the same instant
+are ordered by the sequence the store assigned. A second stager is refused as
+`lease-held`. Like batch-lane staging, `stage` is also refused while durable
+stage requests are queued behind a release window
+(`staging_queue.require_no_backlog`). Each candidate is revalidated
+immediately before staging under its lane lease; a stale one loses its
+readiness with the reason and the next is considered. A lane whose lease
+another operation holds is not stale: `stage` stops with `blocked/lease-held`
+naming that lane and stages nothing, so a later lane never overtakes a lane
+that is still validly first-ready. At most one lane is staged per call: the
+stage records the exact lane tip and target head and the readiness record it
+came from. Open stages whose tip the target now contains end as `landed`.
+
+**Open: landing.** Nothing in these operations lands a staged candidate on the
+integration target. A stage is a recorded candidate only; wiring
+`lane_stages` into the gated promotion path (plan, run, check, `promote`) is
+open and belongs to the managed-lane exit trial or the closure work. Until
+then a stage ends as `landed` only when the target comes to contain its tip
+by other means.
+
+### Revalidation before staging
+
+`revalidate` runs for each candidate in first-ready order, under both the
+staging lease and the lane lease, after the order is read and immediately
+before the stage is recorded. It rechecks every input readiness rested on and
+reports each stale one:
+
+- readiness: the record is still open (`readiness-cleared`, with why), the
+  batch is still open (`batch-ended`) and the lane still in it;
+- candidate: the authority lane ref equals the recorded tip (an unexplained
+  difference parks the lane as `lane-diverged`), the lane is unparked
+  (`lane-parked`) and the tip is the ready tip (`candidate-moved`);
+- review: every lane tip not yet in the target still has a satisfied review
+  (`review-stale`);
+- dependencies: the prerequisite seam still answers satisfied
+  (`prerequisites-unsatisfied`);
+- target: the integration target head is still the ready target head
+  (`target-moved`).
+
+A stale candidate loses its readiness with the first reason and the next lane
+in order is considered.
+
+**Dependency seam.** `prerequisites_satisfied(ctx, gov, lane_row)` answers
+`(ok, reasons)` and is called by `mark_ready` and `revalidate`. This version
+has no dependency graph and always answers satisfied; the dependency graph
+replaces the function without changing its callers.
+
+### Refresh from a moved target
+
+`refresh` takes a moved integration target into one lane without ending the
+batch. It is refused while the target is parked or stage requests are queued,
+holds the staging lease and then the lane lease, ends open stages
+the target now contains as `landed`, and then:
+
+- a lane tip the target contains fast-forwards to the target head;
+- a clean merge whose lane changes and target changes (both measured from
+  their merge base) touch disjoint paths leaves every reviewed lane change
+  exactly as reviewed, so the merge commit is written at once (cause
+  `refresh`) with no new review. A lane staged against the old target head is
+  re-staged on the refreshed tip in the same first-ready position, and the new
+  stage's `refreshed_from` names the stage it replaces (which ends as
+  `refreshed`). Re-staging is staging: the batch, park, review and
+  prerequisite checks of revalidation run first, and if any fails the stage
+  ends as `refresh-stale` instead (the result lists why) and the lane is made
+  ready and staged again through the normal path. A criss-cross history with
+  more than one merge base is never treated as clean: it parks for review;
+- a merge that conflicts parks the lane as `refresh-conflict`, and a clean
+  merge over paths both sides changed parks it as `refresh-review`. The lane
+  tip does not move, readiness is cleared and any open stage ends as
+  `refresh-parked`. The result names a resolution branch and worktree on the
+  parked tip with the target head fetched beside it.
+
+`submit_resolution` submits a resolution head for a refresh park. The head
+must descend from both the parked lane tip and the recorded target head. The
+resolver (`actor`, with the `worker` role) is recorded as an author of that
+exact head under the task name `@refresh`, so the resolver's own review of it
+is refused, and the head is pinned at
+`refs/starlings/@resolutions/<lane>/<park ID>`. `resolve_refresh` clears the
+park only with that submitted head and an exact passing review of it under
+`@refresh` by someone other than its authors. The head becomes the lane tip
+(cause `resolve`), the park is resolved, and the lane is marked ready and
+staged again through the normal path; readiness and revalidation keep
+requiring that review.
+
+### Publication
+
+- With `publication = "mirror"` (managed lanes under a mirror authority),
+  `publish_lanes` publishes each lane's recorded tip as the upstream branch
+  `lanes/<lane name>`. Agents never push lane branches; the authority does,
+  with one atomic, non-forced push of every lane whose upstream branch still
+  holds the value the authority last published there (or is absent before the
+  first publication). Each publication is recorded in `lane_publications`
+  with the remote value the push replaced, as the upstream reported it in
+  the push's porcelain output (not only the value read before the push). A
+  refused push publishes and records
+  nothing (`publish-refused`). A branch that already holds the authority's
+  recorded tip without a record (a push that landed before its record) is
+  recorded as recovered.
+- A managed-lane mirror policy whose targets are `lanes` or start with
+  `lanes/` would collide with the published lane branches. Policy validation
+  refuses it, so it can never be trusted; the operations also refuse it
+  (`lane-branch-collision`) as a second check.
+- `publish_lanes` pushes `lanes/*` branches only. It is not serialized against
+  an open release window because it writes no release or staging ref.
+- With a local-bare authority (`publication = "authority"`) the lane refs are
+  authority refs only and `publish_lanes` pushes nothing.
+- The network commands (`ls-remote`, `fetch`, `push`) are in `upstream.py`
+  (`lane_branch_heads`, `fetch_lane_branches`, `push_lane_branches`).
+
+### Verification on every sync
+
+`verify_lanes` checks every managed lane against the record, and `authority
+sync` runs it after every successful sync when the trusted policy opts in to
+managed lanes (the sync result then carries a `lanes` section; a default
+policy's sync result is unchanged). The targets are synced and journalled
+first, so a lane check that cannot finish (for example a failed `ls-remote`)
+never fails the sync: the `lanes` section carries `error` instead and the
+next sync checks again. The `lanes` section is not part of the frozen API 1.0
+`authority.sync` result; the service mapping drops it until a later API minor
+version exposes it.
+
+- Each lane is checked under its lane lease, so only a lease holder finishes
+  or drops an in-flight write and records a recovered publication. A lane
+  whose lease another operation holds is listed under `deferred` and checked
+  on the next sync.
+- The authority lane ref must equal the recorded tip; otherwise the lane is
+  parked as `lane-diverged`.
+- With mirror publication each upstream lane branch must hold the tip the
+  authority last published there, or the authority's own current tip (a
+  publication that landed before its record, which is then recorded). Any
+  other value is movement the authority did not make. The lane is parked as
+  `external-movement` with how it moved: `merge-into-lane` (a merge whose
+  first parent is the published tip, as a provider pull-request merge makes;
+  the merged parents are listed), `fast-forward` (commits pushed directly),
+  `rewind`, `rewrite` (a force-push), `created` or `deleted`.
+- Nothing read from the upstream becomes a lane tip. A parked lane is not
+  republished over the outside change, and other lanes are unaffected. An
+  open park is kept, not duplicated, on the next sync.
+- Only branches of lanes that have a tip are checked. An upstream `lanes/<x>`
+  branch with no matching lane is not reported in this version.
+
+### Resolving movement parks
+
+`resolve_lane_park(ctx, authority, lane, action=..., context=..., reason=...)`
+resolves a `lane-diverged` or `external-movement` park. It needs the
+`coordinator` role. Every attempt is written to the audit log as a
+`lane-park-resolution` event: `denied` for a missing role, `refused` with the
+refusal code for any later refusal, `intent` before a discard moves an
+authority lane ref, and `resolved`. The park must still describe the current
+state (`park-outdated` otherwise) and nothing else is written on a refusal.
+
+- `discard` keeps the recorded lane tip. A diverged authority lane ref is moved
+  back to it in one compare-and-swap transaction that also keeps the outside
+  commit at `refs/discarded/lanes/<lane>/<park ID>`. If that write landed but
+  the resolution was not recorded (a crash in between), a repeated discard
+  sees the ref at the recorded tip with the outside commit kept, and resolves
+  and audits the park. Starlings never
+  force-pushes an upstream lane branch: an `external-movement` park resolves
+  only once the branch again holds the tip the authority last published there
+  (the operator restores it; `upstream-still-moved` until then), or once it is
+  absent, in which case the recorded tip is pushed again (a non-forced create)
+  and recorded.
+- `accept` makes the outside commit the lane tip with cause `accept-external`
+  (for an upstream branch, after checking the branch still holds it and
+  fetching it, and recording it as the published value). The accepting
+  coordinator is recorded as an author of that exact head under the task name
+  `@external`, so the lane cannot be ready until someone else records a
+  passing review of it there.
+
+### Operation tables
+
+Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`
+(tests in `tests/test_store_migrations.py`), adds the records the operations
+write beside the schema-19 lane tables:
+
+| Table | Holds | Mutability |
+| --- | --- | --- |
+| `managed_lane_batches` | A rolling batch: authority, integration target ref, the pinned shared head, policy digest | Ended once; one open batch per authority |
+| `managed_lane_batch_lanes` | Which lanes joined a batch, with the tip each joined at and whether it carried unintegrated work | Immutable |
+| `lane_tip_intents` | The one in-flight lane tip write per lane (old tip, new tip, cause), recorded before the ref update | Working record, removed when the tip is recorded or the write is dropped |
+| `lane_handoffs` | A task head handed off from an exact assignment and its start tip | Immutable |
+| `lane_parks` | Why a lane is parked (`lane-diverged`, `external-movement`, `refresh-conflict`, `refresh-review`) and the explanation | Resolved once; one open park per lane |
+| `lane_stages` | A staged lane candidate: exact lane tip and target head, the first-ready record it was chosen from, and the stage it refreshed | Ended once; one open stage per lane |
+| `lane_publications` | Each lane branch tip the authority published upstream, with the remote value it replaced | Append-only |
