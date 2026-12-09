@@ -714,6 +714,15 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
             except Failure as exc:
                 observed, read_error = None, exc.message
             state = _classify(updates, observed)
+            # A verified lane branch is not in the push: Git never sends an
+            # up-to-date ref, so no lease can fence it inside the upstream's
+            # atomic transaction. Its read-back right after the push must
+            # still show the verified value; a branch that moved meanwhile
+            # makes the publication ambiguous, never applied.
+            moved_verified = [item["remote"] for item in updates if item["new"] == item["old"]
+                              and observed is not None and observed.get(item["remote"]) != item["new"]]
+            if state == "applied" and moved_verified:
+                state = "ambiguous"
             if state == "not-applied" and status == 0:
                 # A push that reported success must show its values; anything else is not decisive.
                 state = "ambiguous"
@@ -722,6 +731,8 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
                 # whatever else moved the upstream refs meanwhile.
                 state = "not-applied"
             outcome = {"push": {"status": status, "refs": porcelain}, "observed": observed}
+            if moved_verified:
+                outcome["verifiedMoved"] = moved_verified
             if read_error is not None:
                 outcome["readError"] = read_error[:500]
             also = _lane_publication_writer(ctx, lane_rows, lane_leases, updates, outcome) if state == "applied" else None

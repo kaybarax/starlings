@@ -887,7 +887,13 @@ that call it.
   branch holds exactly the tip the authority last published there), the lane
   ref is verified rather than pushed: the journal records it with `new`
   equal to `old` (that later tip) and `staged` naming the staged tip, the
-  target is published alone, and no lane publication is recorded again. Its branch must not collide with a configured
+  target is published alone, and no lane publication is recorded again. Git
+  never sends an up-to-date ref in a push, so a verified lane branch cannot be
+  fenced inside the upstream's atomic transaction (not even by a lease whose
+  old and new values are equal); instead its read-back right after the push
+  must still show the verified value, and a branch that moved meanwhile makes
+  the publication `ambiguous` (the outcome names it under `verifiedMoved`).
+  A later `reconcile` decides by the refs the push moves. Its branch must not collide with a configured
   target (`lane-publication-unsupported`). The journal names each item
   twice, the authority ref (`ref`) and the upstream ref (`remote`). The
   upstream target must still hold the stage's expected old value; a lane

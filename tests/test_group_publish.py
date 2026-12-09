@@ -424,6 +424,28 @@ class GroupPublicationTests(GroupPublishCase):
         (self.upstream / "refs" / "heads" / "dev.lock").unlink()
         self.assertEqual(self.publish()["state"], "applied")
 
+    def test_a_verified_lane_branch_that_moves_during_the_push_makes_the_publication_ambiguous(self):
+        # Git never sends an up-to-date ref, so a verified lane branch cannot
+        # be fenced inside the atomic push; its read-back decides instead.
+        advanced = self.beyond(self.ledger_tip, "ledger advances after the group stage")
+        self.authority.move_lane("ledger", advanced)
+        managed_lanes.publish_lanes(self.authority.ctx, str(self.repository))
+        outside = self.beyond(advanced, "someone else moves the upstream lane branch")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{outside}:refs/heads/scratch-outside")
+
+        def move_branch(name, data):
+            if name == "group-before-push":
+                git(self.upstream, "update-ref", REMOTE_LANE, outside, advanced)
+
+        with self.assertRaises(GroupError) as caught:
+            self.publish(hook=move_branch)
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("ambiguous_publication", "ambiguous"))
+        row = self.only("publish")
+        self.assertEqual((row["state"], row["outcome"]["verifiedMoved"]), ("ambiguous", [REMOTE_LANE]))
+        # The target push itself went through; nothing records the lane branch as published again.
+        self.assertEqual((self.remote("refs/heads/dev"), self.remote(REMOTE_LANE)), (self.candidate["commit_id"], outside))
+        self.assertEqual(managed_lanes.last_publication(self.store.connection, "ledger")["tip"], advanced)
+
     def test_a_lost_lane_lease_is_caught_right_before_the_push(self):
         def take_lane_leases(name, data):
             if name == "group-before-push":
