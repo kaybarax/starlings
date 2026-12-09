@@ -16,7 +16,7 @@ from . import __version__
 from . import audit, batches, demo, diagnose, enforcement, examples, gitops, promotion, runner, signer, upstream, verifier
 from . import release as release_flow
 from . import cli_client, cli_authority, cli_governance, cli_queue_window, cli_release
-from . import cli_inspection
+from . import cli_inspection, cli_lanes
 from .adapters import host as adapters_host
 from .adapters import templates as adapters_templates
 from .gitops import GitError
@@ -208,7 +208,7 @@ def parser():
         command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR; default: ~/.local/state/starlings/projects/<project> for the starlings.toml in --directory)")
     for command in (init, policy, doctor, prepare, assign, handoff, assemble, resolve, freeze, stage, status, inspect_operation, inspect_window, signer_init, plan, run, cancel, check, approve, revoke, promote, recover, enqueue, diagnose_cmd, protect, templates_github, sync, publish, discard, release_cmd):
         command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
-    for command in (baseline, accept_history, weakening_approve, weakening_revoke):
+    for command in (baseline, accept_history, weakening_approve, weakening_revoke, *cli_lanes.add_parsers(commands, Parser)):
         command.add_argument("--state-dir", type=Path, default=Path(os.environ["STARLINGS_STATE_DIR"]) if os.environ.get("STARLINGS_STATE_DIR") else None, help="absolute private state root (or STARLINGS_STATE_DIR)")
         command.add_argument("--directory", type=Path, default=Path.cwd(), help="existing project directory")
     return result
@@ -398,6 +398,8 @@ def perform(args, json_output=False):
         return cli_queue_window.enqueue(args)
     if args.command == "inspect":
         return cli_inspection.perform(args)
+    if args.command in ("lanes", "session"):
+        return cli_lanes.perform(args)
     if args.command in ("batch", "task", "lane", "stage", "status", "signer", "plan", "run", "cancel", "check", "approve", "revoke", "promote", "recover", "diagnose", "authority", "release") or (args.command == "policy" and args.action == "trust"):
         return batch_command(args)
     root = args.directory.resolve(strict=True)
