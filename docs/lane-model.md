@@ -576,13 +576,18 @@ version exposes it.
 
 `resolve_lane_park(ctx, authority, lane, action=..., context=..., reason=...)`
 resolves a `lane-diverged` or `external-movement` park. It needs the
-`coordinator` role, and every attempt, refused or resolved, is written to the
-audit log as a `lane-park-resolution` event. The park must still describe the
-current state (`park-outdated` otherwise) and nothing is written on a refusal.
+`coordinator` role. Every attempt is written to the audit log as a
+`lane-park-resolution` event: `denied` for a missing role, `refused` with the
+refusal code for any later refusal, `intent` before a discard moves an
+authority lane ref, and `resolved`. The park must still describe the current
+state (`park-outdated` otherwise) and nothing else is written on a refusal.
 
 - `discard` keeps the recorded lane tip. A diverged authority lane ref is moved
   back to it in one compare-and-swap transaction that also keeps the outside
-  commit at `refs/discarded/lanes/<lane>/<park ID>`. Starlings never
+  commit at `refs/discarded/lanes/<lane>/<park ID>`. If that write landed but
+  the resolution was not recorded (a crash in between), a repeated discard
+  sees the ref at the recorded tip with the outside commit kept, and resolves
+  and audits the park. Starlings never
   force-pushes an upstream lane branch: an `external-movement` park resolves
   only once the branch again holds the tip the authority last published there
   (the operator restores it; `upstream-still-moved` until then), or once it is

@@ -1582,7 +1582,7 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
     The park must still describe the current state; anything that moved since
     is refused and nothing is written.
     """
-    from . import audit, principals, upstream
+    from . import audit, principals
 
     check_text(reason, "--reason")
     if action not in ("discard", "accept"):
@@ -1600,8 +1600,20 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
                      parkReason=park["reason"] if park else None, action=action, reviewReason=reason, outcome=outcome, **fields)
 
     if not allowed:
-        audited("denied")
+        audited("denied", refusalCode="policy_denied")
         raise Failure("blocked", "policy_denied", "resolving a lane park requires the coordinator role")
+    try:
+        return _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, audited, owner, seconds)
+    except Failure as exc:
+        # Every refused attempt is audited, not only the role denial.
+        audited("refused", refusalCode=exc.code)
+        raise
+
+
+def _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, audited, owner, seconds):
+    from . import audit, principals, upstream
+
+    c = ctx.store.connection
     if park is None or park["reason"] not in ("lane-diverged", "external-movement"):
         raise Failure("blocked", "no-movement-park", f"lane {row['name']!r} has no open lane-diverged or external-movement park", {"park": park_view(park)})
     detail = json.loads(park["detail_json"])
@@ -1615,13 +1627,23 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
         resolution = {"action": action, "reason": reason, "by": context.principal_id}
         if park["reason"] == "lane-diverged":
             observed = detail["observed"]
-            if actual != observed or recorded != detail["recorded"]:
+            kept = f"{DISCARDED_REF_PREFIX}{row['name']}/{park['id']}"
+            # A discard interrupted after its ref write: the ref is back at the
+            # recorded tip and the outside commit is kept, so only the park
+            # resolution and its audit remain to be written.
+            restored = (action == "discard" and recorded == detail["recorded"] and actual == recorded
+                        and (observed is None or gitops.ref_value(gov.authority, kept) == observed))
+            if not restored and (actual != observed or recorded != detail["recorded"]):
                 raise Failure("stale", "park-outdated", f"{ref} or the recorded tip changed since the park; nothing was written",
                               {"ref": actual, "recorded": recorded, "park": park_view(park)})
-            if action == "discard":
+            if restored:
+                resolution.update({"tip": recorded, "discarded": observed, "recovered": True})
+            elif action == "discard":
                 updates = [(ref, recorded, observed or gitops.zero(gov.authority))]
                 if observed is not None:
-                    updates.append((f"{DISCARDED_REF_PREFIX}{row['name']}/{park['id']}", observed, gitops.zero(gov.authority)))
+                    updates.append((kept, observed, gitops.zero(gov.authority)))
+                # Journal before write: the intent is audited before the ref moves.
+                audited("intent", recordedTip=recorded, observedTip=observed)
                 ok, error = gitops.ref_transaction(gov.authority, [], updates, "starlings: discard outside lane movement")
                 if not ok:
                     raise Failure("stale", "lane-moved", f"{ref} moved during the resolution; nothing was written", {"error": error})

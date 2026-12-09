@@ -1054,7 +1054,7 @@ class LaneParkResolutionTests(LaneWorkCase):
         with self.fixture.context() as ctx:
             return [json.loads(row["record"]) for row in ctx.store.connection.execute("SELECT record FROM audit_events WHERE event = 'lane-park-resolution' ORDER BY rowid")]
 
-    def test_only_a_coordinator_resolves_a_park_and_every_attempt_is_audited(self):
+    def test_only_a_coordinator_resolves_a_park_and_the_denial_is_audited(self):
         self.diverge()
         status, failure = self.resolve("alpha", "discard", roles=("worker",), principal="worker-9")
         self.assertEqual((status, failure.code), ("blocked", "policy_denied"))
@@ -1093,6 +1093,48 @@ class LaneParkResolutionTests(LaneWorkCase):
         status, failure = self.resolve("alpha", "accept")
         self.assertEqual((status, failure.code), ("stale", "park-outdated"))
         self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+
+    def test_a_discard_interrupted_after_its_ref_write_is_resolved_on_retry(self):
+        tip, outside = self.diverge()
+        real = managed_lanes.gitops.ref_transaction
+
+        def crash_after_ref_write(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("killed after the discard's ref write")
+
+        with mock.patch.object(managed_lanes.gitops, "ref_transaction", crash_after_ref_write), self.assertRaises(RuntimeError):
+            self.resolve("alpha", "discard")
+        # The ref is restored and the outside commit kept, but the park is still open.
+        park_id = self.ok("lane_view", "alpha")["park"]["id"]
+        self.assertEqual(self.ref("alpha"), tip)
+        self.assertEqual(git(self.fixture.authority, "rev-parse", f"refs/discarded/lanes/alpha/{park_id}"), outside)
+        self.assertEqual([event["outcome"] for event in self.audit_events()], ["intent"])
+        # Accepting is now outdated; discarding again recognises the restore and resolves.
+        status, failure = self.resolve("alpha", "accept")
+        self.assertEqual((status, failure.code), ("stale", "park-outdated"))
+        status, resolved = self.resolve("alpha", "discard")
+        self.assertEqual((status, resolved["tip"], resolved["discarded"], resolved["recovered"]), ("ok", tip, outside, True))
+        self.assertIsNone(self.ok("lane_view", "alpha")["park"])
+        events = self.audit_events()
+        self.assertEqual([(event["outcome"], event.get("refusalCode")) for event in events], [("intent", None), ("refused", "park-outdated"), ("resolved", None)])
+        self.assertEqual({event["parkId"] for event in events}, {park_id})
+
+    def test_every_refused_attempt_after_the_role_check_is_audited(self):
+        status, failure = self.resolve("alpha", "discard")
+        self.assertEqual((status, failure.code), ("blocked", "no-movement-park"))
+        tip, outside = self.diverge()
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("alpha"), self.pinned)
+        status, failure = self.resolve("alpha", "accept")
+        self.assertEqual(failure.code, "park-outdated")
+        with self.fixture.context() as ctx:
+            held = ctx.store.acquire(f"managed-lane:{self.fixture.authority}:{self.ids['alpha']}", "other-operation", 600)
+        status, failure = self.resolve("alpha", "discard")
+        self.assertEqual(failure.code, "lease-held")
+        with self.fixture.context() as ctx:
+            ctx.store.release(held)
+        self.assertEqual([(event["outcome"], event["refusalCode"], event["principalId"]) for event in self.audit_events()],
+                         [("refused", "no-movement-park", "coordinator-1"), ("refused", "park-outdated", "coordinator-1"),
+                          ("refused", "lease-held", "coordinator-1")])
 
 
 class PolicyCollisionTests(unittest.TestCase):
