@@ -198,18 +198,23 @@ def remote_refs(authority, url, refs):
 
 
 def push_atomic(authority, url, updates):
-    """One atomic push of ``updates`` ``(ref, new, expected_old)`` with an exact-value lease per ref.
+    """One atomic fast-forward push of ``updates`` ``(remote_ref, new, expected_old)`` with an exact-value lease per ref.
 
-    Each ref carries ``--force-with-lease=<ref>:<expected_old>`` and no ``+``
-    refspec: the push succeeds only if every upstream ref still holds exactly
-    its expected value, and then it may move a ref to any value, including a
-    non-fast-forward. The lease is the exact-value fence, not a fast-forward
-    check: callers must check that each update fast-forwards from its
-    expected value before pushing, as ``publish`` and
-    ``group_publish.publish_group`` do. Returns ``(returncode, porcelain)``: the push status and the per-ref
-    porcelain lines ``{ref: {"flag": ..., "summary": ...}}`` Git reported.
-    Nothing is retried. An expected old value of None means the ref must not
-    exist upstream.
+    ``remote_ref`` is the upstream ref name and ``new`` an exact object in
+    the authority; the refspec is ``<new>:<remote_ref>``, so a caller maps
+    any authority ref to its upstream name (``group_publish`` publishes
+    ``refs/starlings/@lanes/<name>`` as ``refs/heads/lanes/<name>``). Each
+    ref carries ``--force-with-lease=<remote_ref>:<expected_old>``, the lease
+    on the upstream name, and no ``+`` refspec: the push succeeds only if
+    every upstream ref still holds exactly its expected value, and then it
+    may move a ref to any value, including a non-fast-forward. The lease is
+    the exact-value fence, not a fast-forward check: callers must check that
+    each update fast-forwards from its expected value before pushing, as
+    ``publish`` and ``group_publish.publish_group`` do, which makes the push
+    fast-forward only. Returns ``(returncode, porcelain)``: the push status
+    and the per-ref porcelain lines ``{remote_ref: {"flag": ..., "summary":
+    ...}}`` Git reported. Nothing is retried. An expected old value of None
+    means the ref must not exist upstream.
     """
     leases = [f"--force-with-lease={ref}:{old or ''}" for ref, _, old in updates]
     refspecs = [f"{new}:{ref}" for ref, new, _ in updates]

@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from fixtures import git
-from starlings import batches, principals, verifier
+from starlings import batches, managed_lanes, principals, verifier
 from starlings.policy import preset, render
 from starlings.service import AuthorityContext, ModeConfiguration
 
@@ -123,14 +123,17 @@ class Authority:
         return self.head()
 
     def lane(self, lane_id, tip):
+        """Record a lane named ``lane_id`` at ``tip``, with its authority lane ref as the managed-lane operations keep it."""
         with self.store.transaction() as c:
             c.execute("INSERT INTO lane_identities VALUES (?, ?, ?, 'coordinator', 1)", (lane_id, str(self.repository), lane_id))
             c.execute("INSERT INTO lane_tips VALUES (?, 1, ?, NULL, 'initialize', 'b1', NULL, 1)", (lane_id, tip))
+        git(self.repository, "update-ref", managed_lanes.lane_ref(lane_id), tip)
 
     def move_lane(self, lane_id, tip, cause="assemble"):
         with self.store.transaction() as c:
             seq, previous = c.execute("SELECT seq, tip FROM lane_tips WHERE lane_id = ? ORDER BY seq DESC LIMIT 1", (lane_id,)).fetchone()
             c.execute("INSERT INTO lane_tips VALUES (?, ?, ?, ?, ?, 'b1', NULL, ?)", (lane_id, seq + 1, tip, previous, cause, self.clock()))
+        git(self.repository, "update-ref", managed_lanes.lane_ref(lane_id), tip)
 
     def session(self, session_id, roles=("worker",), harness="harness-a"):
         grant = principals.mint_session(self.store, self.context, session_id=session_id, roles=list(roles),

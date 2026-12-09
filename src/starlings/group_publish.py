@@ -1,11 +1,18 @@
 """All-or-nothing staging and publication of an atomic stage group.
 
-Staging a group moves the integration target (and, optionally, the managed
-lane refs of its member lanes) from the exact values the combined candidate
-was built on to the candidate's values, in one local ``git update-ref
---stdin`` transaction: every ref moves or none does. Publishing a staged
-group copies exactly those ref values to the upstream in one atomic push
-with a lease on every ref, so the upstream also takes all of them or none.
+Staging a group moves the integration target from the exact head the
+combined candidate was built on to the candidate's commit in one local ``git
+update-ref --stdin`` transaction, which can also verify the authority lane
+refs of member lanes (``refs/starlings/@lanes/<name>``) at the member tips the
+candidate was built from: the target moves only if every named lane ref still
+holds its tip. Lane tips move only through the managed-lane tip writes
+(``managed_lanes.write_tips``), so a group never moves one. Publishing a staged
+group copies the target and every verified lane to the upstream in one atomic
+push with a lease on every upstream ref: the target under its own name, each
+lane as its published lane branch ``refs/heads/lanes/<name>``, so the
+upstream also takes all of them or none. Each published lane branch is
+recorded in the managed-lane publication records, which ``authority sync``
+verifies, so a group publication is never mistaken for outside movement.
 
 Both steps pass the same authority guards as the other writes to protected
 targets. The stage holds the integration target's lease
@@ -19,8 +26,8 @@ new head. The publication holds every target lease
 (``upstream.target_leases``), takes its upstream only from the trusted
 policy, and runs only when the trusted policy opts in to managed lanes with
 a mirror authority. Only ``promote`` writes the release branch: a group
-writes the integration target and its members' own lane refs, nothing else,
-and every ref only fast-forwards.
+writes the integration target and publishes its members' own lane branches,
+nothing else, and every ref only fast-forwards.
 
 Both steps follow the promotion and upstream journal discipline. Intent is
 committed to ``lane_group_publications`` before the write; the outcome is
@@ -38,13 +45,14 @@ it or a coordinator records an operator ``resolve`` with a review.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import re
 import secrets
 
-from . import enforcement, gitops, lane_deps, promotion, provenance, release_windows, stage_groups, upstream
+from . import enforcement, gitops, lane_deps, managed_lanes, promotion, provenance, release_windows, stage_groups, upstream
 from .batches import Failure, _guard_staging_provenance, default_owner, stage_write_admission
 from .contracts import Assembly, Candidate, name as contract_name
 from .policy import effective_targets, lane_mode, managed_topology
@@ -55,16 +63,19 @@ from .verifier import current_trust, trusted_policy
 PUBLISH_AUTHORITY = "coordinator"
 PUBLISH_METHOD = "authority.publish"
 RECOVERY_METHOD = "recovery.reconcile"
-# The managed lane branch of a member lane. The single place that names the
-# namespace; it is the only kind of ref a group writes besides its target.
-MANAGED_LANE_REF_PREFIX = "refs/heads/lanes/"
-_REF = re.compile(r"refs/[A-Za-z0-9._/-]+")
+_REF = re.compile(r"refs/[A-Za-z0-9._/@-]+")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
-def member_lane_ref(lane_name):
-    """The managed lane ref of a member lane named ``lane_name``."""
-    return MANAGED_LANE_REF_PREFIX + lane_name
+def _lane_name(ref):
+    """The lane name of an authority lane ref (``managed_lanes.lane_ref``), or None for any other ref."""
+    return ref[len(managed_lanes.LANE_REF_PREFIX):] if ref.startswith(managed_lanes.LANE_REF_PREFIX) else None
+
+
+def _remote_name(ref):
+    """The upstream name of a staged ref: a lane ref publishes as its lane branch, the target as itself."""
+    name = _lane_name(ref)
+    return ref if name is None else "refs/heads/" + managed_lanes.lane_branch(name)
 
 
 def _publication(row):
@@ -114,13 +125,24 @@ def _validate_updates(updates):
         seen.add(update[0])
 
 
+def _read_name(item):
+    """The name a journal item is read back under: its upstream name for a publication, else its ref."""
+    return item.get("remote", item["ref"])
+
+
 def _classify(updates, observed):
-    """``applied``, ``not-applied`` or ``ambiguous`` from a read-back of every updated ref."""
+    """``applied``, ``not-applied`` or ``ambiguous`` from a read-back of every ref the write moves.
+
+    A verified ref (new equal to old) is not evidence either way: an atomic
+    transaction or push that moved its other refs verified it, and one that
+    did not move them wrote nothing.
+    """
     if observed is None:
         return "ambiguous"
-    if all(observed.get(item["ref"]) == item["new"] for item in updates):
+    moving = [item for item in updates if item["new"] != item["old"]] or updates
+    if all(observed.get(_read_name(item)) == item["new"] for item in moving):
         return "applied"
-    if all(observed.get(item["ref"]) == item["old"] for item in updates):
+    if all(observed.get(_read_name(item)) == item["old"] for item in moving):
         return "not-applied"
     return "ambiguous"
 
@@ -220,22 +242,34 @@ def _lane_names(store, value):
 
 
 def _check_extra_updates(store, repository, value, policy, extra_updates):
-    """Allow only fast-forwards of this group's own member lane refs to their candidate tips."""
+    """Allow only this group's own member lane refs, each verified at its member tip in the candidate.
+
+    The one exception to the refusal of private ``refs/starlings/`` refs is a
+    member's own authority lane ref (``managed_lanes.lane_ref``). A group never
+    moves it: its expected old value must be its new value, the member tip,
+    so the stage verifies it in the same transaction and its publication
+    pushes that tip to the member's lane branch.
+    """
     gated = {f"refs/heads/{branch}" for branch in effective_targets(policy)}
-    allowed = {member_lane_ref(name): member for member in value["members"]
+    allowed = {managed_lanes.lane_ref(name): member for member in value["members"]
                for name in [_lane_names(store, value)[member["laneId"]]] if name is not None}
     for ref, new, old in extra_updates:
         if ref == value["target_ref"]:
             raise GroupError("invalid_request", "the target ref is updated by the group itself", "target-in-extra-updates")
-        if ref in gated or ref.startswith("refs/starlings/"):
-            raise GroupError("policy_denied", f"{ref} is a gated or private ref; a group writes only its target and its members' lane refs, and only promote writes the release branch", "gated-ref", {"ref": ref})
         member = allowed.get(ref)
+        if member is None and (ref in gated or ref.startswith("refs/starlings/")):
+            raise GroupError("policy_denied", f"{ref} is a gated or private ref; a group writes only its target and verifies only its members' lane refs, and only promote writes the release branch", "gated-ref", {"ref": ref})
         if member is None:
-            raise GroupError("policy_denied", f"{ref} is not the managed lane ref of a member of this group", "ref-not-allowed", {"ref": ref})
+            raise GroupError("policy_denied", f"{ref} is not the authority lane ref of a member of this group", "ref-not-allowed", {"ref": ref})
         if new != member["tip"]:
-            raise GroupError("invalid_request", f"{ref} may move only to its member's tip {member['tip']} in the candidate", "lane-ref-not-member-tip", {"ref": ref})
-        if old is not None and (gitops.resolve(repository, old) != old or not gitops.is_ancestor(repository, old, new)):
-            raise GroupError("policy_denied", f"{ref} would not fast-forward from {old} to {new}", "non-fast-forward", {"ref": ref})
+            raise GroupError("invalid_request", f"{ref} may only be verified at its member's tip {member['tip']} in the candidate", "lane-ref-not-member-tip", {"ref": ref})
+        if old != new:
+            raise GroupError("policy_denied", f"{ref} moves only through managed-lane tip writes; a group verifies it at {new} and never moves it", "lane-ref-moves", {"ref": ref})
+
+
+def _member_parks(store, value):
+    """Member lanes with an open managed-lane park; a parked member is never staged or published."""
+    return sorted(member["laneId"] for member in value["members"] if managed_lanes.open_park(store.connection, member["laneId"]) is not None)
 
 
 def _provenance_records(store, value, policy, review_ids):
@@ -307,9 +341,11 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
     ``dependencies`` is an optional ``(edges, tasks)`` pair; when given, each
     member's prerequisites are checked with the other members as
     ``staging_with``. ``extra_updates`` are further ``(ref, new, expected old
-    or None)`` updates written in the same transaction; each must be the
-    managed lane ref of a member (``member_lane_ref``) moving by fast-forward
-    to that member's tip in the candidate. The write holds the target lease
+    or None)`` updates in the same transaction; each must be the authority
+    lane ref of a member (``managed_lanes.lane_ref``) verified at that
+    member's tip in the candidate (expected old equal to new), which the
+    publication then pushes to the member's lane branch. A member lane with
+    an open managed-lane park is refused. The write holds the target lease
     and passes the release-window, staging-queue, park and provenance checks
     and the authority's protect hook, like ``stage``. A retry of an applied
     stage with the same updates returns it; with different updates it is an
@@ -346,6 +382,9 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
     pending = _pending_in(store.connection, candidate_id, "stage")
     if pending is not None:
         _refuse(store, context, value, _pending_error("stage", pending))
+    parked = _member_parks(store, value)
+    if parked:
+        _refuse(store, context, value, GroupError("parked_conflict", f"member lanes {', '.join(parked)} are parked; resolve the park first", "member-parked", {"lanes": parked}))
     review = stage_groups.group_review_decision(ctx, repository, candidate_id)
     if not review["ok"]:
         stale = any(reason["code"] == "candidate-stale" for reason in review["reasons"])
@@ -392,7 +431,9 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
         with store.transaction() as connection:
             store.check(connection, lease)
         zero = gitops.zero(repository)
-        applied, detail = gitops.ref_transaction(repository, (), [(item["ref"], item["new"], item["old"] or zero) for item in updates],
+        # A lane ref is verified, never moved: it is a verify line of the same transaction.
+        applied, detail = gitops.ref_transaction(repository, [(item["ref"], item["old"]) for item in updates if item["new"] == item["old"]],
+                                                 [(item["ref"], item["new"], item["old"] or zero) for item in updates if item["new"] != item["old"]],
                                                  f"starlings: stage group candidate {candidate_id}", hooks=hooks)
         hook("group-after-write", {"publicationId": publication_id, "updates": updates})
         observed = _local_refs(repository, [item["ref"] for item in updates])
@@ -417,7 +458,49 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), dependencies=No
 
 def _rejected_whole(status, porcelain, updates):
     """Git reported the atomic push rejected for every ref, so it applied none of them."""
-    return status not in (0, None) and all(porcelain.get(item["ref"], {}).get("flag") == "!" for item in updates)
+    return status not in (0, None) and all(porcelain.get(_read_name(item), {}).get("flag") == "!" for item in updates)
+
+
+def _hold_lanes(ctx, authority, names, owner, seconds):
+    """Take the managed-lane lease of every named lane, in lane ID order; ``(gov, rows, leases)`` keyed by lane name."""
+    if not names:
+        return None, {}, {}
+    gov = managed_lanes.governing(ctx, authority)
+    rows = {name: managed_lanes.load_lane(ctx.store.connection, gov.authority, name) for name in names}
+    leases = {}
+    try:
+        for name in sorted(rows, key=lambda item: rows[item]["id"]):
+            leases[name] = managed_lanes.lane_lease(ctx, gov, rows[name]["id"], owner, seconds)
+    except Failure:
+        managed_lanes._release(ctx, list(leases.values()))
+        raise
+    return gov, rows, leases
+
+
+def _lane_publication_writer(ctx, rows, leases, updates, outcome):
+    """An ``also`` callback for ``_close`` that records each published lane branch as a managed-lane publication.
+
+    Runs under the lane leases, in the transaction that records the
+    publication ``applied``, so ``authority sync`` finds the lane branch at
+    the value the authority last published there.
+    """
+    if not rows:
+        return None
+
+    def record(connection):
+        managed_lanes._check_leases(ctx, connection, list(leases.values()))
+        recorded = []
+        for item in updates:
+            name = _lane_name(item["ref"])
+            if name is None:
+                continue
+            row = rows[name]
+            last = managed_lanes.last_publication(connection, row["id"])
+            if last is None or last["tip"] != item["new"]:
+                managed_lanes._record_publication(connection, row["id"], managed_lanes.lane_branch(name), item["new"], item["old"], ctx.store.clock())
+                recorded.append(name)
+        outcome["lanePublications"] = recorded
+    return record
 
 
 def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, release_permit=None, hook=None):
@@ -457,15 +540,35 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
     pending = _pending_in(store.connection, candidate_id, "publish")
     if pending is not None:
         _refuse(store, context, value, _pending_error("publish", pending), **audit_kwargs)
-    updates = staged[-1]["updates"]
-    refs = [item["ref"] for item in updates]
+    staged_updates = staged[-1]["updates"]
+    refs = [item["ref"] for item in staged_updates]
     gated = {f"refs/heads/{branch}" for branch in effective_targets(policy)} - {value["target_ref"]}
-    if any(ref in gated or ref.startswith("refs/starlings/") for ref in refs):
+    members = {_lane_names(store, value)[member["laneId"]] for member in value["members"]}
+    if any(ref in gated or (ref.startswith("refs/starlings/") and _lane_name(ref) not in members) for ref in refs):
         _refuse(store, context, value, GroupError("policy_denied", "the staged updates name a gated or private ref; nothing was pushed", "gated-ref"), **audit_kwargs)
+    parked = _member_parks(store, value)
+    if parked:
+        _refuse(store, context, value, GroupError("parked_conflict", f"member lanes {', '.join(parked)} are parked; nothing was pushed", "member-parked", {"lanes": parked}), **audit_kwargs)
+    remote_names = [_remote_name(ref) for ref in refs]
+    lane_names = [name for name in (_lane_name(ref) for ref in refs) if name is not None]
+    owner = owner or default_owner()
     leases_result = {}
+    lane_leases = {}
     try:
-        lease_context = upstream.target_leases(ctx, repository, policy, owner or default_owner(), seconds, leases_result, release_permit=release_permit)
+        lease_context = upstream.target_leases(ctx, repository, policy, owner, seconds, leases_result, release_permit=release_permit)
         with lease_context as still_held:
+            gov, lane_rows, lane_leases = _hold_lanes(ctx, authority, lane_names, owner, seconds)
+            if lane_rows:
+                # The lane branch namespace must not collide with a gated target.
+                managed_lanes._require_mirror_publication(gov)
+            for name, row in lane_rows.items():
+                # Finish or drop any interrupted lane tip write, and park a lane whose ref left its record.
+                managed_lanes.reconcile(ctx, gov, [lane_leases[name]], row)
+                recorded = managed_lanes.current_tip(store.connection, row["id"])
+                staged_tip = next(item["new"] for item in staged_updates if _lane_name(item["ref"]) == name)
+                if managed_lanes.open_park(store.connection, row["id"]) is not None or recorded is None or recorded["tip"] != staged_tip:
+                    _refuse(store, context, value, GroupError("stale_candidate", f"lane {name!r} no longer records the staged tip or is parked; nothing was pushed",
+                                                              "lane-moved", {"lane": name}), **audit_kwargs)
             current = current_trust(store.connection, authority)
             if current is None or current["digest"] != digest:
                 _refuse(store, context, value, GroupError("stale_candidate", "the trusted policy changed while the publication waited for its leases; retry", "policy-changed"), **audit_kwargs)
@@ -475,25 +578,40 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
                 except provenance.ProvenanceError as exc:
                     _refuse(store, context, value, GroupError("parked_conflict", str(exc), exc.code), **audit_kwargs)
             local = _local_refs(repository, refs)
-            moved = [ref for ref, item in zip(refs, updates) if local[ref] != item["new"]]
+            moved = [ref for ref, item in zip(refs, staged_updates) if local[ref] != item["new"]]
             if moved:
                 _refuse(store, context, value, GroupError("stale_candidate", f"the authority no longer holds the staged values of {', '.join(moved)}; nothing was pushed",
                                                           "authority-moved", {"refs": moved}), **audit_kwargs)
             try:
-                remote = upstream.remote_refs(repository, url, refs)
+                remote = upstream.remote_refs(repository, url, remote_names)
             except Failure as exc:
                 _refuse(store, context, value, GroupError("parked_conflict", f"the upstream could not be read; nothing was pushed: {exc.message}", "upstream-unreadable"), **audit_kwargs)
+            # The push journal names every ref twice: the authority ref and the
+            # upstream ref it publishes to. The expected upstream value of the
+            # target is its staged old value; of a lane branch, the tip the
+            # authority last published there (or the staged tip, already there).
+            updates = []
+            for item, remote_name in zip(staged_updates, remote_names):
+                name = _lane_name(item["ref"])
+                if name is None:
+                    expected = item["old"]
+                else:
+                    last = managed_lanes.last_publication(store.connection, lane_rows[name]["id"])
+                    expected = remote[remote_name] if remote[remote_name] == item["new"] else (last["tip"] if last is not None else None)
+                updates.append({"ref": item["ref"], "remote": remote_name, "new": item["new"], "old": expected})
             destination = upstream.redact(str(url))
-            if all(remote[item["ref"]] == item["new"] for item in updates):
+            if all(remote[item["remote"]] == item["new"] for item in updates):
                 publication_id = _open(store, context, value, "publish", destination, updates)
-                return _close(store, context, value, publication_id, "applied", {"push": None, "observed": remote, "note": "the upstream already held every staged value"})
-            unexpected = [item["ref"] for item in updates if remote[item["ref"]] != item["old"]]
+                outcome = {"push": None, "observed": remote, "note": "the upstream already held every staged value"}
+                return _close(store, context, value, publication_id, "applied", outcome,
+                              also=_lane_publication_writer(ctx, lane_rows, lane_leases, updates, outcome))
+            unexpected = [item["remote"] for item in updates if remote[item["remote"]] != item["old"]]
             if unexpected:
-                _refuse(store, context, value, GroupError("stale_candidate", f"the upstream moved for {', '.join(unexpected)} since the group was staged; nothing was pushed",
+                _refuse(store, context, value, GroupError("stale_candidate", f"the upstream moved for {', '.join(unexpected)} since the group was staged or its lanes were last published; nothing was pushed",
                                                           "upstream-moved", {"observed": remote}), **audit_kwargs)
-            rewinds = [item["ref"] for item in updates if remote[item["ref"]] is not None
-                       and (gitops.resolve(repository, remote[item["ref"]]) != remote[item["ref"]]
-                            or not gitops.is_ancestor(repository, remote[item["ref"]], item["new"]))]
+            rewinds = [item["remote"] for item in updates if remote[item["remote"]] is not None
+                       and (gitops.resolve(repository, remote[item["remote"]]) != remote[item["remote"]]
+                            or not gitops.is_ancestor(repository, remote[item["remote"]], item["new"]))]
             if rewinds:
                 _refuse(store, context, value, GroupError("policy_denied", f"publishing would not fast-forward {', '.join(rewinds)}; nothing was pushed", "non-fast-forward", {"refs": rewinds}), **audit_kwargs)
             still_held()
@@ -501,12 +619,12 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
             hook("group-before-push", {"publicationId": publication_id, "updates": updates})
             still_held()
             try:
-                status, porcelain = upstream.push_atomic(repository, url, [(item["ref"], item["new"], item["old"]) for item in updates])
+                status, porcelain = upstream.push_atomic(repository, url, [(item["remote"], item["new"], item["old"]) for item in updates])
             except OSError as exc:
                 status, porcelain = None, {"spawn": {"flag": "!", "summary": str(exc)[:200]}}
             hook("group-after-push", {"publicationId": publication_id, "status": status})
             try:
-                observed = upstream.remote_refs(repository, url, refs)
+                observed = upstream.remote_refs(repository, url, remote_names)
                 read_error = None
             except Failure as exc:
                 observed, read_error = None, exc.message
@@ -521,10 +639,13 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
             outcome = {"push": {"status": status, "refs": porcelain}, "observed": observed}
             if read_error is not None:
                 outcome["readError"] = read_error[:500]
-            result = _close(store, context, value, publication_id, state, outcome)
+            also = _lane_publication_writer(ctx, lane_rows, lane_leases, updates, outcome) if state == "applied" else None
+            result = _close(store, context, value, publication_id, state, outcome, also=also)
     except Failure as exc:
-        # Lease acquisition, release-window admission or a lost lease.
+        # Lease acquisition, release-window admission, a lost lease or a parked lane.
         _refuse(store, context, value, GroupError("parked_conflict", exc.message, exc.code), **audit_kwargs)
+    finally:
+        managed_lanes._release(ctx, list(lane_leases.values()))
     if state != "applied":
         raise GroupError("stale_candidate" if state == "not-applied" else "ambiguous_publication",
                          f"the group publication was {state}; the journal records the exact remote outcome", state, {"publication": result})
@@ -534,7 +655,7 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
 def _read_back(ctx, context, value, row, audit_kwargs):
     """Read back every ref of a journal row: locally for a stage, from the trusted upstream for a publication."""
     store = ctx.store
-    refs = [item["ref"] for item in row["updates"]]
+    refs = [_read_name(item) for item in row["updates"]]
     repository = Path(stage_groups.group(store, value["group_id"])["authority"])
     if row["kind"] == "stage":
         if str(repository) != row["destination"]:
@@ -577,15 +698,35 @@ def reconcile(ctx, context, publication_id):
     outcome.update({"reconciled": True, "observed": observed})
     if read_error is not None:
         outcome["readError"] = read_error[:500]
-    return _close(store, context, group_candidate, publication_id, state, outcome, method=RECOVERY_METHOD,
-                  also=_applied_stage_provenance(ctx, group_candidate, value, state, outcome))
+    with _applied_records(ctx, context, group_candidate, value, state, outcome, audit_kwargs) as also:
+        return _close(store, context, group_candidate, publication_id, state, outcome, method=RECOVERY_METHOD, also=also)
 
 
-def _applied_stage_provenance(ctx, group_candidate, row, state, outcome):
-    if row["kind"] != "stage" or state != "applied":
-        return None
-    review_ids, digest = _stage_journal(ctx.store, row["id"])
-    return _provenance_writer(ctx, group_candidate, digest, review_ids, outcome)
+@contextmanager
+def _applied_records(ctx, context, group_candidate, row, state, outcome, audit_kwargs):
+    """The ``also`` callback for a recovery that records ``row`` as ``state``, under any lane leases it needs.
+
+    A stage recorded ``applied`` records its staged-candidate provenance; a
+    publication recorded ``applied`` records its lane branches as managed-lane
+    publications under their lane leases, as the publication itself would.
+    """
+    if state != "applied":
+        yield None
+        return
+    if row["kind"] == "stage":
+        review_ids, digest = _stage_journal(ctx.store, row["id"])
+        yield _provenance_writer(ctx, group_candidate, digest, review_ids, outcome)
+        return
+    names = [name for name in (_lane_name(item["ref"]) for item in row["updates"]) if name is not None]
+    authority = stage_groups.group(ctx.store, group_candidate["group_id"])["authority"]
+    try:
+        _, rows, leases = _hold_lanes(ctx, authority, names, default_owner(), 600)
+    except Failure as exc:
+        _refuse(ctx.store, context, group_candidate, GroupError("parked_conflict", exc.message, exc.code), **audit_kwargs)
+    try:
+        yield _lane_publication_writer(ctx, rows, leases, row["updates"], outcome)
+    finally:
+        managed_lanes._release(ctx, list(leases.values()))
 
 
 def resolve(ctx, context, publication_id, *, outcome, review):
@@ -616,13 +757,14 @@ def resolve(ctx, context, publication_id, *, outcome, review):
         _refuse(store, context, group_candidate, GroupError("invalid_request", f"only an ambiguous group {value['kind']} can be resolved; this one is {value['state']} (reconcile an open intent first)", "not-ambiguous"), **audit_kwargs)
     _, observed, read_error = _read_back(ctx, context, group_candidate, value, audit_kwargs)
     if outcome == "applied":
-        missing = [item["ref"] for item in value["updates"] if observed is None or observed.get(item["ref"]) != item["new"]]
+        moving = [item for item in value["updates"] if item["new"] != item["old"]] or value["updates"]
+        missing = [_read_name(item) for item in moving if observed is None or observed.get(_read_name(item)) != item["new"]]
         if missing:
             _refuse(store, context, group_candidate, GroupError("invalid_request", f"the read-back does not show exactly the new values of {', '.join(missing)}; it cannot be resolved as applied", "not-applied-exactly", {"refs": missing}), **audit_kwargs)
     recorded = dict(value["outcome"] or {})
     recorded.update({"resolution": {"outcome": outcome, "review": review, "by": context.principal_id}, "observed": observed})
     if read_error is not None:
         recorded["readError"] = read_error[:500]
-    return _close(store, context, group_candidate, publication_id, outcome, recorded, method=RECOVERY_METHOD,
-                  reason=f"operator-resolution: {review}"[:512],
-                  also=_applied_stage_provenance(ctx, group_candidate, value, outcome, recorded))
+    with _applied_records(ctx, context, group_candidate, value, outcome, recorded, audit_kwargs) as also:
+        return _close(store, context, group_candidate, publication_id, outcome, recorded, method=RECOVERY_METHOD,
+                      reason=f"operator-resolution: {review}"[:512], also=also)

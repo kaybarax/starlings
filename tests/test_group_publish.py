@@ -6,13 +6,15 @@ from unittest import mock
 
 from fixtures import git
 from group_fixtures import Authority, context
-from starlings import audit, enforcement, group_publish, provenance, release_windows, stage_groups, upstream
+from starlings import audit, enforcement, group_publish, managed_lanes, provenance, release_windows, stage_groups, upstream
 from starlings.batches import Failure
 from starlings.lane_deps import Edge, TaskState
 from starlings.policy import preset, render
 from starlings.stage_groups import GroupError
 
-LANE_REF = "refs/heads/lanes/ledger"
+# The authority lane ref of the ledger lane and the upstream lane branch it publishes to.
+LANE_REF = managed_lanes.lane_ref("ledger")
+REMOTE_LANE = "refs/heads/lanes/ledger"
 
 
 class Crash(RuntimeError):
@@ -50,7 +52,7 @@ class GroupPublishCase(unittest.TestCase):
                                          candidate_id=self.candidate["id"], verdict="pass")
         git(self.authority.root, "init", "--quiet", "--bare", "--initial-branch=dev", str(self.upstream))
         git(self.repository, "push", "--quiet", str(self.upstream), "refs/heads/dev:refs/heads/dev")
-        self.extra = ((LANE_REF, self.ledger_tip, None),)
+        self.extra = ((LANE_REF, self.ledger_tip, self.ledger_tip),)
 
     def stage(self, **kwargs):
         kwargs.setdefault("extra_updates", self.extra)
@@ -75,6 +77,9 @@ class GroupPublishCase(unittest.TestCase):
         [row] = group_publish.publications(self.store, self.candidate["id"], kind)
         return row
 
+    def beyond(self, commit, message="beyond"):
+        return git(self.repository, "commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", message)
+
 
 class GroupStageTests(GroupPublishCase):
     def test_a_group_stages_every_ref_in_one_transaction_and_journals_the_read_back(self):
@@ -84,7 +89,7 @@ class GroupStageTests(GroupPublishCase):
         self.assertEqual(self.local(LANE_REF), self.ledger_tip)
         self.assertEqual(result["updates"], [
             {"ref": "refs/heads/dev", "new": self.candidate["commit_id"], "old": self.base},
-            {"ref": LANE_REF, "new": self.ledger_tip, "old": None},
+            {"ref": LANE_REF, "new": self.ledger_tip, "old": self.ledger_tip},
         ])
         self.assertEqual(result["outcome"]["transaction"], "committed")
         self.assertEqual(result["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], LANE_REF: self.ledger_tip})
@@ -94,17 +99,21 @@ class GroupStageTests(GroupPublishCase):
             "SELECT record FROM audit_events WHERE event = 'lane-stage-group' ORDER BY created, rowid")]
         self.assertEqual([event.get("state") for event in events if event.get("publicationId")], ["intent", "applied"])
 
-    def test_one_refused_ref_leaves_every_ref_unmoved(self):
-        (self.repository / "refs" / "heads" / "lanes").mkdir(parents=True)
-        (self.repository / "refs" / "heads" / "lanes" / "ledger.lock").write_text("held\n")
+    def test_a_lane_ref_that_fails_its_verification_leaves_the_target_unmoved(self):
+        outside = self.beyond(self.ledger_tip, "outside the record")
+
+        def move_lane(name, data):
+            if name == "group-before-write":
+                git(self.repository, "update-ref", LANE_REF, outside)
+
         with self.assertRaises(GroupError) as caught:
-            self.stage()
+            self.stage(hook=move_lane)
         self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "not-applied"))
         self.assertEqual(self.local("refs/heads/dev"), self.base)
-        self.assertIsNone(self.local(LANE_REF))
+        self.assertEqual(self.local(LANE_REF), outside)
         row = self.only("stage")
         self.assertEqual((row["state"], row["outcome"]["transaction"]), ("not-applied", "refused"))
-        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, LANE_REF: None})
+        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, LANE_REF: outside})
 
     def test_death_after_the_write_is_reconciled_as_applied_and_blocks_until_then(self):
         with self.assertRaises(Crash):
@@ -132,15 +141,16 @@ class GroupStageTests(GroupPublishCase):
     def test_a_partial_read_back_is_ambiguous_and_stays_blocking(self):
         with self.assertRaises(Crash):
             self.stage(hook=crash_at("group-after-write"))
-        git(self.repository, "update-ref", "-d", LANE_REF)
+        elsewhere = self.beyond(self.candidate["commit_id"])
+        git(self.repository, "update-ref", "refs/heads/dev", elsewhere)
         row = self.reconcile(self.only("stage")["id"])
         self.assertEqual(row["state"], "ambiguous")
-        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], LANE_REF: None})
+        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": elsewhere, LANE_REF: self.ledger_tip})
         self.assertEqual(self.reconcile(row["id"])["state"], "ambiguous")
         with self.assertRaises(GroupError) as caught:
             self.stage()
         self.assertEqual(caught.exception.reason, "publication-pending")
-        git(self.repository, "update-ref", LANE_REF, self.ledger_tip)
+        git(self.repository, "update-ref", "refs/heads/dev", self.candidate["commit_id"])
         self.assertEqual(self.reconcile(row["id"])["state"], "applied")
 
     def test_a_stale_or_unreviewed_candidate_or_unmet_prerequisite_is_refused_before_any_journal(self):
@@ -158,11 +168,19 @@ class GroupStageTests(GroupPublishCase):
         self.assertEqual(caught.exception.code, "stale_candidate")
         self.assertEqual(group_publish.publications(self.store, self.candidate["id"]), [])
 
+    def test_a_parked_member_lane_is_not_staged(self):
+        managed_lanes.park_lane(self.authority.ctx, "reports", "lane-diverged", {"explanation": "test park"})
+        with self.assertRaises(GroupError) as caught:
+            self.stage()
+        self.assertEqual((caught.exception.code, caught.exception.reason, caught.exception.data["lanes"]), ("parked_conflict", "member-parked", ["reports"]))
+        self.assertEqual(self.local("refs/heads/dev"), self.base)
+        self.assertEqual(group_publish.publications(self.store, self.candidate["id"]), [])
+
     def test_an_unstaged_group_is_not_published(self):
         with self.assertRaises(GroupError) as caught:
             self.publish()
         self.assertEqual(caught.exception.reason, "not-staged")
-        self.assertIsNone(self.remote(LANE_REF))
+        self.assertIsNone(self.remote(REMOTE_LANE))
 
     def test_satisfied_prerequisites_inside_the_group_allow_the_stage(self):
         edges = (Edge("reports", "t-reports", "ledger", "t-ledger"),)
@@ -179,11 +197,22 @@ class GroupPublicationTests(GroupPublishCase):
         result = self.publish()
         self.assertEqual(result["state"], "applied")
         self.assertEqual(self.remote("refs/heads/dev"), self.candidate["commit_id"])
-        self.assertEqual(self.remote(LANE_REF), self.ledger_tip)
+        self.assertEqual(self.remote(REMOTE_LANE), self.ledger_tip)
+        # The private authority lane ref itself is never pushed.
+        self.assertIsNone(self.remote(LANE_REF))
         self.assertEqual(result["outcome"]["push"]["status"], 0)
-        self.assertEqual(set(result["outcome"]["push"]["refs"]), {"refs/heads/dev", LANE_REF})
-        self.assertEqual(result["outcome"]["push"]["refs"][LANE_REF]["flag"], "*")
-        self.assertEqual(result["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], LANE_REF: self.ledger_tip})
+        self.assertEqual(set(result["outcome"]["push"]["refs"]), {"refs/heads/dev", REMOTE_LANE})
+        self.assertEqual(result["outcome"]["push"]["refs"][REMOTE_LANE]["flag"], "*")
+        self.assertEqual(result["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], REMOTE_LANE: self.ledger_tip})
+        # The journal names both the authority ref and the upstream ref of every item.
+        self.assertEqual(result["updates"], [
+            {"ref": "refs/heads/dev", "remote": "refs/heads/dev", "new": self.candidate["commit_id"], "old": self.base},
+            {"ref": LANE_REF, "remote": REMOTE_LANE, "new": self.ledger_tip, "old": None},
+        ])
+        # The lane branch is recorded as the managed lane's publication.
+        self.assertEqual(result["outcome"]["lanePublications"], ["ledger"])
+        last = managed_lanes.last_publication(self.store.connection, "ledger")
+        self.assertEqual((last["branch"], last["tip"], last["remote_before"]), ("lanes/ledger", self.ledger_tip, None))
         self.assertEqual(result["destination"], str(self.upstream))
         self.assertEqual(self.publish()["id"], result["id"])
 
@@ -193,11 +222,12 @@ class GroupPublicationTests(GroupPublishCase):
             self.publish()
         self.assertEqual(caught.exception.reason, "not-applied")
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
-        self.assertIsNone(self.remote(LANE_REF))
+        self.assertIsNone(self.remote(REMOTE_LANE))
         row = self.only("publish")
         self.assertEqual(row["state"], "not-applied")
         self.assertNotEqual(row["outcome"]["push"]["status"], 0)
-        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, LANE_REF: None})
+        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, REMOTE_LANE: None})
+        self.assertIsNone(managed_lanes.last_publication(self.store.connection, "ledger"))
         (self.upstream / "refs" / "heads" / "dev.lock").unlink()
         self.assertEqual(self.publish()["state"], "applied")
 
@@ -208,7 +238,7 @@ class GroupPublicationTests(GroupPublishCase):
             self.publish()
         self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "upstream-moved"))
         self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "publish"), [])
-        self.assertIsNone(self.remote(LANE_REF))
+        self.assertIsNone(self.remote(REMOTE_LANE))
 
     def test_death_after_the_push_is_reconciled_from_the_upstream(self):
         with self.assertRaises(Crash):
@@ -218,9 +248,12 @@ class GroupPublicationTests(GroupPublishCase):
         with self.assertRaises(GroupError) as caught:
             self.publish()
         self.assertEqual((caught.exception.code, caught.exception.reason), ("ambiguous_publication", "publication-pending"))
+        self.assertIsNone(managed_lanes.last_publication(self.store.connection, "ledger"))
         reconciled = self.reconcile(row["id"])
         self.assertEqual(reconciled["state"], "applied")
-        self.assertEqual(reconciled["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], LANE_REF: self.ledger_tip})
+        self.assertEqual(reconciled["outcome"]["observed"], {"refs/heads/dev": self.candidate["commit_id"], REMOTE_LANE: self.ledger_tip})
+        # Recovery records the lane publication as the publication itself would have.
+        self.assertEqual(managed_lanes.last_publication(self.store.connection, "ledger")["tip"], self.ledger_tip)
 
     def test_death_before_the_push_is_reconciled_as_not_applied(self):
         with self.assertRaises(Crash):
@@ -274,9 +307,19 @@ class GroupPublicationTests(GroupPublishCase):
         self.assertEqual(caught.exception.reason, "authority-moved")
 
     def test_an_upstream_already_at_the_staged_values_is_recorded_without_a_push(self):
-        git(self.repository, "push", "--quiet", str(self.upstream), f"{self.candidate['commit_id']}:refs/heads/dev", f"{self.ledger_tip}:{LANE_REF}")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{self.candidate['commit_id']}:refs/heads/dev", f"{self.ledger_tip}:{REMOTE_LANE}")
         result = self.publish()
         self.assertEqual((result["state"], result["outcome"]["push"]), ("applied", None))
+        self.assertEqual(managed_lanes.last_publication(self.store.connection, "ledger")["tip"], self.ledger_tip)
+
+    def test_a_lane_whose_recorded_tip_moved_since_staging_is_not_published(self):
+        moved = self.authority.commit("ledger", {"ledger.txt": "total = 2\n"}, "more ledger work")
+        self.authority.move_lane("ledger", moved)
+        with self.assertRaises(GroupError) as caught:
+            self.publish()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "lane-moved"))
+        self.assertEqual(self.remote("refs/heads/dev"), self.base)
+        self.assertIsNone(self.remote(REMOTE_LANE))
 
 
 class GroupStageGuardTests(GroupPublishCase):
@@ -284,7 +327,7 @@ class GroupStageGuardTests(GroupPublishCase):
 
     def assert_nothing_staged(self):
         self.assertEqual(self.local("refs/heads/dev"), self.base)
-        self.assertIsNone(self.local(LANE_REF))
+        self.assertEqual(self.local(LANE_REF), self.ledger_tip)
         self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "stage"), [])
 
     def test_a_target_lease_held_by_another_owner_is_refused(self):
@@ -360,16 +403,15 @@ class GroupStageGuardTests(GroupPublishCase):
         self.enroll()
         with self.assertRaises(Crash):
             self.stage(hook=crash_at("group-after-write"))
-        git(self.repository, "update-ref", "-d", LANE_REF)
+        # A descendant is not exactly the journalled value: not evidence that this write applied.
+        ahead = self.beyond(self.candidate["commit_id"], "beyond the candidate")
+        git(self.repository, "update-ref", "refs/heads/dev", ahead)
         row = self.reconcile(self.only("stage")["id"])
         self.assertEqual(row["state"], "ambiguous")
-        # A descendant is not exactly the journalled value: not evidence that this write applied.
-        ahead = self.authority.commit("ledger", {"ledger.txt": "total = 9\n"}, "beyond the tip")
-        git(self.repository, "update-ref", LANE_REF, ahead)
         with self.assertRaises(GroupError) as caught:
             self.resolve(row["id"], "applied")
-        self.assertEqual((caught.exception.reason, caught.exception.data["refs"]), ("not-applied-exactly", [LANE_REF]))
-        git(self.repository, "update-ref", LANE_REF, self.ledger_tip)
+        self.assertEqual((caught.exception.reason, caught.exception.data["refs"]), ("not-applied-exactly", ["refs/heads/dev"]))
+        git(self.repository, "update-ref", "refs/heads/dev", self.candidate["commit_id"])
         resolved = self.resolve(row["id"], "applied")
         self.assertEqual(resolved["state"], "applied")
         self.assertTrue(resolved["outcome"]["provenance"].startswith("staged-candidate-provenance:"))
@@ -392,15 +434,16 @@ class GroupStageGuardTests(GroupPublishCase):
         self.assert_nothing_staged()
         self.assertEqual(self.stage(allow_unprotected=True)["state"], "applied")
 
-    def test_extra_updates_may_name_only_member_lane_refs_by_fast_forward(self):
-        seed = self.base
+    def test_extra_updates_may_name_only_member_lane_refs_verified_at_their_tips(self):
         cases = (
             (("refs/heads/main", self.reports_tip, None), "gated-ref"),
             (("refs/starlings/b1/lanes/ledger", self.ledger_tip, None), "gated-ref"),
-            (("refs/heads/lanes/other", self.ledger_tip, None), "ref-not-allowed"),
+            ((managed_lanes.lane_ref("other"), self.ledger_tip, self.ledger_tip), "gated-ref"),
+            ((REMOTE_LANE, self.ledger_tip, None), "ref-not-allowed"),
             (("refs/heads/feature", self.ledger_tip, None), "ref-not-allowed"),
-            ((LANE_REF, self.reports_tip, None), "lane-ref-not-member-tip"),
-            ((LANE_REF, seed, self.ledger_tip), "lane-ref-not-member-tip"),
+            ((LANE_REF, self.reports_tip, self.reports_tip), "lane-ref-not-member-tip"),
+            ((LANE_REF, self.ledger_tip, None), "lane-ref-moves"),
+            ((LANE_REF, self.ledger_tip, self.base), "lane-ref-moves"),
         )
         for update, reason in cases:
             with self.subTest(ref=update[0], reason=reason), self.assertRaises(GroupError) as caught:
@@ -409,14 +452,15 @@ class GroupStageGuardTests(GroupPublishCase):
         self.assertIsNone(self.local("refs/heads/main"))
         self.assert_nothing_staged()
 
-    def test_a_lane_ref_rewind_is_refused(self):
-        # The authority's lane ref is ahead of the member tip the candidate used:
-        # moving it back to the tip would rewind it.
-        ahead = self.authority.commit("ledger", {"ledger.txt": "total = 9\n"}, "ahead of the candidate")
+    def test_a_lane_ref_away_from_its_recorded_tip_is_never_moved_back(self):
+        # The authority lane ref left the recorded tip the candidate used: the
+        # group only verifies it, so the stage writes nothing and leaves the
+        # difference to the managed-lane park.
+        ahead = self.beyond(self.ledger_tip, "ahead of the candidate")
         git(self.repository, "update-ref", LANE_REF, ahead)
         with self.assertRaises(GroupError) as caught:
-            self.stage(extra_updates=((LANE_REF, self.ledger_tip, ahead),))
-        self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "non-fast-forward"))
+            self.stage()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "not-applied"))
         self.assertEqual(self.local(LANE_REF), ahead)
         self.assertEqual(self.local("refs/heads/dev"), self.base)
 
@@ -467,7 +511,7 @@ class GroupPublishGuardTests(GroupPublishCase):
 
     def assert_nothing_pushed(self):
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
-        self.assertIsNone(self.remote(LANE_REF))
+        self.assertIsNone(self.remote(REMOTE_LANE))
         self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "publish"), [])
 
     def test_a_mirror_policy_without_managed_lanes_is_refused_before_any_push(self):
@@ -494,7 +538,7 @@ class GroupPublishGuardTests(GroupPublishCase):
         self.assertEqual(self.publish()["destination"], str(elsewhere))
         self.assertEqual(git(elsewhere, "rev-parse", "refs/heads/dev"), self.candidate["commit_id"])
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
-        self.assertIsNone(self.remote(LANE_REF))
+        self.assertIsNone(self.remote(REMOTE_LANE))
 
     def test_a_held_target_lease_or_release_window_is_refused_before_any_push(self):
         lease = self.store.acquire(f"target:{self.repository}:refs/heads/main", "someone-else", 600)
@@ -512,23 +556,26 @@ class GroupPublishGuardTests(GroupPublishCase):
         self.assertEqual((caught.exception.code, caught.exception.reason), ("parked_conflict", "release-window-active"))
         self.assert_nothing_pushed()
 
-    def test_a_staged_rewind_from_an_unguarded_journal_is_never_pushed(self):
-        # A journal row written without the extra-update guard (as an older
-        # build could) stages a lane-ref rewind; publication refuses it.
-        ahead = self.authority.commit("ledger", {"ledger.txt": "total = 9\n"}, "ahead upstream")
-        git(self.repository, "push", "--quiet", str(self.upstream), f"{ahead}:{LANE_REF}")
-        candidate = self.candidate["id"]
+    def test_a_lane_branch_moved_upstream_outside_the_authority_is_never_overwritten(self):
+        ahead = self.beyond(self.ledger_tip, "pushed to the lane branch outside the authority")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{ahead}:{REMOTE_LANE}")
+        with self.assertRaises(GroupError) as caught:
+            self.publish()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "upstream-moved"))
+        self.assertEqual(self.remote(REMOTE_LANE), ahead)
+        self.assertEqual(self.remote("refs/heads/dev"), self.base)
+
+    def test_a_lane_branch_last_published_ahead_of_the_tip_is_never_rewound(self):
+        # The authority last published the lane branch at a commit beyond the
+        # lane's current tip: publishing the tip there would rewind it.
+        ahead = self.beyond(self.ledger_tip, "published, then the lane was moved back")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{ahead}:{REMOTE_LANE}")
         with self.store.transaction() as connection:
-            connection.execute(
-                "INSERT INTO lane_group_publications(id, candidate_id, kind, destination, updates_json, state, outcome_json, created, updated) "
-                "VALUES ('gpub_rewind', ?, 'stage', ?, ?, 'applied', '{}', ?, ?)",
-                (candidate, str(self.repository), json.dumps([{"ref": "refs/heads/dev", "new": self.candidate["commit_id"], "old": self.base},
-                                                              {"ref": LANE_REF, "new": self.ledger_tip, "old": ahead}], sort_keys=True),
-                 self.store.clock() + 1, self.store.clock() + 1))
+            managed_lanes._record_publication(connection, "ledger", "lanes/ledger", ahead, None, self.store.clock())
         with self.assertRaises(GroupError) as caught:
             self.publish()
         self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "non-fast-forward"))
-        self.assertEqual(self.remote(LANE_REF), ahead)
+        self.assertEqual(self.remote(REMOTE_LANE), ahead)
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
 
 
@@ -542,14 +589,14 @@ class GroupOutcomeResolutionTests(GroupPublishCase):
 
         def race(name, data):
             if name == "group-before-push":
-                git(self.repository, "push", "--quiet", str(self.upstream), f"{other}:{LANE_REF}")
+                git(self.repository, "push", "--quiet", str(self.upstream), f"{other}:{REMOTE_LANE}")
 
         with self.assertRaises(GroupError) as caught:
             self.publish(hook=race)
         self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "not-applied"))
         row = self.only("publish")
         self.assertEqual(row["state"], "not-applied")
-        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, LANE_REF: other})
+        self.assertEqual(row["outcome"]["observed"], {"refs/heads/dev": self.base, REMOTE_LANE: other})
         self.assertEqual({item["flag"] for item in row["outcome"]["push"]["refs"].values()}, {"!"})
 
     def test_an_ambiguous_publication_has_an_audited_operator_resolution(self):
@@ -580,9 +627,66 @@ class GroupOutcomeResolutionTests(GroupPublishCase):
             with self.assertRaises(GroupError):
                 self.publish()
         row = self.only("publish")
-        git(self.repository, "push", "--quiet", str(self.upstream), f"{self.candidate['commit_id']}:refs/heads/dev", f"{self.ledger_tip}:{LANE_REF}")
+        git(self.repository, "push", "--quiet", str(self.upstream), f"{self.candidate['commit_id']}:refs/heads/dev", f"{self.ledger_tip}:{REMOTE_LANE}")
         # The reconcile read-back now decides it; resolve is only for what it cannot.
         self.assertEqual(self.reconcile(row["id"])["state"], "applied")
+
+
+class LaneNamespaceTests(GroupPublishCase):
+    """Group staging and publication against the managed-lane ref namespace and its verification."""
+
+    def setUp(self):
+        super().setUp()
+        # authority sync reads both branches of the staging and release pair.
+        git(self.repository, "update-ref", "refs/heads/main", self.base)
+        git(self.repository, "push", "--quiet", str(self.upstream), "refs/heads/main:refs/heads/main")
+
+    def test_stage_publish_then_authority_sync_parks_no_lane(self):
+        self.stage(extra_updates=((LANE_REF, self.ledger_tip, self.ledger_tip),
+                                  (managed_lanes.lane_ref("reports"), self.reports_tip, self.reports_tip)))
+        published = self.publish()
+        self.assertEqual(published["outcome"]["lanePublications"], ["ledger", "reports"])
+        self.assertEqual(self.remote("refs/heads/lanes/reports"), self.reports_tip)
+        status, synced = upstream.sync(self.authority.ctx, str(self.repository))
+        self.assertEqual(status, "ok", synced)
+        lanes = synced["lanes"]
+        self.assertEqual((lanes["parked"], lanes["deferred"]), ([], []))
+        self.assertEqual(sorted((item["lane"], item["state"], item["tip"]) for item in lanes["verified"]),
+                         [("ledger", "published", self.ledger_tip), ("reports", "published", self.reports_tip)])
+        for lane in ("ledger", "reports"):
+            self.assertIsNone(managed_lanes.open_park(self.store.connection, lane))
+
+    def test_a_lane_branch_left_unpublished_by_the_group_still_verifies(self):
+        self.stage()
+        self.publish()
+        status, synced = upstream.sync(self.authority.ctx, str(self.repository))
+        self.assertEqual(status, "ok", synced)
+        self.assertEqual(synced["lanes"]["parked"], [])
+        self.assertEqual({item["lane"]: item["state"] for item in synced["lanes"]["verified"]}, {"ledger": "published", "reports": "unpublished"})
+
+    def test_a_protected_authority_verifies_lane_refs_through_its_hook_and_never_protects_them(self):
+        self.assertEqual(enforcement.protect(self.authority.ctx, str(self.repository))[0], "ok")
+        protected = enforcement.probe(self.authority.ctx.root, str(self.repository))["protected_refs"]
+        self.assertFalse([ref for ref in protected if ref.startswith(managed_lanes.LANE_REF_PREFIX)])
+        outside = self.beyond(self.ledger_tip, "outside the record")
+
+        def move_lane(name, data):
+            if name == "group-before-write":
+                git(self.repository, "update-ref", LANE_REF, outside)
+
+        # A lane ref that left its tip fails the verify line: the hooked transaction writes nothing.
+        with self.assertRaises(GroupError) as caught:
+            self.stage(hook=move_lane)
+        self.assertEqual(caught.exception.reason, "not-applied")
+        self.assertEqual(self.local("refs/heads/dev"), self.base)
+        git(self.repository, "update-ref", LANE_REF, self.ledger_tip)
+        # The same stage with the lane ref at its tip passes the hook and verifies it.
+        staged = self.stage()
+        self.assertEqual(staged["state"], "applied")
+        self.assertEqual((self.local("refs/heads/dev"), self.local(LANE_REF)), (self.candidate["commit_id"], self.ledger_tip))
+        # Managed-lane verification still finds the lane ref at its recorded tip.
+        status, verified = managed_lanes.verify_lanes(self.authority.ctx, str(self.repository))
+        self.assertEqual(verified["parked"], [])
 
 
 if __name__ == "__main__":
