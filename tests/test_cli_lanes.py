@@ -233,6 +233,28 @@ class PortTests(LaneCliCase):
             self.assertNotIn(service_lanes_env(), gitops.environment())
             self.assertNotIn(service_lanes_env(), upstream.environment())
 
+    def test_an_in_process_caller_keeps_its_session_variable(self):
+        # The command reads the token from a copy; the caller's environment is unchanged.
+        self.mint("worker-a", ["worker"])
+        environment = {key: value for key, value in os.environ.items() if key != service_lanes_env()}
+        environment[service_lanes_env()] = self.sessions["worker-a"]
+        for argv in (("lanes", "create", "alpha", "--owner", "x"), ("lanes", "status")):
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, environment, clear=True), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                main(["--json", *argv, "--state-dir", str(self.fixture.state), "--directory", str(self.fixture.project)])
+                self.assertEqual(os.environ.get(service_lanes_env()), self.sessions["worker-a"])
+
+    def test_token_file_help_names_the_directory_rule(self):
+        from starlings import cli_lanes
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        cli_lanes.add_parsers(parser.add_subparsers(dest="command"), argparse.ArgumentParser)
+        session = next(action for action in parser._subparsers._group_actions[0].choices["session"]._actions
+                       if isinstance(action, argparse._SubParsersAction))
+        text = " ".join(session.choices["mint"].format_help().split())
+        self.assertIn("directory must be owned by you with mode 0700", text)
+
     def test_every_mutation_needs_its_role_and_is_audited(self):
         self.open("alpha")
         self.mint("worker-a", ["worker"])

@@ -48,7 +48,8 @@ def add_parsers(commands, parser_class):
     mint.add_argument("--roles", required=True, type=_list, help="comma-separated session roles (worker, reviewer, staging, policy_role, operator)")
     mint.add_argument("--expires-in", required=True, type=int, help="seconds until the session expires (at most 86400)")
     mint.add_argument("--harness", help="harness label recorded with the session; never an identity")
-    mint.add_argument("--token-file", type=Path, help="write the token to this new private file (mode 0600, never replaced) instead of printing it")
+    mint.add_argument("--token-file", type=Path, help="write the token to this new absolute path (mode 0600, never replaced) instead of printing it; "
+                      "its directory must be owned by you with mode 0700 (no group or other access)")
 
     lanes = commands.add_parser("lanes", help="managed lanes, dependencies, atomic groups and their status (pre-1.1 lane client port)").add_subparsers(
         dest="action", required=True, parser_class=parser_class)
@@ -211,17 +212,20 @@ def _read_private(path):
     return raw.decode("ascii", "replace").strip()
 
 
-def session_token(args):
+def session_token(args, environment=None):
     """The presented session token, or None for the account context.
 
     A set but empty ``STARLINGS_SESSION_TOKEN`` or an empty session file is a
     refusal, never "no session": a token variable that expanded to nothing
-    must not run the command with every account role. The variable is
-    removed from this process's environment once read, so no child process
-    (Git, ssh, credential helpers) inherits it.
+    must not run the command with every account role. The variable is read
+    from ``environment`` (a copy of the process environment by default) and
+    the process environment is never changed, so an in-process caller of
+    ``main`` keeps its variables; no Git, ssh or credential-helper child
+    inherits the token because every child environment Starlings builds
+    drops it (``gitops.SECRET_ENVIRONMENT``).
     """
     path = getattr(args, "session_file", None)
-    env = os.environ.pop(SESSION_ENV, None)
+    env = dict(os.environ if environment is None else environment).pop(SESSION_ENV, None)
     if path is not None and env is not None:
         raise batches.invalid(f"present one session: --session-file or {SESSION_ENV}, not both")
     token = _read_private(path) if path is not None else env
@@ -284,13 +288,9 @@ def perform(args):
     from .cli_service_bootstrap import BootstrapError, local_lane_client
 
     method, arguments, read = _request(args)
-    # Read (and remove from the environment) before anything can spawn a child.
-    if read:
-        # Reads present no session; the token is still kept from any child.
-        os.environ.pop(SESSION_ENV, None)
-        token = None
-    else:
-        token = session_token(args)
+    # Read the token from a copy of the environment: the process environment
+    # is never changed, and every child environment drops the token.
+    token = None if read else session_token(args, dict(os.environ))
     token_path = getattr(args, "token_file", None) if method == "principal.session.mint" else None
     token_fd = _prepare_token_file(token_path) if token_path is not None else None
     try:
