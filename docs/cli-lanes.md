@@ -44,9 +44,10 @@ variable, or an empty session file, is refused (`invalid`); it never means
 expired, revoked, another mode or generation) refuses the command as
 `conflict/expired_authority`; it never falls back to the account. The
 command reads the variable from a copy of its environment and never changes
-the process environment, so an in-process caller keeps its own variable. The
-Git and upstream child environments drop it, so no `git`, ssh or
-credential-helper child inherits the token. Without a token the command runs as the account
+the process environment, so an in-process caller keeps its own variable. No
+child process inherits it: the Git and upstream child environments drop it,
+the docker and colima probes run without it, and a policy `pass` list never
+forwards it to a check. Without a token the command runs as the account
 with its configured roles. `status` and `explain` are role-free reads and
 present no session.
 
@@ -113,9 +114,12 @@ owner's status, stable code and message; its `data` keeps the owner's data
 and adds `apiCode`, the API error code the refusal maps to (for example
 `policy_denied` for `self-review`). `apiCode` is always one of the frozen
 API error codes; clients branch on it. A lane that is not ready (`not-ready`)
-maps to `missing_dependency` when every reason is an unmet dependency or
-prerequisite, and to `invalid_request` otherwise; only an actual park maps to
-`parked_conflict`.
+maps its holds to the closest code when they are all of one class:
+`stale_review` (a stale or withdrawn review), `stale_candidate` (a moved
+target or candidate, `refresh-required`), `missing_dependency` (unmet
+dependencies or prerequisites) or `parked_conflict` (an open park). Mixed or
+other holds, such as `nothing-to-stage` or `handoff-pending`, map to
+`invalid_request`.
 
 ## Commands
 
