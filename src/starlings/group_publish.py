@@ -27,7 +27,10 @@ new head. The publication holds every target lease
 policy, and runs only when the trusted policy opts in to managed lanes with
 a mirror authority. Only ``promote`` writes the release branch: a group
 writes the integration target and publishes its members' own lane branches,
-nothing else, and every ref only fast-forwards.
+nothing else, and every ref only fast-forwards. Only ``promote`` advances a
+gated target either: when the trusted policy's staging gate is protected (a
+scope other than ``none``, or required approvals, the rule ``stage`` applies),
+both steps refuse with ``gated-target`` and write nothing.
 
 Both steps follow the promotion and upstream journal discipline. Intent is
 committed to ``lane_group_publications`` before the write; the outcome is
@@ -55,7 +58,7 @@ import secrets
 from . import enforcement, gitops, managed_lanes, promotion, provenance, release_windows, stage_groups, upstream
 from .batches import Failure, _guard_staging_provenance, default_owner, stage_write_admission
 from .contracts import Assembly, Candidate, name as contract_name
-from .policy import effective_targets, lane_mode, managed_topology
+from .policy import effective_targets, gate_required, lane_mode, managed_topology
 from .stage_groups import GroupError
 from .store import LeaseHeld, LeaseLost
 from .verifier import current_trust, trusted_policy
@@ -233,6 +236,29 @@ def _governing(ctx, context, value, *, publish, audit_kwargs):
     return trusted["digest"], policy
 
 
+def _refuse_gated_target(store, context, value, policy, audit_kwargs, *, nothing):
+    """Refuse a group write or publication of an integration target the trusted policy gates.
+
+    The rule is the batch-lane ``stage``'s: a staging gate whose scope is not
+    ``none``, or that requires approvals, is a protected gate, and only
+    ``promote`` advances a gated target, after a complete recheck of a passed
+    receipt. A group has no plan, receipt or promotion of its own, so it
+    refuses, audited once, before any journal row or write. Fails closed: a
+    gate that cannot be read counts as protected.
+    """
+    if not gate_required(policy, "staging"):
+        return
+    gates = policy.get("gates") if isinstance(policy, dict) else None
+    gate = gates.get("staging") if isinstance(gates, dict) else None
+    gate = gate if isinstance(gate, dict) else {}
+    scope, approvals = gate.get("scope", "unreadable"), gate.get("approvals", 0)
+    _refuse(store, context, value, GroupError(
+        "policy_denied",
+        f"the trusted policy gates {value['target_ref']}: staging gate scope is {scope} with {approvals} required approval(s); "
+        f"only starlings promote advances a gated target, after a complete recheck of a passed receipt; {nothing}",
+        "gated-target", {"target": value["target_ref"], "scope": scope, "approvals": approvals}), **audit_kwargs)
+
+
 def _lane_names(store, value):
     names = {}
     for member in value["members"]:
@@ -389,6 +415,7 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, sec
     repository = Path(authority)
     target = value["target_ref"]
     digest, policy = _governing(ctx, context, value, publish=False, audit_kwargs={})
+    _refuse_gated_target(store, context, value, policy, {}, nothing="nothing was written")
     extra_updates = tuple(tuple(item) for item in extra_updates)
     _validate_updates(extra_updates)
     try:
@@ -429,6 +456,11 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, sec
     if release_permit is not None:
         lease["_release_permit"] = release_permit
     try:
+        # Policy trust takes this lease: the policy checked above must still be the trusted one.
+        current = current_trust(store.connection, authority)
+        if current is None or current["digest"] != digest:
+            _refuse(store, context, value, GroupError("stale_candidate", "the trusted policy changed while the stage waited for its lease; nothing was written; retry",
+                                                      "policy-changed"))
         try:
             provenance.assert_unparked(store, authority, target)
             promotion.ensure_unparked(store.connection, authority, target)
@@ -593,6 +625,7 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
     if PUBLISH_AUTHORITY not in context.roles:
         _refuse(store, context, value, GroupError("policy_denied", "publishing a group requires the coordinator role"), allowed=False, **audit_kwargs)
     digest, policy = _governing(ctx, context, value, publish=True, audit_kwargs=audit_kwargs)
+    _refuse_gated_target(store, context, value, policy, audit_kwargs, nothing="nothing was pushed")
     url = policy["authority"]["upstream"]
     authority = stage_groups.group(store, value["group_id"])["authority"]
     repository = Path(authority)

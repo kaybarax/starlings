@@ -937,5 +937,110 @@ class LaneNamespaceTests(GroupPublishCase):
         self.assertEqual(verified["parked"], [])
 
 
+# Protected staging gates, by the batch-lane stage's rule: a scope other than
+# none, or any required approval.
+GATED = (("full", {"scope": "full", "checks": ["example"]}), ("approvals", {"scope": "none", "approvals": 1}))
+
+
+class GatedTargetTests(GroupPublishCase):
+    """Only promote advances a gated target: a group never writes or publishes one, locally or upstream."""
+
+    def gated(self, gate):
+        self.authority.trust(authority=self.mirror, staging_gate=gate)
+
+    def denials(self, reason):
+        events = [json.loads(row["record"]) for row in self.store.connection.execute(
+            "SELECT record FROM audit_events WHERE event = 'lane-stage-group' ORDER BY created, rowid")]
+        return [event for event in events if event.get("outcome") == "denied" and event.get("reason", "").startswith(reason + ":")]
+
+    def assert_untouched(self, staged=False):
+        self.assertEqual(self.local("refs/heads/dev"), self.candidate["commit_id"] if staged else self.base)
+        self.assertEqual(self.local(LANE_REF), self.ledger_tip)
+        self.assertEqual(self.remote("refs/heads/dev"), self.base)
+        self.assertIsNone(self.remote(REMOTE_LANE))
+        self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "publish"), [])
+        self.assertEqual(self.store.connection.execute("SELECT count(*) FROM promotions").fetchone()[0], 0)
+
+    def test_a_gated_staging_target_refuses_the_group_stage_and_writes_nothing(self):
+        for label, gate in GATED:
+            with self.subTest(label):
+                self.gated(gate)
+                before = len(self.denials("gated-target"))
+                with self.assertRaises(GroupError) as caught:
+                    self.stage()
+                self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "gated-target"))
+                self.assertEqual(caught.exception.data["target"], "refs/heads/dev")
+                self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "stage"), [])
+                self.assertEqual(len(self.denials("gated-target")), before + 1)
+                self.assert_untouched()
+
+    def test_a_gated_staging_target_refuses_the_publication_of_an_earlier_stage(self):
+        # A stage applied while the target was ungated (or journalled by an
+        # earlier build) is never published once the trusted policy gates it.
+        self.stage()
+        for label, gate in GATED:
+            with self.subTest(label):
+                self.gated(gate)
+                before = len(self.denials("gated-target"))
+                with self.assertRaises(GroupError) as caught:
+                    self.publish()
+                self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "gated-target"))
+                self.assertEqual(len(self.denials("gated-target")), before + 1)
+                self.assert_untouched(staged=True)
+
+    def test_a_gate_that_cannot_be_read_refuses_both_steps(self):
+        real = group_publish.trusted_policy
+
+        def unreadable(ctx, digest):
+            policy = json.loads(json.dumps(real(ctx, digest)))
+            del policy["gates"]["staging"]
+            return policy
+
+        with mock.patch.object(group_publish, "trusted_policy", unreadable), self.assertRaises(GroupError) as caught:
+            self.stage()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "gated-target"))
+        self.assert_untouched()
+        self.stage()
+        with mock.patch.object(group_publish, "trusted_policy", unreadable), self.assertRaises(GroupError) as caught:
+            self.publish()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("policy_denied", "gated-target"))
+        self.assert_untouched(staged=True)
+
+    def test_a_gate_trusted_while_the_stage_waits_for_its_lease_refuses_the_write(self):
+        real = group_publish.stage_write_admission
+        calls = []
+
+        def trust_gate_first(*args, **kwargs):
+            # Policy trust takes the same target lease, so it completes before the stage holds it.
+            if not calls:
+                calls.append(True)
+                self.gated(GATED[0][1])
+            return real(*args, **kwargs)
+
+        with mock.patch.object(group_publish, "stage_write_admission", trust_gate_first), self.assertRaises(GroupError) as caught:
+            self.stage()
+        self.assertEqual((caught.exception.code, caught.exception.reason), ("stale_candidate", "policy-changed"))
+        self.assertEqual(group_publish.publications(self.store, self.candidate["id"], "stage"), [])
+        self.assert_untouched()
+
+    def test_an_ungated_target_still_stages_and_publishes(self):
+        self.gated({"scope": "none", "approvals": 0})
+        self.assertEqual(self.stage()["state"], "applied")
+        self.assertEqual(self.publish()["state"], "applied")
+        self.assertEqual((self.remote("refs/heads/dev"), self.remote(REMOTE_LANE)), (self.candidate["commit_id"], self.ledger_tip))
+        self.assertEqual(self.denials("gated-target"), [])
+
+    def test_reconcile_still_records_a_stage_written_before_the_gate(self):
+        # Recovery never writes a ref; it records what an earlier write did.
+        with self.assertRaises(Crash):
+            self.stage(hook=crash_at("group-after-write"))
+        self.gated(GATED[0][1])
+        self.assertEqual(self.reconcile(self.only("stage")["id"])["state"], "applied")
+        with self.assertRaises(GroupError) as caught:
+            self.publish()
+        self.assertEqual(caught.exception.reason, "gated-target")
+        self.assertEqual(self.remote("refs/heads/dev"), self.base)
+
+
 if __name__ == "__main__":
     unittest.main()

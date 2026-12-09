@@ -11,8 +11,9 @@ import unittest
 from unittest import mock
 
 from fixtures import Mirror, git
-from starlings import managed_lanes, service, service_lanes
+from starlings import batches, managed_lanes, service, service_lanes
 from starlings.cli import main
+from starlings.policy import preset
 from starlings.service import Request
 
 MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}
@@ -623,6 +624,98 @@ class CooperativeTrialTests(LaneCliCase):
         lanes = self.ok("lanes", "publish")
         self.assertEqual(self.fixture.head(managed_lanes.lane_branch("gamma"), self.fixture.upstream), refreshed["tip"])
         self.assertTrue(lanes)
+
+
+def gated_staging(**gate):
+    """The managed-lane opt-in with a protected staging gate (the release gate as the mirror fixture sets it)."""
+    gates = preset("release-only")["gates"]
+    gates["release"]["checks"] = ["unit"]
+    gates["staging"].update(gate)
+    return {**copy.deepcopy(MANAGED), "gates": gates}
+
+
+class GatedTrialTests(LaneCliCase):
+    """The cooperative trial under a CI-gated staging branch: only promote advances it, so no group writes or publishes it."""
+
+    policy = gated_staging(scope="full", checks=["unit"])
+
+    def gated_refusal(self, *argv, token=None):
+        code, payload = self.cli(*argv, token=token)
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual((code, payload["status"], payload["error"]["code"], payload["error"]["data"]["apiCode"]),
+                         (batches.EXIT["blocked"], "blocked", "gated-target", "policy_denied"), payload)
+        return payload["error"]
+
+    def heads(self):
+        return (git(self.fixture.authority, "rev-parse", "refs/heads/dev"), self.fixture.head("dev", self.fixture.upstream))
+
+    def test_cooperative_trial_with_a_gated_staging_branch(self):
+        pinned = self.open("alpha", "beta", "gamma")
+        before = self.heads()
+        self.assertEqual(before, (pinned, pinned))
+        for lane in ("alpha", "beta", "gamma"):
+            self.mint(f"worker-{lane}", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.mint("staging-s", ["staging"])
+        self.task("alpha", "ta", "worker-alpha", {"alpha.txt": "alpha 1\n"})
+        self.task("beta", "tb", "worker-beta", {"beta.txt": "beta 1\n"})
+        self.task("gamma", "tg", "worker-gamma", {"gamma.txt": "gamma 1\n"})
+        self.ok("lanes", "depend", "add", "beta", "tb", "--on", "alpha:ta")
+        for lane in ("alpha", "beta", "gamma"):
+            self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
+        for lane in ("gamma", "alpha"):
+            self.ok("lanes", "ready", "b1", lane, token=self.sessions["staging-s"])
+        # A single-lane stage only records the staged candidate; it never writes the target.
+        staged = self.ok("lanes", "stage", "b1", token=self.sessions["staging-s"])["staged"]
+        self.assertEqual(staged["lane"], "gamma")
+        self.assertEqual(self.heads(), before)
+        self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
+        candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
+        self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
+        error = self.gated_refusal("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])
+        self.assertEqual((error["data"]["target"], error["data"]["scope"]), ("refs/heads/dev", "full"))
+        self.assertIn("only starlings promote advances a gated target", error["message"])
+        self.gated_refusal("lanes", "group", "publish", candidate["candidate_id"])
+        self.assertEqual(self.heads(), before)
+        # Refresh and lane publication still run, and touch only lane refs and lane branches.
+        self.assertEqual(self.ok("lanes", "refresh", "b1", "gamma", token=self.sessions["staging-s"])["kind"], "current")
+        self.assertTrue(self.ok("lanes", "publish"))
+        self.assertEqual(self.heads(), before)
+        status = self.ok("lanes", "status")
+        self.assertEqual(status["groups"][0]["candidate"]["stage"], None)
+        self.assertEqual(self.lane(status, "gamma")["state"], "staged")
+        with self.fixture.context() as ctx:
+            counts = [ctx.store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                      for table in ("plans", "receipts", "promotions", "lane_group_publications")]
+            denials = [json.loads(row["record"]) for row in ctx.store.connection.execute(
+                "SELECT record FROM audit_events WHERE event = 'lane-stage-group'")]
+        self.assertEqual(counts, [0, 0, 0, 0])
+        self.assertEqual(len([event for event in denials if event.get("reason", "").startswith("gated-target:")]), 2)
+
+
+class ApprovalGatedTrialTests(GatedTrialTests):
+    """A none-scope staging gate that requires an approval is a protected gate too."""
+
+    policy = gated_staging(scope="none", approvals=1)
+
+    def test_cooperative_trial_with_a_gated_staging_branch(self):
+        self.open("alpha", "beta")
+        self.mint("worker-alpha", ["worker"])
+        self.mint("worker-beta", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.mint("staging-s", ["staging"])
+        self.task("alpha", "ta", "worker-alpha", {"alpha.txt": "alpha 1\n"})
+        self.task("beta", "tb", "worker-beta", {"beta.txt": "beta 1\n"})
+        for lane in ("alpha", "beta"):
+            self.ok("lanes", "assemble", "b1", lane, token=self.sessions["staging-s"])
+        before = self.heads()
+        self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
+        candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
+        self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
+        error = self.gated_refusal("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])
+        self.assertEqual((error["data"]["scope"], error["data"]["approvals"]), ("none", 1))
+        self.gated_refusal("lanes", "group", "publish", candidate["candidate_id"])
+        self.assertEqual(self.heads(), before)
 
 
 if __name__ == "__main__":

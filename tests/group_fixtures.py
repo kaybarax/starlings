@@ -32,10 +32,16 @@ class Clock:
         return self.value
 
 
-def managed_policy(lanes=None, authority=None):
-    """A managed-lane policy with the ``dev``/``main`` pair; ``lanes`` adds ``[lanes]`` schema-2 keys."""
+def managed_policy(lanes=None, authority=None, staging_gate=None):
+    """A managed-lane policy with the ``dev``/``main`` pair; ``lanes`` adds ``[lanes]`` schema-2 keys.
+
+    The staging gate is ungated (``scope = "none"``, no approvals) unless
+    ``staging_gate`` gives keys to set on it, for example ``{"scope": "full"}``.
+    """
     data = preset("each-lane-release")
     data["project"] = "group-fixture"
+    data["gates"]["staging"].update({"scope": "none", "checks": []})
+    data["gates"]["staging"].update(staging_gate or {})
     data["schema"] = 2
     data["lanes"] = {"schema": 2, "mode": "managed", **(lanes or {})}
     if authority is not None:
@@ -79,12 +85,12 @@ class Authority:
         self.ctx.close()
         self.temporary.cleanup()
 
-    def trust(self, lanes=None, authority=None, text=None):
+    def trust(self, lanes=None, authority=None, text=None, staging_gate=None):
         """Commit a policy on a private ref of the authority and trust it, superseding the current one."""
         self.policies += 1
         git(self.work, "fetch", "--quiet", str(self.repository), "+refs/heads/dev:refs/remotes/authority/dev")
         git(self.work, "checkout", "--quiet", "-B", f"policy-{self.policies}", "refs/remotes/authority/dev")
-        (self.work / "starlings.toml").write_text(text if text is not None else managed_policy(lanes, authority))
+        (self.work / "starlings.toml").write_text(text if text is not None else managed_policy(lanes, authority, staging_gate))
         git(self.work, "add", "starlings.toml")
         git(self.work, "commit", "--quiet", "-m", "policy")
         git(self.work, "push", "--quiet", "--force", str(self.repository), f"policy-{self.policies}:refs/starlings/policy/{self.policies}")

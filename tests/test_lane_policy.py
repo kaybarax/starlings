@@ -6,7 +6,7 @@ import unittest
 from fixtures import Fixture, policy_text
 from starlings import batches, verifier
 from starlings.policy import (
-    LaneMode, PolicyError, effective_targets, lane_mode, managed_topology, parse, preset, render, validate,
+    LaneMode, PolicyError, effective_targets, gate_required, lane_mode, managed_topology, parse, preset, render, validate,
 )
 
 MIRROR = {"mode": "mirror", "upstream": "file:///tmp/upstream.git"}
@@ -195,6 +195,24 @@ class ManagedLaneBatchRefusalTests(unittest.TestCase):
         status, data = fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))
         self.assertEqual(status, "ok")
         self.assertEqual(data["lanes"], ["ledger"])
+
+
+class GateRequiredTests(unittest.TestCase):
+    """The staging-gate rule of the batch-lane stage, failing closed on a gate that cannot be read."""
+
+    def test_a_scope_or_an_approval_makes_a_gate_protected(self):
+        policy = preset("release-only")
+        self.assertFalse(gate_required(policy, "staging"))
+        self.assertTrue(gate_required(policy, "release"))
+        policy["gates"]["staging"]["approvals"] = 1
+        self.assertTrue(gate_required(policy, "staging"))
+        self.assertTrue(gate_required(preset("each-lane-release"), "staging"))
+
+    def test_an_unreadable_gate_counts_as_protected(self):
+        for policy in ({}, {"gates": None}, {"gates": {}}, {"gates": {"staging": {}}}, {"gates": {"staging": {"scope": None}}},
+                       {"gates": {"staging": {"scope": "none", "approvals": "0"}}}, {"gates": {"staging": {"scope": "none", "approvals": -1}}}, None):
+            with self.subTest(policy=policy):
+                self.assertTrue(gate_required(policy, "staging"))
 
 
 if __name__ == "__main__":
