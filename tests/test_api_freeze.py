@@ -35,7 +35,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 # remove an entry; a new API version adds a new record file and a new entry.
 PINNED_RECORDS = {
     "1.0": "sha256:5c3fd9af905dde33c825b14f8e67193b2432f95bbacc59664e03f6830716a1d3",
-    "1.1": "sha256:9c9335f06cc4c7dcb11335354998bc38d3449cf446d7ebeb21e3b2d7ea93c631",
+    "1.1": "sha256:5e07507d1372252de3e0f3c354827da7787f2315513473072e209d87ef127148",
 }
 
 
@@ -113,6 +113,19 @@ class ApiFreezeRecordTests(unittest.TestCase):
                                                      freeze.load_json(freeze.snapshot_path(record["apiVersion"])))
                 self.assertEqual(freeze.diff_path(record["apiVersion"]).read_text(encoding="utf-8"), expected)
                 self.assertIn(", 0 removed.", expected)
+
+    def test_every_row_a_frozen_method_follows_is_frozen(self):
+        items = self.record["digests"]["items"]
+        rows = {row["method"]: row for row in self.table["operations"]}
+        followed = set(self.frozen["mutations"])
+        if self.frozen.get("lanePortMethods"):
+            followed |= set(freeze.port_rules(freeze.lane_port(self.api)))
+        for rule in sorted(followed):
+            with self.subTest(rule=rule):
+                self.assertIn(f"row:{rule}", items)
+                # The whole row: authority, conditional authorities, composed exceptions and constraints.
+                self.assertEqual(items[f"row:{rule}"], freeze.canonical_digest(freeze.normalize_versions(rows[rule])))
+        self.assertEqual(self.record.get("authorityTableDigest", freeze.record_table_digest(self.record)), freeze.table_digest(self.table))
 
     def test_every_open_object_of_the_frozen_shapes_is_reviewed(self):
         if self.record["recordSchema"] < 2:
@@ -388,9 +401,9 @@ class MonotonicityTests(unittest.TestCase):
 
     def test_a_narrowed_shape_is_rejected(self):
         cases = (
-            (lambda api: api["$defs"]["ApiError"]["properties"]["message"].__setitem__("maxLength", 256), "upper bound tightened"),
+            (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("maxLength", 256), "upper bound tightened"),
             (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("minLength", 64), "lower bound tightened"),
-            (lambda api: api["$defs"]["Capabilities"]["properties"]["modeConfigurationDigest"].__setitem__("type", "string"), "types narrowed"),
+            (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("type", "integer"), "types narrowed"),
             (lambda api: api["$defs"]["ApprovalResult"].__setitem__("additionalProperties", False), "an open object was closed"),
             (lambda api: api["$defs"]["HandshakeParams"]["properties"]["sessionToken"].__setitem__("pattern", "^[a-z]+$"), "pattern changed"),
             (lambda api: api["$defs"]["Capabilities"]["properties"]["capabilityIds"].__setitem__("$ref", "#/$defs/MethodId"), "reference changed"),
@@ -423,10 +436,80 @@ class MonotonicityTests(unittest.TestCase):
             api["$defs"]["HandshakeParams"]["properties"]["note"] = {"type": "string"}
             api["$defs"]["Capabilities"]["properties"]["serviceMode"]["enum"].append("hosted")
             api["$defs"]["Capabilities"]["properties"]["laneInfo"] = {"type": "string"}
-            api["$defs"]["ApiError"]["properties"]["message"]["maxLength"] = 1024
+            api["$defs"]["HandshakeParams"]["properties"]["sessionToken"]["maxLength"] = 1024
             api["$defs"]["HandshakeParams"]["properties"]["sessionToken"]["minLength"] = 16
             api["$defs"]["ApiResponse"]["properties"]["result"]["properties"]["data"]["anyOf"].append({"$ref": "#/$defs/Lane"})
+            # A result may promise more: a tighter bound or a narrower type.
+            api["$defs"]["ApiError"]["properties"]["message"]["maxLength"] = 256
+            api["$defs"]["Capabilities"]["properties"]["modeConfigurationDigest"]["type"] = "string"
+            api["$defs"]["ApiError"]["properties"]["message"]["description"] = "reworded"
         self.assertEqual(self.changed(widen), [])
+
+    def test_a_weakened_result_guarantee_is_rejected(self):
+        def operation(api):
+            api["$defs"]["Operation"] = {}
+
+        def loosen(api):
+            api["$defs"]["ApiError"]["properties"]["message"]["maxLength"] *= 100
+
+        def drop_type(api):
+            del api["$defs"]["ApiError"]["properties"]["message"]["type"]
+
+        def drop_items(api):
+            del api["$defs"]["Capabilities"]["properties"]["capabilityIds"]["items"]
+
+        def overlap(api):
+            api["$defs"]["RecoveryReconcileResult"]["oneOf"].append({"$ref": "#/$defs/RecoveryBatchResult"})
+
+        def result_format(api):
+            api["$defs"]["ApiError"]["properties"]["message"]["format"] = "uri"
+
+        def request_default(api):
+            api["$defs"]["HandshakeParams"]["properties"]["sessionToken"]["default"] = "x" * 32
+
+        def open_closed_result(api):
+            del api["$defs"]["Capabilities"]["additionalProperties"]
+
+        cases = (
+            (operation, "def:Operation: a result schema was replaced by an unconstrained one"),
+            (lambda api: api["$defs"]["ApiError"]["properties"]["message"].__setitem__("type", ["string", "null"]), "result types widened or removed"),
+            (drop_type, "def:ApiError.properties.message.type: result types widened or removed"),
+            (drop_items, "def:Capabilities.properties.capabilityIds.items: a result schema was replaced by an unconstrained one"),
+            (loosen, "result upper bound loosened"),
+            (overlap, "oneOf members added"),
+            (result_format, "def:ApiError.properties.message.format: changed"),
+            (request_default, "def:HandshakeParams.properties.sessionToken.default: changed"),
+            (open_closed_result, "a closed result object was opened"),
+        )
+        for edit, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assertRejected(self.changed(edit), fragment)
+
+    def test_a_rewritten_snapshot_table_is_refused(self):
+        tampered = json.loads(json.dumps(self.earlier))
+        next(row for row in tampered["table"]["operations"] if row["method"] == "review.record")["authority"] = "worker"
+        self.assertEqual(freeze.snapshot_mismatches(tampered, self.previous), ["table"])
+        self.assertEqual(freeze.record_table_digest(self.previous), freeze.LEGACY_TABLE_DIGESTS["1.0"])
+        for path in freeze.record_paths():
+            record = freeze.load_json(path)
+            with self.subTest(version=record["apiVersion"]):
+                tampered = json.loads(json.dumps(freeze.load_json(freeze.snapshot_path(record["apiVersion"]))))
+                tampered["table"]["defaultPolicy"] = "uid-0"
+                self.assertIn("table", freeze.snapshot_mismatches(tampered, record))
+
+    def test_a_new_row_for_an_already_frozen_or_declared_method_is_rejected(self):
+        for method in ("run.get", "capabilities.get", "lane.get"):
+            with self.subTest(method=method):
+                self.assertRejected(self.changed(lambda table: table["operations"].append({"method": method, "authority": "coordinator"}), table=True),
+                                    f"row {method}: added for a method the earlier record already froze or declared")
+        # A method this minor newly declares may get its first row.
+        api = json.loads(json.dumps(self.api))
+        variant = json.loads(json.dumps(next(v for v in api["oneOf"] if v["properties"]["method"]["const"] == "plan.get")))
+        variant["properties"]["method"]["const"] = "lane.newly_declared"
+        api["oneOf"].append(variant)
+        table = json.loads(json.dumps(self.table))
+        table["operations"].append({"method": "lane.newly_declared", "authority": "coordinator"})
+        self.assertEqual(self.violations(api=api, table=table), [])
 
 
 class ValidatorTests(unittest.TestCase):
@@ -862,6 +945,10 @@ class LanePortContractTests(unittest.TestCase):
                 self.assertEqual(rows[method.rule]["authority"], method.role)
                 presentation = "session" if method.session else "session-or-named-human" if method.session_or_human else "optional"
                 self.assertEqual(entry["presentation"], presentation)
+        record = freeze.load_json(freeze.record_path(errors.API_VERSION))
+        for rule in freeze.port_rules(self.port):
+            self.assertIn(f"row:{rule}", record["digests"]["items"], rule)
+        self.assertIn("mintableRoles", json.dumps(rows["principal.session.mint"]))
         accept = self.entries["lane.park.resolve"]["conditionalAuthorities"]["action"]
         self.assertEqual((accept["equals"], accept["rule"], accept["authority"]), ("accept", "history.accept_out_of_band", "uid-0"))
         self.assertEqual(rows["history.accept_out_of_band"]["authority"], "uid-0")

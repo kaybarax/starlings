@@ -6,6 +6,7 @@
   "apiSchema": "authority-api-v1.json",
   "authorityTable": "protected-operations-v1.json",
   "authorityTableSchemaVersion": 1,
+  "authorityTableDigest": "sha256:0a5d819a1c2edcc963aa49ba0d863a84dfbdfbc08093edbf80542abd2dfe47bb",
   "changeRule": "A frozen item changes only with a new apiVersion and a new freeze record: an additive minor may only widen (new optional fields, methods, enum values or union members) and must list each widened item; any narrowing, removal, change of meaning, or change to a frozen row's authority, conditional authorities or composed exceptions needs a new major.",
   "digestRule": "Each item digest is sha256 over JSON with sorted keys, separators (',', ':'), ASCII escaping and no NaN, after every apiVersion property schema is replaced by the marker '<apiVersion>'; the aggregate is the same digest of the items object. The test also pins the SHA-256 of this whole file.",
   "frozen": {
@@ -273,6 +274,16 @@
       "lane.task.assign",
       "lane.task.handoff",
       "principal.session.mint"
+    ],
+    "lanePortRows": [
+      "assignment.create",
+      "candidate.refresh",
+      "lane.assemble",
+      "lane.freeze",
+      "lane.resolve",
+      "principal.session.mint",
+      "review.record",
+      "task.handoff"
     ]
   },
   "widened": {
@@ -411,7 +422,7 @@
     ]
   },
   "digests": {
-    "aggregate": "sha256:7153c45c6dce71483c56d9097e0daab1d343d3c77b4ac1b874851f29d4390ea4",
+    "aggregate": "sha256:c0efaa44b138c702a6c4d988e7e8567d8fc234c597a541fcf227e24f96ce13b2",
     "items": {
       "api:$id": "sha256:bcba20c224a1dc8239d6ecf7bef490e95d6bf7834fb70e18996b519168e02427",
       "api:operationResults": "sha256:c42505b46986d6ae038a843e2e7c2dcba9635fb1a3eb3d6f50a06184a80456f3",
@@ -695,13 +706,19 @@
       "result:test_weakening.revoke": "sha256:dae82392382411314619b92e75c6b1213abe9bfcfcb338f571914c1ed057a2e6",
       "row:approval.create": "sha256:c69d8924c2ab3ef6d73fc710fd5f00691b9f7705e4fd5cd80d601f31560af501",
       "row:approval.revoke": "sha256:0316ed581f4f54166038bd18a026c32e6529cd2f2bdfde5820459348f247be57",
+      "row:assignment.create": "sha256:05b6dc72e7e5be597bef5159e1a8967f5f257655e8cbd5ca9a6cb03acfb6caad",
       "row:authority.discard": "sha256:ec7ce99a351dfd728b863417e2f68223cbce55d2b4f78eff0ebb5a17bc1655ff",
       "row:authority.publish": "sha256:9b1b35a45740ba0895dea450b54759d03c53a976593932158eee7c6f06ee7ffc",
       "row:authority.sync": "sha256:bc1d73e3baca6b6746c867aa8431f08d2cd5df30a34515472acd43204f98d574",
+      "row:candidate.refresh": "sha256:1ae61712beea74f79a2e3ca029e2a14dbf98d434f811ad856547e4f68a475474",
       "row:candidate.stage": "sha256:839eb269061ae5dbd85e6ef682f3275c5fce44bc90ecd19d3a1bfdb065c240a2",
       "row:history.accept_out_of_band": "sha256:9c34f5d2a742ce5fa9d75ec7955a89809945a3b5906ce78b94d9a1011c18b364",
+      "row:lane.assemble": "sha256:0a8bdb5934b8e192e49a87b2cc1968a84fd88692c9f5d6ced61e4ab5be03871d",
+      "row:lane.freeze": "sha256:6525e44ac2ceff37fc8d919cb9d844fcf462cdc56ab8471b3721046486fada6f",
+      "row:lane.resolve": "sha256:e6a0c56c0009c1ab453e72c1879b1cfb413881a71c591ae376951e165c093605",
       "row:plan.create": "sha256:f5cbc8a5d12eeb8e1070f84364fabcef10370c4559a43a822ac0e488b850b499",
       "row:policy.trust": "sha256:6a37fe66fee96c40632f7aacafa111989e491e2e7c1bbd1ca14206bd2ed8b3e2",
+      "row:principal.session.mint": "sha256:4a76b9f7da7b389ec9b1dbda1cdf29cea87af1b9a9700677cb3e39e413bc3dab",
       "row:promotion.promote": "sha256:1642ecc45eb23d74d196c21b1906c7690e7db813ff54c5aaa5803be0839d04c4",
       "row:provenance.baseline.set": "sha256:0266423e52f471a4f1cfece1a6e3e12d8766d228b196a8c51c338d6705c07855",
       "row:recovery.reconcile": "sha256:2787ad90f2b70db899ce1bb2c4b376bd8bd2cd45e07b4b1aad10b530832e9c12",
@@ -709,8 +726,10 @@
       "row:release.advance": "sha256:97ef6931deb49e3eb9424d9c85a4ff821f4d9eaca3b19688b1fb6b363d1d8ccc",
       "row:release.enqueue": "sha256:a6cb5956f16e79747674de99bbbdf4149f3725b72f95dc683bb636a56a90f1fa",
       "row:release.execute": "sha256:44adf60a7d9f46b08446a25ae2889d162599a8ac722325b2dc78d05053e5963f",
+      "row:review.record": "sha256:0d7d236171bfd02b71a30621d1582afa706ba8fa7faf34d2871c0d9132db69a1",
       "row:run.cancel": "sha256:8a78b39d448b07aebd02580a51ce3f22306408ac1ad4726915f394daf8161bf6",
       "row:run.start": "sha256:615c8f39a5fe247e2c32403aa1e6f990f2caac957435dfd1c03f45d3b9bc98ab",
+      "row:task.handoff": "sha256:8b1239ebf48275421a9d7d24c896728ee8e1eeb6eadc06b48cdd2bebde745857",
       "row:test_weakening.approve": "sha256:d66f0b4dbe2e0e5a64f1a24256d9d78cd4f04df087646fb281ff18b11dadc6f8",
       "row:test_weakening.revoke": "sha256:8b7cc74594c028e5f3ddd03c63763e0aff20224a73a92c7cca2ec81fb8c4d82d",
       "table:$id": "sha256:760eaf7d681e55ebf94f55e3007717f036613d12a834b390ad95afd89d60f57f",
