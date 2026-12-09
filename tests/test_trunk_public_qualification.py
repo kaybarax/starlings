@@ -259,7 +259,7 @@ with batches.Context(state, project, create=False) as context:
                 )
         else:
             # Without the gate proof the no-op release is never reported as
-            # landed; it wrote nothing, so the window closes as not-applied.
+            # landed; it landed and published nothing, so the window closes as not-applied.
             self.assertEqual(recovered["data"]["outcome"], "reconciled", recovered)
             self.assertEqual(recovered["data"]["evidence"]["resolution"], "not-applied", recovered)
             self.assertNotIn("gateProof", recovered["data"]["evidence"])

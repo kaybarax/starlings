@@ -267,7 +267,7 @@ class TrunkServiceFenceTests(unittest.TestCase):
         recovered = self._reconcile_noop_window(context, service, window, "missing-gate-proof")
         self.assertTrue(recovered.ok, recovered.error)
         # Without the gate event the no-op release is never reported as
-        # landed. Nothing was written, so the window closes as not-applied
+        # landed. Nothing landed or was published, so the window closes as not-applied
         # and a new release must prove the gate again.
         self.assertEqual(recovered.data["outcome"], "reconciled")
         self.assertEqual(recovered.data["evidence"]["resolution"], "not-applied")

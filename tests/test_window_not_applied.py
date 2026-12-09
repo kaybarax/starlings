@@ -3,7 +3,7 @@
 Each test simulates a hard process death (SIGKILL, OOM, power loss): the
 release's own error handler never runs, so the window stays open with an
 owner lease that later expires. `recovery.reconcile` must then prove from the
-journal, promotions and refs that nothing was written, close the window as
+journal, promotions, audit and refs that nothing landed or was published, close the window as
 `reconciled` with resolution `not-applied`, and admit the next release. When
 the refs contradict the frozen inputs the window must stay ambiguous.
 """

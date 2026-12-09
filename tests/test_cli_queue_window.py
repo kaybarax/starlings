@@ -135,7 +135,7 @@ class CliQueueWindowTests(unittest.TestCase):
         target = "refs/heads/dev"
         window_id = self._active_window(target, "ambiguous")
         # An unconfirmed publication intent bound to the operation means the
-        # durable state cannot prove that nothing was written.
+        # durable state cannot prove that nothing landed or was published.
         with self.fixture.context() as context:
             context.store.connection.execute(
                 "INSERT INTO authority_journal(id, operation, state, details, created, updated) VALUES (?,?,?,?,?,?)",
@@ -158,10 +158,10 @@ class CliQueueWindowTests(unittest.TestCase):
             active = release_windows.active(context.store, str(self.fixture.authority), target)
             self.assertEqual(active["id"], window_id)
 
-    def test_window_recovery_closes_a_provably_unwritten_window(self):
+    def test_window_recovery_closes_a_window_that_landed_and_published_nothing(self):
         self.configure(["coordinator"])
         target = "refs/heads/dev"
-        window_id = self._active_window(target, "unwritten")
+        window_id = self._active_window(target, "nothing-landed")
         code, result = self.cli(
             "recover", "--window", window_id, "--evidence-ref", "evidence:fictional-operator-record",
         )

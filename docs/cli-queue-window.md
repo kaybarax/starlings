@@ -24,8 +24,9 @@ starlings recover --window WINDOW_ID --evidence-ref REF
 The service reads the stored window fence, frozen input digest, target version,
 and observed target head before reconciling from durable journal and reference
 state. The operator does not supply a requested outcome. A proven outcome
-returns a closed, reconciled window: `not-applied` when the release provably
-wrote nothing (the usual result after a release killed before it promoted, a
+returns a closed, reconciled window: `not-applied` when the release landed
+and published nothing (its only possible write was its own completed sync to
+heads the upstream already had; the usual result after a release killed before it promoted, a
 killed dry run or a pending run), or `landed` or `published` when the journal
 and observed refs prove that. If the evidence is inconclusive, the command
 returns `parked` with an ambiguous window; that window continues to hold the
