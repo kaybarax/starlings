@@ -318,7 +318,8 @@ CREATE TABLE IF NOT EXISTS lane_ready(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, lane_id TEXT NOT NULL REFERENCES lane_identities(id),
     tip TEXT NOT NULL, target_ref TEXT NOT NULL, target_head TEXT NOT NULL,
     first_ready REAL NOT NULL, cleared REAL, clear_reason TEXT,
-    UNIQUE(lane_id, tip, target_ref, target_head), CHECK((cleared IS NULL) = (clear_reason IS NULL)));
+    CHECK((cleared IS NULL) = (clear_reason IS NULL)));
+CREATE UNIQUE INDEX lane_ready_open ON lane_ready(lane_id, tip, target_ref, target_head) WHERE cleared IS NULL;
 CREATE TRIGGER lane_identities_no_update BEFORE UPDATE ON lane_identities BEGIN SELECT RAISE(ABORT, 'lane identities are immutable'); END;
 CREATE TRIGGER lane_identities_no_delete BEFORE DELETE ON lane_identities BEGIN SELECT RAISE(ABORT, 'lane identities are immutable'); END;
 CREATE TRIGGER lane_tips_no_update BEFORE UPDATE ON lane_tips BEGIN SELECT RAISE(ABORT, 'lane tip history is append-only'); END;
@@ -328,10 +329,24 @@ CREATE TRIGGER lane_owners_no_delete BEFORE DELETE ON lane_owners BEGIN SELECT R
 CREATE TRIGGER lane_assignments_no_update BEFORE UPDATE ON lane_assignments BEGIN SELECT RAISE(ABORT, 'lane assignments are append-only'); END;
 CREATE TRIGGER lane_assignments_no_delete BEFORE DELETE ON lane_assignments BEGIN SELECT RAISE(ABORT, 'lane assignments are append-only'); END;
 CREATE TRIGGER lane_dependencies_no_delete BEFORE DELETE ON lane_dependencies BEGIN SELECT RAISE(ABORT, 'lane dependencies are withdrawn, not deleted'); END;
+CREATE TRIGGER lane_dependencies_withdraw_only BEFORE UPDATE ON lane_dependencies
+    WHEN OLD.withdrawn IS NOT NULL OR NEW.withdrawn IS NULL OR NEW.lane_id IS NOT OLD.lane_id OR NEW.task IS NOT OLD.task
+        OR NEW.prerequisite_lane_id IS NOT OLD.prerequisite_lane_id OR NEW.prerequisite_task IS NOT OLD.prerequisite_task
+        OR NEW.created IS NOT OLD.created
+    BEGIN SELECT RAISE(ABORT, 'a lane dependency can only be withdrawn once'); END;
 CREATE TRIGGER lane_stage_groups_no_delete BEFORE DELETE ON lane_stage_groups BEGIN SELECT RAISE(ABORT, 'lane stage groups are closed, not deleted'); END;
+CREATE TRIGGER lane_stage_groups_close_only BEFORE UPDATE ON lane_stage_groups
+    WHEN OLD.closed IS NOT NULL OR NEW.closed IS NULL OR NEW.id IS NOT OLD.id OR NEW.authority IS NOT OLD.authority
+        OR NEW.name IS NOT OLD.name OR NEW.created_by IS NOT OLD.created_by OR NEW.created IS NOT OLD.created
+    BEGIN SELECT RAISE(ABORT, 'a lane stage group can only be closed once'); END;
 CREATE TRIGGER lane_stage_group_members_no_update BEFORE UPDATE ON lane_stage_group_members BEGIN SELECT RAISE(ABORT, 'lane stage group members are immutable'); END;
 CREATE TRIGGER lane_stage_group_members_no_delete BEFORE DELETE ON lane_stage_group_members BEGIN SELECT RAISE(ABORT, 'lane stage group members are immutable'); END;
 CREATE TRIGGER lane_ready_no_delete BEFORE DELETE ON lane_ready BEGIN SELECT RAISE(ABORT, 'lane readiness is cleared, not deleted'); END;
+CREATE TRIGGER lane_ready_clear_only BEFORE UPDATE ON lane_ready
+    WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL OR NEW.seq IS NOT OLD.seq OR NEW.lane_id IS NOT OLD.lane_id
+        OR NEW.tip IS NOT OLD.tip OR NEW.target_ref IS NOT OLD.target_ref OR NEW.target_head IS NOT OLD.target_head
+        OR NEW.first_ready IS NOT OLD.first_ready
+    BEGIN SELECT RAISE(ABORT, 'lane readiness can only be cleared once'); END;
 """
 SCHEMA_V19 = SCHEMA
 # Cooperative session principals and lane authorship/review identity. Only a
@@ -342,7 +357,7 @@ CREATE TABLE IF NOT EXISTS session_principals(
     issuer TEXT NOT NULL, roles_json TEXT NOT NULL, harness TEXT,
     mode TEXT NOT NULL CHECK(mode IN ('cooperative', 'enforced')), mode_generation TEXT NOT NULL, peer_uid INTEGER,
     created REAL NOT NULL, expires REAL NOT NULL, audit_ref TEXT NOT NULL,
-    CHECK(expires > created AND expires - created <= 86400), CHECK(mode = 'enforced' OR peer_uid IS NULL));
+    CHECK(expires > created AND expires - created <= 86400), CHECK((mode = 'cooperative') = (peer_uid IS NULL)));
 CREATE TABLE IF NOT EXISTS lane_attributions(
     id TEXT PRIMARY KEY, lane_id TEXT NOT NULL REFERENCES lane_identities(id), task TEXT NOT NULL, head TEXT NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('author', 'reviewer')), principal_id TEXT NOT NULL, session_id TEXT, harness TEXT,
@@ -737,7 +752,8 @@ def _migration_step(connection, version, migration_start=None):
     elif version == 18:
         for statement in _schema_statements(SCHEMA):
             if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES_V19 - SCHEMA_TABLES_V18)
-                                            + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA19_TRIGGER_PREFIXES)):
+                                            + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA19_TRIGGER_PREFIXES)
+                                            + ("CREATE UNIQUE INDEX lane_ready_open ",)):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (19, ?)", (MIGRATION_NAMES[18],))
     elif version == 19:
@@ -826,6 +842,16 @@ def _validate_database(connection, allow_new=False):
             )
             if index is None or _normalize_table_sql(index["sql"]) != expected_index:
                 raise ValueError("state database reviewed provenance resolution index is missing or malformed")
+        if version >= 19:
+            index = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'lane_ready_open'"
+            ).fetchone()
+            expected_index = _normalize_table_sql(next(
+                statement.strip().rstrip(";") for statement in _schema_statements(SCHEMA)
+                if statement.strip().startswith("CREATE UNIQUE INDEX lane_ready_open ")
+            ))
+            if index is None or _normalize_table_sql(index["sql"]) != expected_index:
+                raise ValueError("state database lane readiness index is missing or malformed")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")

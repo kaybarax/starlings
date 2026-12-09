@@ -79,6 +79,8 @@ class StoreMigrationTests(unittest.TestCase):
             connection = migrated.connection
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertLessEqual(set(self.LANE_TABLES), tables)
+            self.assertIsNotNone(connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='lane_ready_open'").fetchone())
+            self.assertIsNotNone(connection.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='lane_ready_clear_only'").fetchone())
             self.assertEqual(tuple(connection.execute("SELECT batch, name, tip FROM lanes").fetchone()), ("b1", "ledger", "commit-a"))
             ledger = [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")]
             self.assertEqual(ledger[:2], [(18, "initialize-schema-18"), (19, "add-durable-lane-tables")])
@@ -141,6 +143,10 @@ class StoreMigrationTests(unittest.TestCase):
                 connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", None, 10))
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", 501, 100))
+            # An enforced session must carry the minting peer uid.
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-e", "s-e", "d-e", "enforced", None, 100))
+            connection.execute(insert, ("sp-e", "s-e", "d-e", "enforced", 501, 100))
             connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", None, 10 + 86400))
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute(insert, ("sp-2", "s-1", "d-2", "cooperative", None, 100))
@@ -231,6 +237,7 @@ class StoreMigrationTests(unittest.TestCase):
                 c.execute("UPDATE lane_ready SET cleared = 7 WHERE lane_id = 'lane-1'")
             c.execute("UPDATE lane_ready SET cleared = 7, clear_reason = 'tip-moved' WHERE lane_id = 'lane-1'")
             self.assertEqual([row[0] for row in c.execute("SELECT lane_id FROM lane_ready ORDER BY seq")], ["lane-2", "lane-1"])
+            c.execute("UPDATE lane_stage_groups SET closed = 8 WHERE id = 'group-1'")
             self.assertEqual(
                 [tuple(row) for row in c.execute("SELECT seq, tip, previous_tip, cause FROM lane_tips WHERE lane_id='lane-1' ORDER BY seq")],
                 [(1, "tip-a", None, "initialize"), (2, "tip-b", "tip-a", "assemble"), (3, "tip-c", "tip-b", "refresh")],
@@ -249,12 +256,54 @@ class StoreMigrationTests(unittest.TestCase):
                 ("UPDATE lane_stage_group_members SET position = 5 WHERE lane_id = 'lane-1'", "immutable"),
                 ("DELETE FROM lane_stage_group_members", "immutable"),
                 ("DELETE FROM lane_ready", "cleared, not deleted"),
+                # Only the one-way set of withdrawn, closed or cleared is an allowed update.
+                ("UPDATE lane_dependencies SET withdrawn = NULL", "withdrawn once"),
+                ("UPDATE lane_dependencies SET withdrawn = 9", "withdrawn once"),
+                ("UPDATE lane_dependencies SET prerequisite_task = 'other'", "withdrawn once"),
+                ("UPDATE lane_stage_groups SET closed = NULL", "closed once"),
+                ("UPDATE lane_stage_groups SET closed = 9", "closed once"),
+                ("UPDATE lane_stage_groups SET name = 'renamed'", "closed once"),
+                ("UPDATE lane_ready SET cleared = NULL, clear_reason = NULL WHERE lane_id = 'lane-1'", "cleared once"),
+                ("UPDATE lane_ready SET first_ready = 0 WHERE lane_id = 'lane-2'", "cleared once"),
+                ("UPDATE lane_ready SET tip = 'forged', cleared = 9, clear_reason = 'x' WHERE lane_id = 'lane-2'", "cleared once"),
+                ("UPDATE lane_ready SET seq = 99, cleared = 9, clear_reason = 'x' WHERE lane_id = 'lane-2'", "cleared once"),
             ):
                 with self.subTest(statement=statement):
                     with self.assertRaisesRegex(sqlite3.IntegrityError, message):
                         c.execute(statement)
             with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY"):
                 c.execute("INSERT INTO lane_tips VALUES ('missing-lane', 1, 'tip-x', NULL, 'initialize', NULL, NULL, 1)")
+
+    def test_cleared_readiness_can_be_recorded_again_with_a_new_position(self):
+        with store.Store(self.path) as current:
+            c = current.connection
+            for lane in ("lane-1", "lane-2"):
+                c.execute(f"INSERT INTO lane_identities VALUES ('{lane}', '/authority.git', '{lane}', 'coordinator', 1)")
+            ready = "INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES (?, 'tip-a', 'refs/heads/dev', 'head-1', ?)"
+            c.execute(ready, ("lane-1", 1))
+            # A batch boundary clears it; tip and target head are unchanged.
+            c.execute("UPDATE lane_ready SET cleared = 2, clear_reason = 'batch-boundary' WHERE lane_id = 'lane-1'")
+            c.execute(ready, ("lane-2", 3))
+            c.execute(ready, ("lane-1", 4))
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute(ready, ("lane-1", 5))
+            rows = [tuple(row) for row in c.execute("SELECT lane_id, first_ready, cleared FROM lane_ready ORDER BY seq")]
+            self.assertEqual(rows, [("lane-1", 1, 2), ("lane-2", 3, None), ("lane-1", 4, None)])
+
+    def test_tampered_lane_readiness_index_or_guard_is_refused(self):
+        for drop in ("DROP INDEX lane_ready_open", "DROP TRIGGER lane_ready_clear_only",
+                     "DROP TRIGGER lane_stage_groups_close_only", "DROP TRIGGER lane_dependencies_withdraw_only"):
+            with self.subTest(drop=drop):
+                if self.path.exists():
+                    self.path.unlink()
+                with store.Store(self.path):
+                    pass
+                raw = sqlite3.connect(self.path)
+                raw.execute(drop)
+                raw.commit()
+                raw.close()
+                with self.assertRaisesRegex(ValueError, "index is missing|unsupported views or triggers"):
+                    store.Store(self.path)
 
     def test_tampered_lane_trigger_is_refused(self):
         with store.Store(self.path):
