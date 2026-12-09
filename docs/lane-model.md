@@ -102,9 +102,20 @@ mode = "managed"
   modes and `[lanes]` under policy schema 1 are policy errors. Nothing infers
   the mode from branch names, remote layout or the presence of a harness.
 - **Not yet operational.** Until managed-lane operations ship, `batch
-  prepare` refuses a managed-lane policy with exit status 2 and code
+  prepare` refuses a managed-lane policy with status `blocked` (exit status
+  5, the same as the other unsupported-topology refusals) and code
   `unsupported` and writes nothing, so the opted-in mode is never silently
-  replaced by batch lanes.
+  replaced by batch lanes. A batch prepared earlier under batch lanes stops
+  the same way once its authority trusts a managed-lane policy: `batch
+  assemble`, `freeze`, `stage` and `plan` refuse it as `unsupported`, and
+  its existing plans and receipts are stale because they name the earlier
+  policy digest, so `promote`, `release` and `publish` cannot advance it.
+- **API enum.** The frozen API 1.0 `Policy.authorityMode` enum lists
+  `"managed-lane"` beside `"mirror"` and `"local-bare"`. `authorityMode`
+  reports `authority.mode`; the `"managed-lane"` value is reserved and unused,
+  because lane mode is orthogonal to the authority mode. Lane mode will be
+  exposed through an additive field in a later API minor version. No method
+  returns a `Policy` resource yet.
 
 `starlings.policy.lane_mode` reads the selector and returns
 `LaneMode(mode, schema, publication)`. The tests are in
@@ -150,6 +161,15 @@ head, so a lane becomes ready again, with a new first-ready record, against
 the next batch's pinned head. `lanes.carry_over` reports this per lane, and
 refuses while the batch cannot end.
 
+**Readiness order is not kept across a boundary.** Lanes that were ready but
+not yet staged lose their first-ready position: their new order in the next
+batch follows when each becomes ready again, which depends on when its checks
+re-run, not on the earlier order. This is deliberate: readiness always names
+the head it was established against. The store records the new readiness as
+a new row even when tip and target head are unchanged (the earlier row stays
+as cleared history), so a later change can choose to keep the prior position
+without a schema change.
+
 In the default batch mode **nothing carries**: lanes belong to their batch, as
 in 0.2. Work left on an old batch's lane refs stays there and is not moved
 into the next batch.
@@ -188,14 +208,19 @@ batch-scoped 0.2 `lanes` table keeps its shape and meaning.
 | `lane_tips` | Ordered tip history per lane: sequence, tip, previous tip (required after the first entry), cause (`initialize`, `assemble`, `resolve`, `refresh`, `accept-external`), batch and operation | Append-only |
 | `lane_owners` | Ordered owner history per lane: principal, harness label, reason | Append-only |
 | `lane_assignments` | Task assignments: lane, task, principal, harness label and the exact lane tip the task starts from; a reassignment supersedes exactly one earlier assignment | Append-only |
-| `lane_dependencies` | Cross-lane task prerequisites (a lane never depends on itself) | Withdrawn by timestamp, never deleted |
-| `lane_stage_groups` | Named atomic stage groups, one name per authority | Closed by timestamp, never deleted |
+| `lane_dependencies` | Cross-lane task prerequisites (a lane never depends on itself) | Withdrawn once by timestamp; no other column changes; never deleted |
+| `lane_stage_groups` | Named atomic stage groups, one name per authority | Closed once by timestamp; no other column changes; never deleted |
 | `lane_stage_group_members` | Ordered lane members of a group | Immutable |
-| `lane_ready` | First-ready records: a durable sequence per exact lane tip, target ref and target head | Cleared with a reason, never deleted |
+| `lane_ready` | First-ready records: a durable sequence per exact lane tip, target ref and target head; at most one open (uncleared) record per tuple | Cleared once with a reason; no other column changes; never deleted |
 
-Update and delete guards are SQLite triggers; the Store refuses to open a
-database whose triggers or table definitions differ from the expected
-schema. The current tip and owner of a lane are the highest-sequence rows; no
+Update and delete guards are SQLite triggers. The only updates allowed are
+the one-way sets of `withdrawn`, `closed`, or `cleared` with `clear_reason`,
+from NULL; un-withdrawing, reopening, un-clearing or rewriting any other
+column is refused. The partial unique index `lane_ready_open` allows one open
+record per lane, tip, target ref and target head, so a lane cleared at a
+batch boundary can become ready again for the same tuple with a new
+first-ready record. The Store refuses to open a database whose triggers,
+that index or table definitions differ from the expected schema. The current tip and owner of a lane are the highest-sequence rows; no
 mutable copy is kept that could disagree with the history. Cycle detection,
 readiness ordering and group membership rules are enforced by the code that
 writes these rows, not by the schema alone.
@@ -240,27 +265,49 @@ session rules; this section reuses them rather than restating new ones:
   returned once, in the mint result, and never appears in the store or the
   audit log. An identical retry returns the principal without a token; a
   different request for the same session ID is an `idempotency_conflict`.
-- **Minting rules.** The caller must hold `coordinator`; the minted roles must
-  be mintable session roles that the caller itself holds; expiry must be in
-  the future and at most 24 hours after the mint. A session context never
-  holds `coordinator`, so a session cannot mint further sessions.
-- **Audit.** Every mint attempt that reaches authorization is audited: a
-  `principal-session-mint` event with the requested roles and the outcome
-  (`minted` with the new principal ID, or `denied` with the reason), written
-  in the same transaction as the principal record.
+- **Minting rules.** Minting is cooperative-mode only for now: the table row
+  binds an enforced session to the minting peer uid, which arrives with the
+  socket transport, so an enforced context is refused as `unsupported` (and
+  the store requires a peer uid on any enforced row and forbids one on a
+  cooperative row). The caller must hold `coordinator`, checked first; the
+  minted roles must be mintable session roles that the caller itself holds;
+  expiry must be in the future and at most 24 hours after the mint. A session
+  context never holds `coordinator`, so a session cannot mint further
+  sessions.
+- **Audit.** Every mint attempt is audited as a `principal-session-mint`
+  event. A mint is `minted` with the new principal ID, in the same
+  transaction as the principal record; an identical retry is `replayed`;
+  every refusal (mode, authorization, role escalation, role shape, expiry or
+  idempotency conflict) is `denied` with the error code and reason. A
+  refusal by the coordinator or role-subset rule records the authority
+  evaluation as `denied_role`.
 - **Resolution.** A presented token resolves only while it is unexpired and
   only under the same mode and configuration generation it was minted under.
   The resolved session gives a context with the session's principal ID and
   roles and without local-state-owner standing.
+- **Shapes.** The mint result for a new session is the API `SessionGrant`
+  shape (`principal`, `sessionToken`) and the principal is the API
+  `Principal` shape. The in-process call differs from the API 1.0 declarations
+  in two ways: it takes an optional `harness` label that the `principalMint`
+  request does not carry (the API needs an additive minor field for it), and
+  an identical retry returns only `{"principal": ...}`, the replayed
+  operation's view without the token, not a `SessionGrant`.
 - **Authorship and reviewer identity.** Authors (role `worker`) and reviewers
   (role `reviewer`) are recorded against an exact lane, task and head, with
   their principal, session and harness label, each with an audited
   `lane-attribution` event. A review needs the recorded authors of that exact
   head and is refused for any of them, by principal or by session, whatever
-  harness label or Git identity is involved; a reviewer of a head cannot
-  later be added as its author. A separate session on the same harness is a
-  valid reviewer, the generic minimum; policy options that require a
-  different harness or a human are defined with review binding.
+  harness label or Git identity is involved. A refused self-review is
+  audited as a `lane-attribution` event with outcome `denied` and reason
+  `self-review`. Once a head has any recorded review, no further author can
+  be added to it (refused and audited with reason `author-after-review`):
+  this is the conservative choice, because a review covers the authors
+  recorded when it was given, and a new author needs a new head. Recording
+  re-checks a session principal's expiry, mode and configuration generation
+  against the caller's context and refuses a stale one with
+  `expired_authority`. A separate session on the same harness is a valid
+  reviewer, the generic minimum; policy options that require a different
+  harness or a human are defined with review binding.
 
 ### Limits
 

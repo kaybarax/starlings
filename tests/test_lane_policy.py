@@ -3,8 +3,8 @@
 import copy
 import unittest
 
-from fixtures import Fixture
-from starlings import batches
+from fixtures import Fixture, policy_text
+from starlings import batches, verifier
 from starlings.policy import (
     LaneMode, PolicyError, effective_targets, lane_mode, managed_topology, parse, preset, render, validate,
 )
@@ -120,13 +120,41 @@ class ManagedLaneBatchRefusalTests(unittest.TestCase):
         fixture = Fixture(policy=render(policy))
         self.addCleanup(fixture.close)
         status, failure = fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))
-        self.assertEqual(status, "invalid")
-        self.assertEqual(batches.EXIT[status], 2)
+        # The same status as the other unsupported-topology refusals.
+        self.assertEqual(status, "blocked")
+        self.assertEqual(batches.EXIT[status], 5)
         self.assertEqual(failure.code, "unsupported")
         self.assertIn("managed-lane mode", str(failure))
         self.assertEqual(failure.data, {"lanes": {"schema": 1, "mode": "managed"}})
         with fixture.context() as ctx:
             self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM batches").fetchone()[0], 0)
+
+    def test_an_existing_batch_stops_once_a_managed_lane_policy_is_trusted(self):
+        source = policy_text()
+        fixture = Fixture(policy=source)
+        self.addCleanup(fixture.close)
+        with fixture.context() as ctx:
+            first = verifier.trust(ctx, str(fixture.authority), fixture.head("dev"), "review:policy")[1]
+        self.assertEqual(fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))[0], "ok")
+        work = fixture.call("assign", "b1", "solo", "ledger", "worker-a", [])[1]
+        head = fixture.work(work["worktree"], {"ledger.txt": "entry = 1\n"}, "solo change")
+        self.assertEqual(fixture.call("handoff", "b1", "solo", head, "review:solo", [])[0], "ok")
+        opted = managed_lanes(parse(source))
+        commit = fixture.external_commit("dev", "starlings.toml", render(opted))
+        with fixture.context() as ctx:
+            trusted = verifier.trust(ctx, str(fixture.authority), commit, "review:lanes", first["digest"])[1]
+        for name, args in (("assemble", ("b1", "ledger")), ("freeze", ("b1", "ledger")), ("stage", ("b1", ["ledger"]))):
+            with self.subTest(command=name):
+                status, failure = fixture.call(name, *args)
+                self.assertEqual((status, failure.code), ("blocked", "unsupported"))
+                self.assertIn("managed-lane mode", str(failure))
+                self.assertEqual(failure.data["trusted_digest"], trusted["digest"])
+        with fixture.context() as ctx:
+            with self.assertRaises(batches.Failure) as raised:
+                verifier.plan(ctx, "b1", "release")
+            self.assertEqual((raised.exception.status, raised.exception.code), ("blocked", "unsupported"))
+            lane = ctx.store.connection.execute("SELECT frozen FROM lanes WHERE batch = 'b1' AND name = 'ledger'").fetchone()
+            self.assertFalse(lane["frozen"])
 
     def test_batch_prepare_still_accepts_the_default_lane_mode(self):
         fixture = Fixture()

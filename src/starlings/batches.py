@@ -102,6 +102,23 @@ def load_batch(c, batch):
     return row
 
 
+def refuse_trusted_managed_lanes(ctx, b, command):
+    """Refuse to operate a batch once its authority trusts a managed-lane policy.
+
+    A batch records a batch-lane policy at prepare, so its gated paths already
+    stop on the digest change; this also stops the ungated writes, so that a
+    batch never keeps running beside a trusted opt-in to managed lanes.
+    """
+    from .verifier import current_trust, trusted_policy
+
+    trusted = current_trust(ctx.store.connection, b["authority"])
+    if trusted is None:
+        return
+    policy = trusted_policy(ctx, trusted["digest"])
+    if lane_mode(policy).managed:
+        raise Failure("blocked", "unsupported", f"the trusted policy for {b['authority']} opts in to managed-lane mode, which {command} does not implement for batch {b['name']!r} in this version; trust a policy without [lanes] to continue the batch", {"lanes": dict(policy["lanes"]), "trusted_digest": trusted["digest"]})
+
+
 def load_lane(c, batch, lane):
     row = c.execute("SELECT * FROM lanes WHERE batch = ? AND name = ?", (batch, lane)).fetchone()
     if row is None:
@@ -235,7 +252,7 @@ def prepare(ctx, batch, lanes, authority, source=None):
     if lane_mode(policy).managed:
         # Managed lanes are durable across batches; batch lanes would silently
         # substitute the 0.2 behaviour for the opted-in mode.
-        raise Failure("invalid", "unsupported", "this policy opts in to managed-lane mode ([lanes] mode = \"managed\"), which batch prepare does not implement in this version; remove [lanes] to use batch lanes", {"lanes": dict(policy["lanes"])})
+        raise Failure("blocked", "unsupported", "this policy opts in to managed-lane mode ([lanes] mode = \"managed\"), which batch prepare does not implement in this version; remove [lanes] to use batch lanes", {"lanes": dict(policy["lanes"])})
     managed = managed_topology(policy)
     if managed is None:
         staging, release = policy["staging"], policy["release"]
@@ -565,6 +582,7 @@ def assemble(ctx, batch, lane, owner=None, seconds=600):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
+    refuse_trusted_managed_lanes(ctx, b, "batch assemble")
     if load_lane(c, batch, lane)["frozen"]:
         raise Failure("blocked", "frozen", f"lane {lane!r} is frozen; further assembly is refused")
     lease = lane_lease(ctx, batch, lane, owner, seconds)
@@ -724,6 +742,7 @@ def freeze(ctx, batch, lane, owner=None, seconds=600):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
+    refuse_trusted_managed_lanes(ctx, b, "batch freeze")
     mirror = Path(b["mirror"])
     lane_row = load_lane(c, batch, lane)
     frozen_ref = refs(batch)["frozen"](lane)
@@ -841,6 +860,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
+    refuse_trusted_managed_lanes(ctx, b, "batch stage")
     mirror, authority = Path(b["mirror"]), Path(b["authority"])
     policy = json.loads(b["policy"])
     if managed_topology(policy) is not None:
