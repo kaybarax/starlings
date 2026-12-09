@@ -1,17 +1,20 @@
 """Landing one staged managed lane on the integration target through its landing batch, and releasing under [lanes]."""
 
 import copy
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 import test_verifier as tv
 from fixtures import git, policy_text
+from test_cli_lanes import LaneCliCase, gated_staging_policy
 from test_managed_lanes import authority_context
-from starlings import batches, gitops, lane_status, managed_lanes, principals, promotion, runner, verifier
+from starlings import batches, gitops, lane_status, managed_lanes, principals, promotion, runner, upstream, verifier
 from starlings.policy import parse, render
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -373,6 +376,135 @@ class ReleaseUnderLanesTests(LandingCase):
         self.assertEqual(landed["state"], "landed")
         self.assertEqual(self.f.head("main"), plan["candidate"]["commit"])
         self.assertEqual(self.f.head("dev"), staged)
+
+
+
+class Crash(BaseException):
+    pass
+
+
+class StagingGateRuleTests(unittest.TestCase):
+    def test_a_staging_gate_protects_its_target_unless_it_is_plainly_open(self):
+        def gate(**values):
+            return {"gates": {"staging": values}}
+        self.assertFalse(upstream.staging_gate_required(gate(scope="none", approvals=0)))
+        self.assertFalse(upstream.staging_gate_required(gate(scope="none")))
+        self.assertTrue(upstream.staging_gate_required(gate(scope="full", approvals=0)))
+        self.assertTrue(upstream.staging_gate_required(gate(scope="none", approvals=1)))
+        for unreadable in ({}, {"gates": {}}, gate(approvals=0), gate(scope="none", approvals="x"), {"gates": {"staging": None}}):
+            with self.subTest(policy=unreadable):
+                self.assertTrue(upstream.staging_gate_required(unreadable))
+
+
+class LandingPublicationCase(LaneCliCase):
+    """A mirror authority under [lanes] whose staging branch holds one single-lane landing the upstream lacks."""
+
+    gated = False
+
+    def setUp(self):
+        super().setUp()
+        self.open("gamma")
+        self.mint("worker-gamma", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.task("gamma", "t-gamma", "worker-gamma", {"gamma.txt": "gamma 1\n"})
+        self.ok("lanes", "assemble", "b1", "gamma")
+        self.ok("lanes", "ready", "b1", "gamma")
+        self.ok("lanes", "stage", "b1")
+        self.ok("signer", "init")
+        self.ok("batch", "prepare", "land-gamma", "--lanes", "gamma", "--authority", str(self.fixture.authority))
+        code, payload = self.cli("stage", "land-gamma", "--lanes", "gamma")
+        if self.gated:
+            self.assertEqual(payload["status"], "pending", payload)
+            plan = self.ok("plan", "land-gamma", "--gate", "staging")
+            self.run_record = self.ok("run", plan["plan_id"])
+            self.ok("promote", plan["plan_id"], "--receipt", self.run_record["receipt_id"])
+        else:
+            self.assertEqual(code, 0, payload)
+        self.landed = git(self.fixture.authority, "rev-parse", "refs/heads/dev")
+        self.base = self.fixture.head("dev", self.fixture.upstream)
+        self.assertNotEqual(self.landed, self.base)
+
+    def publish(self, expected="ok", hook=None, clock=None):
+        with self.fixture.context(hook=hook) as ctx:
+            try:
+                outcome = upstream.publish(ctx)
+            except batches.Failure as exc:
+                outcome = (exc.status, exc)
+        return tv.ok(self, outcome, expected)
+
+    def journals(self):
+        with self.fixture.context() as ctx:
+            return [(row["state"], json.loads(row["details"])) for row in ctx.store.connection.execute(
+                "SELECT state, details FROM authority_journal WHERE operation = ? ORDER BY created", (upstream.LANDINGS,))]
+
+
+class UngatedLandingPublicationTests(LandingPublicationCase):
+    def test_an_upstream_that_moved_is_refused_and_nothing_is_pushed(self):
+        moved = self.fixture.commit({"other.txt": "out of band\n"})
+        refused = self.publish(expected="stale")
+        self.assertEqual(refused.code, "upstream-moved")
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), moved)
+        self.assertEqual(self.journals(), [])
+
+    def test_a_gated_target_is_refused_on_the_ungated_path(self):
+        with mock.patch.object(upstream, "staging_gate_required", return_value=True):
+            refused = self.publish(expected="blocked")
+        self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [self.landed]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+        self.assertEqual(self.journals(), [])
+
+    def test_work_that_is_not_a_recorded_landing_is_refused(self):
+        stray = git(self.fixture.authority, "commit-tree", self.landed + "^{tree}", "-p", self.landed, "-m", "stray")
+        git(self.fixture.authority, "update-ref", "refs/heads/dev", stray, self.landed)
+        refused = self.publish(expected="blocked")
+        self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [stray]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+
+    def test_a_crash_after_the_push_is_reconciled_from_the_read_back(self):
+        def crash(point, info):
+            if point == "after-push":
+                raise Crash(point)
+        with self.assertRaises(Crash):
+            self.publish(hook=crash)
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.landed)
+        self.assertEqual([state for state, _ in self.journals()], ["intent"])
+        settled = self.publish()
+        self.assertEqual((settled["state"], [item["state"] for item in settled["recovered"]]), ("up-to-date", ["complete"]))
+        self.assertEqual([state for state, _ in self.journals()], ["complete"])
+        self.ok("release", "--publish")
+        self.assertEqual(self.fixture.head("main", self.fixture.upstream), git(self.fixture.authority, "rev-parse", "refs/heads/main"))
+        self.assertEqual(git(self.fixture.authority, "rev-list", "--parents", "-n", "1", "refs/heads/main").split()[2], self.landed)
+
+    def test_a_crash_before_the_push_is_reconciled_as_not_applied_and_retried(self):
+        def crash(point, info):
+            if point == "before-push":
+                raise Crash(point)
+        with self.assertRaises(Crash):
+            self.publish(hook=crash)
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+        published = self.publish()
+        self.assertEqual((published["state"], [item["state"] for item in published["recovered"]]), ("published", ["failed"]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.landed)
+        self.assertEqual([state for state, _ in self.journals()], ["failed", "complete"])
+
+
+class GatedLandingPublicationTests(LandingPublicationCase):
+    gated = True
+    policy = gated_staging_policy()
+
+    def test_a_landing_whose_receipt_no_longer_checks_out_is_refused(self):
+        with self.fixture.context() as ctx:
+            ctx.store.connection.execute("UPDATE receipts SET signature = 'invalid' WHERE id = ?", (self.run_record["receipt_id"],))
+        refused = self.publish(expected="blocked")
+        self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [self.landed]))
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)
+        self.assertEqual(self.journals(), [])
+
+    def test_a_landed_promotion_is_published_with_its_receipt(self):
+        published = self.publish()
+        self.assertEqual(published["landings"], [{"commit": self.landed, "promotion_id": published["landings"][0]["promotion_id"],
+                                                  "receipt_id": self.run_record["receipt_id"], "proof_kind": "ci-receipt"}])
+        self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.landed)
 
 
 if __name__ == "__main__":

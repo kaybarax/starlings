@@ -519,18 +519,37 @@ records the landing (the staging candidate in `stage`, the journal outcome in
 also ends the stage as `landed`, and `lanes status` then reports the lane
 `integrated`.
 
-**Open: publishing single-lane landings.** On a mirror authority a
-single-lane landing stays on the authority: `authority publish` publishes only
-landed release promotions verified against heads the upstream holds, and an
-atomic group's own publication publishes only that group. So `starlings
-release`, which follows the upstream, refuses the authority's staging as
-`staging-ahead`; the release chain (`batch prepare <batch> --lanes release`,
-`plan --gate release`, `run`, `check`, `promote`) can still release it on the
-authority, but `authority publish` refuses that release as `upstream-moved`
-and pushes nothing. Until a publication path for single-lane landings exists,
-a mirror authority feeds its upstream staging only through atomic groups
-(two to sixteen lanes), and single-lane landing is for a local bare
-authority.
+**Publishing single-lane landings.** On a mirror authority, `authority
+publish` also publishes single-lane landings. When the authority's release
+branch has nothing to publish and its integration (staging) branch is ahead
+of the upstream, it publishes that branch, under every target lease, the
+release-window admission and the park guard, exactly as for a release:
+
+- every first-parent commit the authority adds over the upstream staging
+  head must be a single-lane landing. On a gated staging target that is a
+  landed staging promotion whose proof still checks out, with the same
+  checks as a release promotion: a CI receipt still passing and valid, or
+  stale only because the target has since moved on to contain it, with the
+  plan's required approvals still live, or an approval-only proof with
+  enough live independent approvals. On an ungated target it is a staged
+  candidate of a landing batch with recorded staged-candidate provenance. A
+  staging gate protects its target when its scope is not `none`, when it
+  requires approvals, or when it cannot be read; then the ungated rule never
+  applies. Anything else is refused as `unverified-landing` and nothing is
+  pushed;
+- the push is one atomic, fast-forward-only push of the staging branch, with
+  an exact-value lease on both upstream branches (the release branch is
+  pinned at its current value), journalled as intent before it is sent and
+  decided by an exact read-back; Git's exit status alone never decides it;
+- an interrupted publication is settled by the next `authority publish` from
+  the read-back before anything else: complete when the upstream holds the
+  published head, failed when it still holds the old one, and refused as
+  `publish-unconfirmed` otherwise.
+
+A moved upstream is refused as `upstream-moved`. Once the landing is
+published, `starlings release` (which follows the upstream) releases it like
+any other staging head. Lane branches are not pushed by this publication;
+`lanes publish` publishes them.
 
 ### Revalidation before staging
 

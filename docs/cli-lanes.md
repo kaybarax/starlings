@@ -217,8 +217,7 @@ integration target themselves. A release batch (`--lanes release`) and
 `starlings release` release the integration target to the release branch.
 See "Landing a single lane" in [lane-model.md](lane-model.md).
 
-## Not yet covered
-
-Publishing a single-lane landing to a mirror upstream is open (see "Open:
-publishing single-lane landings" in [lane-model.md](lane-model.md)); a
-mirror authority feeds its upstream through atomic group publication.
+On a mirror authority, `starlings authority publish` publishes single-lane
+landings on the integration branch upstream when the release branch has
+nothing to publish; see "Publishing single-lane landings" in
+[lane-model.md](lane-model.md).

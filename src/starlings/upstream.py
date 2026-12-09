@@ -1833,6 +1833,217 @@ def _sync_targets(ctx, authority=None, owner=None, seconds=600, *, _release_perm
     return "ok", result
 
 
+# Journal operation of a publication of single-lane landings on the integration (staging) branch.
+LANDINGS = "publish-landings"
+
+
+def staging_gate_required(policy):
+    """Whether the staging gate protects its target: a check scope, required approvals, or an unreadable gate.
+
+    The same rule as ``batches.stage`` and the stage-group gate refusal; kept
+    here so the ungated landing publication refuses a gated target on its own.
+    """
+    try:
+        gate = policy["gates"]["staging"]
+        return gate["scope"] != "none" or int(gate.get("approvals", 0)) > 0
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def _landing_candidate(ctx, authority, staging, commit, parent):
+    """The staged candidate of a landing batch that made ``commit`` from ``parent`` on ``staging``, or None."""
+    from .batches import managed_batch_kind
+
+    c = ctx.store.connection
+    for row in c.execute("SELECT c.id, c.batch FROM candidates c JOIN batches b ON b.name = c.batch "
+                         "WHERE b.authority = ? AND b.staging = ? AND c.commit_sha = ? AND c.base = ? AND c.state = 'staged' ORDER BY c.created",
+                         (str(authority), staging, commit, parent)).fetchall():
+        if managed_batch_kind(c, c.execute("SELECT * FROM batches WHERE name = ?", (row["batch"],)).fetchone()) == "landing":
+            return row
+    return None
+
+
+def landed_landing(ctx, authority, policy, commit, parent, head):
+    """The landed staging promotion of a single-lane landing ``parent`` -> ``commit`` whose proof still holds, or None.
+
+    The same proof checks as ``landed_release``: a CI receipt must still be
+    passing and either valid or stale only because the authority target has
+    moved on to ``head``, which must contain ``commit``, with the plan's
+    required approvals still live; an approval-only proof needs enough live
+    independent approvals now.
+    """
+    staging = policy["staging"]
+    target = f"refs/heads/{staging}"
+    candidate = _landing_candidate(ctx, authority, staging, commit, parent)
+    if candidate is None or not gitops.is_ancestor(authority, commit, head):
+        return None
+    c = ctx.store.connection
+    rows = c.execute("SELECT * FROM promotions WHERE repository = ? AND target = ? AND gate = 'staging' AND state = 'landed' AND new = ? AND old = ? AND candidate_id = ? ORDER BY created DESC",
+                     (str(authority), target, commit, parent, candidate["id"])).fetchall()
+    from .promotion import active_deployment_mode, gate_approvals, required_approvals
+    for row in rows:
+        plan_row = c.execute("SELECT * FROM plans WHERE id = ?", (row["plan_id"],)).fetchone()
+        if plan_row is None:
+            continue
+        if row["proof_kind"] == "approval-authorization":
+            plan_record = json.loads(plan_row["record"])
+            authors = set(plan_record.get("authors", ()))
+            live = c.execute(
+                "SELECT by_identity FROM approvals WHERE plan_id=? AND candidate_id=? AND identity_kind='trusted-principal' AND revoked_at IS NULL AND expires_at>? ORDER BY granted_at,id",
+                (row["plan_id"], row["candidate_id"], ctx.store.clock()),
+            ).fetchall()
+            if len({approval["by_identity"] for approval in live if approval["by_identity"] not in authors}) >= plan_record.get("required_approvals", 0):
+                return row
+            continue
+        if row["proof_kind"] != "ci-receipt" or row["receipt_id"] is None or row["proof_id"] != row["receipt_id"]:
+            continue
+        from .verifier import verify_weakening_intent_proof
+        try:
+            verify_weakening_intent_proof(c, row)
+        except Failure:
+            continue
+        status, checked = assess(ctx, row["receipt_id"])
+        if checked.get("outcome") != "passed":
+            continue
+        if len(gate_approvals(c, plan_row, ctx.store.clock(), active_deployment_mode(ctx.store))) < required_approvals(plan_row):
+            continue
+        moved = [f"{target} in the authority is {head}, not the receipt base {parent}"]
+        if (status == "valid" and head == parent) or (status == "stale" and checked["reasons"] == moved):
+            return row
+    return None
+
+
+def staged_landing(ctx, authority, policy, commit, parent):
+    """The ungated single-lane landing ``parent`` -> ``commit`` with recorded staged-candidate provenance, or None."""
+    staging = policy["staging"]
+    candidate = _landing_candidate(ctx, authority, staging, commit, parent)
+    if candidate is None:
+        return None
+    found = ctx.store.connection.execute(
+        "SELECT 1 FROM staged_candidate_provenance WHERE candidate_id = ? AND authority = ? AND target_ref = ? AND candidate_commit = ? AND base_head = ?",
+        (candidate["id"], str(authority), f"refs/heads/{staging}", commit, parent)).fetchone()
+    return candidate if found is not None else None
+
+
+def _settle_landing_journals(ctx, authority, url, staging_ref, result):
+    """Decide each interrupted landing publication from the exact upstream read-back."""
+    settled = []
+    for row, details in pending_journals(ctx, LANDINGS, authority):
+        observed = remote_refs(authority, url, [staging_ref])[staging_ref]
+        if observed == details["new"]:
+            journal(ctx, LANDINGS, "complete", {"recovered": True, "observed": observed}, row["id"])
+            settled.append({"journal_id": row["id"], "state": "complete"})
+        elif observed == details["old"]:
+            journal(ctx, LANDINGS, "failed", {"recovered": True, "observed": observed}, row["id"])
+            settled.append({"journal_id": row["id"], "state": "failed"})
+        else:
+            journal(ctx, LANDINGS, "ambiguous", {"observed": observed}, row["id"])
+            raise Failure("failed", "publish-unconfirmed", f"an interrupted publication of landings left the upstream {staging_ref} at {observed}, neither {details['old']} nor {details['new']}; inspect it before retrying", result)
+    return settled
+
+
+def _publish_landings(ctx, authority, policy, still_held, result, service_fence):
+    """Publish the single-lane landings on a managed-lane mirror authority's integration branch upstream.
+
+    Runs inside ``publish`` under every target lease when the authority's
+    release branch has nothing to publish. Interrupted publications are
+    settled first from the upstream read-back. Every first-parent commit the
+    authority's staging branch adds over the upstream must be a single-lane
+    landing: on a gated staging target (``staging_gate_required``) a landed
+    staging promotion whose proof still checks out (``landed_landing``), on
+    an ungated one a staged landing candidate with recorded provenance
+    (``staged_landing``); anything else is refused and nothing is pushed.
+    The push (``push_atomic``) is one atomic fast-forward of the staging
+    branch with an exact-value lease on both upstream branches, journalled
+    as intent before it is sent and decided by an exact read-back.
+    """
+    url = policy["authority"]["upstream"]
+    release, staging = branches(policy)
+    release_ref, staging_ref = f"refs/heads/{release}", f"refs/heads/{staging}"
+    settled = _settle_landing_journals(ctx, authority, url, staging_ref, result)
+    release_head, staging_head = heads(authority, policy)
+    fetch(authority, policy, (release_head, staging_head))
+    held = gitops.resolve(authority, release_ref)
+    ours = gitops.resolve(authority, staging_ref)
+    result.update(view(policy, authority, release_head, staging_head))
+    result.update({"commit": ours, "recovered": settled})
+    if not ahead(authority, ours, staging_head):
+        _record_upstream(authority, {release: release_head, staging: staging_head})
+        result.update({"published": False, "state": "up-to-date", "note": f"the upstream {staging} already contains the authority {staging} {ours}; nothing to publish"})
+        return "ok", result
+    if held != release_head:
+        raise Failure("stale", "upstream-moved", f"the upstream {release} is {release_head}, not the authority {release} {held}; nothing was pushed", result)
+    if not gitops.is_ancestor(authority, staging_head, ours):
+        raise Failure("stale", "upstream-moved", f"authority {staging} {ours} is not a fast-forward of upstream {staging} {staging_head}; nothing was pushed", result)
+    gated = staging_gate_required(policy)
+    commits = gitops.git(authority, "rev-list", "--first-parent", "--reverse", f"{staging_head}..{ours}").stdout.split()
+    landings, refused = [], []
+    parent = staging_head
+    for commit in commits:
+        if gated:
+            row = landed_landing(ctx, authority, policy, commit, parent, ours)
+            proof = None if row is None else {"commit": commit, "promotion_id": row["id"], "receipt_id": row["receipt_id"], "proof_kind": row["proof_kind"]}
+        else:
+            row = staged_landing(ctx, authority, policy, commit, parent)
+            proof = None if row is None else {"commit": commit, "candidate_id": row["id"]}
+        if proof is None:
+            refused.append(commit)
+        else:
+            landings.append(proof)
+        parent = commit
+    result["landings"] = landings
+    if refused:
+        kind = "a landed staging promotion whose proof still checks out" if gated else "a recorded ungated single-lane landing"
+        raise Failure("blocked", "unverified-landing", f"authority {staging} {ours} is ahead of the upstream with {', '.join(refused)}, which is not {kind}. Nothing was pushed.", {**result, "refused": refused})
+    verify_enrolled_heads(ctx, authority, policy, {release: held, staging: ours}, {release: release_head, staging: staging_head}, result)
+    still_held()
+    _service_fence_check(service_fence, authority, policy, (release_head, staging_head), result=result)
+    journal_id = journal(ctx, LANDINGS, "intent", {"authority": str(authority), "upstream": redact(url), "ref": staging_ref,
+                                                   "old": staging_head, "new": ours, "release": release_head, "landings": landings})
+    result["journal_id"] = journal_id
+    if service_fence is not None:
+        result["publication_state"] = "pending"
+    ctx.hook("before-push", {"authority": str(authority), "commit": ours, "landings": landings})
+    try:
+        status, porcelain = push_atomic(authority, url, [(staging_ref, ours, staging_head), (release_ref, release_head, release_head)])
+    except OSError as exc:
+        journal(ctx, LANDINGS, "failed", {"spawn_error": str(exc)}, journal_id)
+        raise Failure("failed", "publish-refused", f"could not start the Git push; nothing was sent: {exc}", result) from exc
+    ctx.hook("after-push", {"authority": str(authority), "commit": ours, "landings": landings})
+    try:
+        observed = remote_refs(authority, url, [release_ref, staging_ref])
+    except Failure as exc:
+        journal(ctx, LANDINGS, "ambiguous", {"status": status, "confirmation_error": exc.message}, journal_id)
+        raise Failure("failed", "publish-unconfirmed", f"the upstream could not be read back after publishing landings ({exc.message}); retry authority publish to reconcile", result) from exc
+    result["push"] = {"status": status, "porcelain": porcelain}
+    if observed == {release_ref: release_head, staging_ref: ours}:
+        # The read-back is decisive, also when a lost acknowledgement made Git report failure.
+        journal(ctx, LANDINGS, "complete", {"status": status, "porcelain": porcelain, "observed": observed}, journal_id)
+    elif observed == {release_ref: release_head, staging_ref: staging_head}:
+        journal(ctx, LANDINGS, "failed", {"status": status, "porcelain": porcelain, "observed": observed}, journal_id)
+        raise Failure("stale", "publish-refused", f"the upstream refused the publication of {staging} {ours}; nothing was published", result)
+    else:
+        journal(ctx, LANDINGS, "ambiguous", {"status": status, "porcelain": porcelain, "observed": observed}, journal_id)
+        if service_fence is not None:
+            result["publication_state"] = "ambiguous"
+        raise Failure("failed", "publish-unconfirmed", f"after publishing landings the upstream holds {observed}; the outcome is ambiguous. Inspect both branches before retrying", result)
+    confirmed = {release: release_head, staging: ours}
+    if service_fence is not None:
+        service_fence.remote_write_confirmed({release: release_head, staging: staging_head}, confirmed)
+        result["publication_state"] = "published"
+        result["authority_heads"] = {release: held, staging: ours}
+    _record_upstream(authority, confirmed)
+    result.update({"published": True, "state": "published", "upstream_heads": confirmed})
+    return "ok", result
+
+
+def _record_upstream(authority, confirmed):
+    for branch, sha in confirmed.items():
+        current = gitops.ref_value(authority, f"refs/upstream/{branch}")
+        if current != sha:
+            gitops.update_ref(authority, f"refs/upstream/{branch}", sha, current or gitops.zero(authority), "starlings: published")
+
+
 def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     authority = location(ctx, authority)
     result = {"state": "publishing"} if _service_fence is not None else {}
@@ -1885,6 +2096,10 @@ def publish(ctx, authority=None, owner=None, seconds=600, *, _release_permit=Non
                 {release: held, staging: gitops.resolve(authority, f"refs/heads/{staging}")},
                 {release: release_head, staging: staging_head}, result,
             )
+        if (lane_mode(policy).managed and held == release_head
+                and (ahead(authority, gitops.resolve(authority, f"refs/heads/{staging}"), staging_head) or pending_journals(ctx, LANDINGS, authority))):
+            # Nothing to release; the integration branch holds single-lane landings the upstream lacks.
+            return _publish_landings(ctx, authority, policy, still_held, result, _service_fence)
         if held == release_head or (has_commit(authority, release_head) and gitops.is_ancestor(authority, held, release_head)):
             result.update({"published": False, "state": "up-to-date", "recovered": recovered, "note": f"the upstream {release} already contains the authority {release} {held}; nothing to publish"})
             return "ok", result
