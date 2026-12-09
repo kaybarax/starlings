@@ -775,7 +775,7 @@ class LanePortShapeChecks:
 
     def setUp(self):
         super().setUp()
-        self.validated, self.refusals = set(), set()
+        self.validated, self.refusals, self.refused_requests = set(), set(), 0
         real_call, real_handshake = service_lanes.LaneService.call, service_lanes.LaneService.handshake
         check = self
 
@@ -799,11 +799,19 @@ class LanePortShapeChecks:
         self.assertEqual(freeze.validate(self.defs[shape], value, self.defs), [], (label, shape, value))
         return value
 
+    def request_envelope(self, request):
+        return {"jsonrpc": "2.0", "id": 1, "apiVersion": service_lanes.API_VERSION, "schemaId": errors.SCHEMA_ID,
+                "method": request.method, "params": {"arguments": request.arguments}}
+
     def exchange(self, request, response):
         if not response.ok:
             error = self.valid(self.port["errorSchema"], response.error.to_dict(), request and request.method)
             self.valid(self.port["errorResponseSchema"], {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": error["message"], "data": {
                 "apiVersion": service_lanes.API_VERSION, "schemaId": errors.SCHEMA_ID, "error": error}}}, "error envelope")
+            # A request refused for any reason but its own shape (or an unknown method) was a valid request.
+            if request is not None and error["apiCode"] not in ("invalid_request", "unsupported"):
+                self.valid(self.port["requestSchema"], self.request_envelope(request), request.method)
+                self.refused_requests += 1
             self.refusals.add((None if request is None else request.method, error["apiCode"]))
             return
         if request is None:
@@ -812,8 +820,7 @@ class LanePortShapeChecks:
             self.validated.add("handshake")
             return
         entry = self.entries[request.method]
-        self.valid(self.port["requestSchema"], {"jsonrpc": "2.0", "id": 1, "apiVersion": service_lanes.API_VERSION, "schemaId": errors.SCHEMA_ID,
-                                                "method": request.method, "params": {"arguments": request.arguments}}, request.method)
+        self.valid(self.port["requestSchema"], self.request_envelope(request), request.method)
         data = self.valid(entry["resultSchema"], response.data, request.method)
         self.valid(self.port["responseSchema"], {"jsonrpc": "2.0", "id": 1, "result": {
             "apiVersion": service_lanes.API_VERSION, "schemaId": errors.SCHEMA_ID, "data": data}}, request.method)
@@ -893,7 +900,19 @@ class LanePortLiveShapeTests(LanePortShapeChecks, test_cli_lanes.LaneCliCase):
         test_cli_lanes.git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("alpha"), outside)
         self.refused("lanes", "assemble", "b1", "alpha", token=token["staging-s"])
         self.ok("lanes", "park", "resolve", "alpha", "--action", "discard", "--reason", "stray update")
+        # Accepting outside movement: the cooperative local state owner presenting no session (uid-0 row).
+        tip = self.lane(self.ok("lanes", "status"), "beta")["tip"]
+        outside = test_cli_lanes.git(self.fixture.authority, "commit-tree", test_cli_lanes.git(self.fixture.authority, "rev-parse", f"{tip}^{{tree}}"),
+                                     "-p", tip, "-m", "outside accepted")
+        test_cli_lanes.git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("beta"), outside)
+        self.refused("lanes", "assemble", "b1", "beta", token=token["staging-s"])
+        _, error = self.refused("lanes", "park", "resolve", "beta", "--action", "accept", "--reason", "x", token=token["staging-s"])
+        self.assertEqual((error["data"]["apiCode"], error["data"]["rule"]), ("policy_denied", "history.accept_out_of_band"))
+        accepted = self.ok("lanes", "park", "resolve", "beta", "--action", "accept", "--reason", "reviewed outside fix")
+        self.assertEqual((accepted["action"], accepted["tip"]), ("accept", outside))
         self.assertEqual(self.validated, {"handshake", *self.entries})
+        self.assertIn(("lane.park.resolve", "policy_denied"), self.refusals)
+        self.assertGreater(self.refused_requests, 0)
         self.assertIn(("lane.group.publish", "ambiguous_publication"), self.refusals)
         self.assertIn(("lane.assemble", "parked_conflict"), self.refusals)
 
