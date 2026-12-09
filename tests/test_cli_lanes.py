@@ -250,6 +250,42 @@ class PortTests(LaneCliCase):
         self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "not-ready", "invalid_request"))
         self.assertEqual(error["data"]["reasons"][0]["code"], "nothing-to-stage")
 
+    def test_a_lane_held_by_a_moved_target_is_a_stale_candidate(self):
+        self.mint("worker-a", ["worker"])
+        self.mint("reviewer-r", ["reviewer"])
+        self.open("alpha")
+        self.task("alpha", "ta", "worker-a", {"alpha.txt": "1\n"})
+        self.ok("lanes", "assemble", "b1", "alpha")
+        self.fixture.commit({"shared.txt": "moved\n"})
+        self.ok("authority", "sync")
+        status, error = self.refused("lanes", "ready", "b1", "alpha")
+        self.assertEqual([reason["code"] for reason in error["data"]["reasons"]], ["refresh-required"])
+        self.assertEqual((status, error["code"], error["data"]["apiCode"]), ("blocked", "not-ready", "stale_candidate"))
+
+    def test_not_ready_holds_map_to_the_closest_frozen_error_code(self):
+        def code(*reasons):
+            return service_lanes._api_code("blocked", "not-ready", {"reasons": [{"code": reason} for reason in reasons]})
+
+        cases = (
+            (("review-stale",), "stale_review"),
+            (("authors-changed", "review-stale"), "stale_review"),
+            (("refresh-required",), "stale_candidate"),
+            (("target-moved",), "stale_candidate"),
+            (("candidate-moved", "refresh-required"), "stale_candidate"),
+            (("prerequisites-unsatisfied",), "missing_dependency"),
+            (("prerequisite-pending", "dependency-cycle"), "missing_dependency"),
+            (("lane-parked",), "parked_conflict"),
+            (("nothing-to-stage",), "invalid_request"),
+            (("handoff-pending",), "invalid_request"),
+            (("review-missing",), "invalid_request"),
+            (("review-stale", "refresh-required"), "invalid_request"),
+            (("prerequisites-unsatisfied", "handoff-pending"), "invalid_request"),
+            ((), "invalid_request"),
+        )
+        for reasons, expected in cases:
+            with self.subTest(reasons=reasons):
+                self.assertEqual(code(*reasons), expected)
+
     def test_token_file_help_names_the_directory_rule(self):
         from starlings import cli_lanes
         import argparse

@@ -127,22 +127,32 @@ class LaneError:
         return value
 
 
-_DEPENDENCY_REASONS = ("dependency-", "prerequisite-")
+# Each not-ready hold reason and the frozen API error code whose remediation
+# fits it. A refusal whose holds all fall in one class maps to that class's
+# code; mixed holds, or any other hold (a pending handoff, a missing or
+# rejected review, nothing to stage), map to invalid_request.
+_HOLD_CODES = {
+    "review-stale": "stale_review", "authors-changed": "stale_review",
+    "refresh-required": "stale_candidate", "target-moved": "stale_candidate", "candidate-moved": "stale_candidate",
+    "lane-parked": "parked_conflict",
+}
+_DEPENDENCY_REASONS = ("dependency-", "prerequisite-", "prerequisites-")
+
+
+def _hold_code(code):
+    if code.startswith(_DEPENDENCY_REASONS):
+        return "missing_dependency"
+    return _HOLD_CODES.get(code, "invalid_request")
 
 
 def _api_code(status, code, data=None):
     if code in _API_STATUS:
         return code
     if code == "not-ready":
-        # Not ready is not parked: a lane whose only holds are unmet
-        # prerequisites is a missing dependency; any other hold (a pending
-        # handoff, a missing review, nothing to stage) means the request's
-        # precondition does not hold yet.
+        # Not ready is not parked: map the holds to the closest frozen code.
         reasons = data.get("reasons") if type(data) is dict else None
-        codes = [item.get("code", "") for item in reasons or () if type(item) is dict]
-        if codes and all(code.startswith(_DEPENDENCY_REASONS) for code in codes):
-            return "missing_dependency"
-        return "invalid_request"
+        classes = {_hold_code(item.get("code", "")) for item in reasons or () if type(item) is dict}
+        return classes.pop() if len(classes) == 1 else "invalid_request"
     if code in ("policy_denied", "session-required", "not-assignee") or code.endswith("-refused") and "author" in code:
         return "policy_denied"
     if "prerequisite" in code or "dependency" in code:
