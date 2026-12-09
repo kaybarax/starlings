@@ -383,19 +383,6 @@ class Crash(BaseException):
     pass
 
 
-class StagingGateRuleTests(unittest.TestCase):
-    def test_a_staging_gate_protects_its_target_unless_it_is_plainly_open(self):
-        def gate(**values):
-            return {"gates": {"staging": values}}
-        self.assertFalse(upstream.staging_gate_required(gate(scope="none", approvals=0)))
-        self.assertFalse(upstream.staging_gate_required(gate(scope="none")))
-        self.assertTrue(upstream.staging_gate_required(gate(scope="full", approvals=0)))
-        self.assertTrue(upstream.staging_gate_required(gate(scope="none", approvals=1)))
-        for unreadable in ({}, {"gates": {}}, gate(approvals=0), gate(scope="none", approvals="x"), {"gates": {"staging": None}}):
-            with self.subTest(policy=unreadable):
-                self.assertTrue(upstream.staging_gate_required(unreadable))
-
-
 class LandingPublicationCase(LaneCliCase):
     """A mirror authority under [lanes] whose staging branch holds one single-lane landing the upstream lacks."""
 
@@ -447,7 +434,7 @@ class UngatedLandingPublicationTests(LandingPublicationCase):
         self.assertEqual(self.journals(), [])
 
     def test_a_gated_target_is_refused_on_the_ungated_path(self):
-        with mock.patch.object(upstream, "staging_gate_required", return_value=True):
+        with mock.patch.object(upstream, "gate_required", return_value=True):
             refused = self.publish(expected="blocked")
         self.assertEqual((refused.code, refused.data["refused"]), ("unverified-landing", [self.landed]))
         self.assertEqual(self.fixture.head("dev", self.fixture.upstream), self.base)

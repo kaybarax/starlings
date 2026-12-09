@@ -803,10 +803,13 @@ class LandingReleaseTrialTests(LaneCliCase):
         self.ok("lanes", "group", "create", "ab", "--lanes", "alpha,beta", token=self.sessions["staging-s"])
         candidate = self.ok("lanes", "group", "build", "ab", token=self.sessions["staging-s"])
         self.assertEqual(candidate["target_head"], landed)
-        if self.gated:
-            # A gated integration target is not written by a group stage; the gate branch owns that refusal.
-            return
         self.ok("lanes", "group", "review", candidate["candidate_id"], "--verdict", "pass", token=self.sessions["reviewer-r"])
+        if self.gated:
+            # A group stage never writes a gated integration target; only promote does.
+            status_name, error = self.refused("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])
+            self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/heads/dev"), landed)
+            self.assertEqual((status_name, error["code"], error["data"]["apiCode"]), ("blocked", "gated-target", "policy_denied"))
+            return
         self.assertEqual(self.ok("lanes", "group", "stage", candidate["candidate_id"], token=self.sessions["staging-s"])["state"], "applied")
         self.assertEqual(self.ok("lanes", "group", "publish", candidate["candidate_id"])["state"], "applied")
         self.assertEqual(self.fixture.head("dev", self.fixture.upstream), candidate["commit"])

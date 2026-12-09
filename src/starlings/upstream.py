@@ -22,7 +22,7 @@ import subprocess
 
 from . import audit, gitops, provenance, release_windows, signer
 from .batches import Failure, default_owner, invalid
-from .policy import PolicyError, effective_targets, lane_mode, managed_topology, parse, valid_branch_name
+from .policy import PolicyError, effective_targets, gate_required, lane_mode, managed_topology, parse, valid_branch_name
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, current_trust, trusted_policy
 
@@ -1837,19 +1837,6 @@ def _sync_targets(ctx, authority=None, owner=None, seconds=600, *, _release_perm
 LANDINGS = "publish-landings"
 
 
-def staging_gate_required(policy):
-    """Whether the staging gate protects its target: a check scope, required approvals, or an unreadable gate.
-
-    The same rule as ``batches.stage`` and the stage-group gate refusal; kept
-    here so the ungated landing publication refuses a gated target on its own.
-    """
-    try:
-        gate = policy["gates"]["staging"]
-        return gate["scope"] != "none" or int(gate.get("approvals", 0)) > 0
-    except (KeyError, TypeError, ValueError):
-        return True
-
-
 def _landing_candidate(ctx, authority, staging, commit, parent):
     """The staged candidate of a landing batch that made ``commit`` from ``parent`` on ``staging``, or None."""
     from .batches import managed_batch_kind
@@ -1949,7 +1936,7 @@ def _publish_landings(ctx, authority, policy, still_held, result, service_fence)
     release branch has nothing to publish. Interrupted publications are
     settled first from the upstream read-back. Every first-parent commit the
     authority's staging branch adds over the upstream must be a single-lane
-    landing: on a gated staging target (``staging_gate_required``) a landed
+    landing: on a gated staging target (``policy.gate_required``) a landed
     staging promotion whose proof still checks out (``landed_landing``), on
     an ungated one a staged landing candidate with recorded provenance
     (``staged_landing``); anything else is refused and nothing is pushed.
@@ -1975,7 +1962,7 @@ def _publish_landings(ctx, authority, policy, still_held, result, service_fence)
         raise Failure("stale", "upstream-moved", f"the upstream {release} is {release_head}, not the authority {release} {held}; nothing was pushed", result)
     if not gitops.is_ancestor(authority, staging_head, ours):
         raise Failure("stale", "upstream-moved", f"authority {staging} {ours} is not a fast-forward of upstream {staging} {staging_head}; nothing was pushed", result)
-    gated = staging_gate_required(policy)
+    gated = gate_required(policy, "staging")
     commits = gitops.git(authority, "rev-list", "--first-parent", "--reverse", f"{staging_head}..{ours}").stdout.split()
     landings, refused = [], []
     parent = staging_head
