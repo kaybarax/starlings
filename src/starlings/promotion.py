@@ -9,7 +9,7 @@ import time
 
 from . import audit, enforcement, gitops, provenance, release_windows, signer
 from .adapters import host as adapters_host
-from .batches import Failure, check_text, default_owner, finalize, invalid, load_batch, load_lane, record_candidate_provenance, refs
+from .batches import Failure, check_text, default_owner, finalize, invalid, landing_sources, load_batch, load_lane, record_candidate_provenance, refs
 from .contracts import Approval, ApprovalAuthorization, ApprovalOnlyPromotion, Promotion, Receipt
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, consumed_approvals, current_trust, dead_approvals, stored_approval_plan, verify_weakening_intent_proof, weakening_intent_authorization
@@ -458,7 +458,7 @@ def complete(ctx, tx, row, observed, resolution=None):
         receipt = tx.execute("SELECT record FROM receipts WHERE id = ?", (row["receipt_id"],)).fetchone()
         evidence_refs = tuple(json.loads(receipt["record"]).get("evidence", ())) if receipt else ()
         record_candidate_provenance(ctx, row["candidate_id"], evidence_refs=evidence_refs, connection=tx)
-        finalize(tx, batch, row["candidate_id"], json.loads(candidate["lanes"]))
+        finalize(tx, batch, row["candidate_id"], json.loads(candidate["lanes"]), landed_at)
     elif row["gate"] == "task":
         candidate = tx.execute("SELECT * FROM task_candidates WHERE id = ?", (row["candidate_id"],)).fetchone()
         position = tx.execute("SELECT COALESCE(MAX(included_position), 0) + 1 FROM tasks WHERE batch = ? AND lane = ?", (batch, candidate["lane"])).fetchone()[0]
@@ -1421,6 +1421,12 @@ def sources(c, b, plan_row, candidate):
                 reasons.append(f"lane {lane!r} frozen tip is no longer {tip}")
             if lane_row["staged_candidate"]:
                 reasons.append(f"lane {lane!r} is already staged by {lane_row['staged_candidate']}")
+        # A landing batch lands one managed-lane stage: the stage must still be
+        # open and current, and the lane ref is a verify line of the transaction.
+        landing_reasons, landing_verify, landing_found = landing_sources(c, b)
+        reasons += landing_reasons
+        verify += landing_verify
+        found.update(landing_found)
     elif gate == "release":
         staging = "refs/heads/" + json.loads(plan_row["policy"])["staging"]
         parent = candidate["parents"][1]

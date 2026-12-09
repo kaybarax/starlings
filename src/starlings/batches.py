@@ -102,12 +102,35 @@ def load_batch(c, batch):
     return row
 
 
-def refuse_trusted_managed_lanes(ctx, b, command):
+# Under a managed-lane policy a batch has no batch lanes of its own. It is
+# either the release batch (this one lane name, the form `starlings release`
+# prepares) or the landing batch of one staged managed lane.
+RELEASE_FORM = ["release"]
+
+
+def managed_batch_kind(c, b):
+    """``release`` or ``landing`` for a batch prepared under a managed-lane policy, None for a batch-lane batch."""
+    if not lane_mode(json.loads(b["policy"])).managed:
+        return None
+    names = [row["name"] for row in c.execute("SELECT name FROM lanes WHERE batch = ? ORDER BY position", (b["name"],)).fetchall()]
+    return "release" if names == RELEASE_FORM else "landing"
+
+
+def landing_lane(c, b):
+    """The one batch lane of a landing batch: the managed lane's name and its staged tip."""
+    return c.execute("SELECT name, frozen FROM lanes WHERE batch = ? ORDER BY position", (b["name"],)).fetchone()
+
+
+def refuse_trusted_managed_lanes(ctx, b, command, allow=()):
     """Refuse to operate a batch once its authority trusts a managed-lane policy.
 
     A batch records a batch-lane policy at prepare, so its gated paths already
     stop on the digest change; this also stops the ungated writes, so that a
-    batch never keeps running beside a trusted opt-in to managed lanes.
+    batch never keeps running beside a trusted opt-in to managed lanes. A
+    batch prepared under the managed-lane policy itself (``managed_batch_kind``)
+    passes only for the commands its kind names in ``allow``: the release
+    batch for release planning, the landing batch for its stage and staging
+    planning.
     """
     from .verifier import current_trust, trusted_policy
 
@@ -116,7 +139,15 @@ def refuse_trusted_managed_lanes(ctx, b, command):
         return
     policy = trusted_policy(ctx, trusted["digest"])
     if lane_mode(policy).managed:
-        raise Failure("blocked", "unsupported", f"the trusted policy for {b['authority']} opts in to managed-lane mode, which {command} does not implement for batch {b['name']!r} in this version; trust a policy without [lanes] to continue the batch", {"lanes": dict(policy["lanes"]), "trusted_digest": trusted["digest"]})
+        kind = managed_batch_kind(ctx.store.connection, b)
+        if kind is not None and kind in allow:
+            return
+        data = {"lanes": dict(policy["lanes"]), "trusted_digest": trusted["digest"]}
+        if kind == "landing":
+            raise Failure("blocked", "unsupported", f"batch {b['name']!r} is the landing batch of one staged managed lane under managed-lane mode; {command} does not apply to it (only stage, staging planning, run, check and promote do)", data)
+        if kind == "release":
+            raise Failure("blocked", "unsupported", f"batch {b['name']!r} is a release batch under managed-lane mode; {command} does not apply to it (only release planning, run, check and promote do)", data)
+        raise Failure("blocked", "unsupported", f"the trusted policy for {b['authority']} opts in to managed-lane mode, which {command} does not implement for batch {b['name']!r} in this version; trust a policy without [lanes] to continue the batch", data)
 
 
 def load_lane(c, batch, lane):
@@ -249,10 +280,20 @@ def prepare(ctx, batch, lanes, authority, source=None):
         source = (ctx.directory / "starlings.toml").read_bytes()
     policy = parse(source.decode("utf-8"))
     digest = hashlib.sha256(source).hexdigest()
-    if lane_mode(policy).managed:
+    landing = None
+    if lane_mode(policy).managed and lanes != RELEASE_FORM:
         # Managed lanes are durable across batches; batch lanes would silently
-        # substitute the 0.2 behaviour for the opted-in mode.
-        raise Failure("blocked", "unsupported", "this policy opts in to managed-lane mode ([lanes] mode = \"managed\"), which batch prepare does not implement in this version; remove [lanes] to use batch lanes", {"lanes": dict(policy["lanes"])})
+        # substitute the 0.2 behaviour for the opted-in mode. Only the release
+        # batch and the landing batch of one staged managed lane exist here.
+        if len(lanes) == 1:
+            repeated = _repeated_landing(ctx, batch, lanes[0], authority, digest)
+            if repeated is not None:
+                return "ok", repeated
+            from . import managed_lanes
+            landing = managed_lanes.landing_source(ctx, authority, lanes[0], digest)
+        if landing is None:
+            raise Failure("blocked", "unsupported", "this policy opts in to managed-lane mode ([lanes] mode = \"managed\"), under which batch prepare has no batch lanes: it accepts only --lanes release (a release batch) or the name or ID of one managed lane with an open stage (that lane's landing batch); remove [lanes] to use batch lanes", {"lanes": dict(policy["lanes"])})
+        lanes = [landing["lane"]]
     managed = managed_topology(policy)
     if managed is None:
         staging, release = policy["staging"], policy["release"]
@@ -278,21 +319,69 @@ def prepare(ctx, batch, lanes, authority, source=None):
     if base is None:
         raise invalid(f"authority has no configured target branch refs/heads/{target}")
     release_base = (gitops.resolve(mirror, f"refs/remotes/authority/{release}") or "") if managed is None else base
+    request = {"authority": str(authority), "lanes": lanes, "policy_digest": digest}
+    if landing is not None:
+        if base != landing["target_head"]:
+            raise Failure("stale", "target-moved", f"{target!r} is {base}, not the head {landing['target_head']} lane {landing['lane']!r} was staged against; refresh the lane and land the refreshed stage. Nothing was written", {"landing": landing, "target_head": base})
+        # Bring the staged tip into the batch mirror without trusting a later lane ref value.
+        scratch = f"refs/starlings/@landing/{batch}"
+        gitops.fetch(mirror, authority, f"+{landing['lane_ref']}:{scratch}")
+        if gitops.ref_value(mirror, scratch) != landing["tip"]:
+            raise Failure("stale", "stale-source", f"{landing['lane_ref']} moved away from the staged tip {landing['tip']} while the batch mirror refreshed; nothing was written", {"landing": landing})
+        request["landing"] = landing["stage_id"]
     now = int(ctx.store.clock())
     with ctx.store.transaction() as c:
         try:
-            repeated = ctx.store.request(c, "batch-prepare", batch, {"authority": str(authority), "lanes": lanes, "policy_digest": digest})
+            repeated = ctx.store.request(c, "batch-prepare", batch, request)
         except RequestConflict as exc:
             raise Failure("conflict", "conflict", f"batch {batch!r} already exists with different authority, lanes or policy") from exc
         if not repeated:
             c.execute("INSERT INTO batches(name, project, authority, mirror, staging, release, policy_digest, policy, base, release_base, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (batch, policy["project"], str(authority), str(mirror), staging, release, digest, json.dumps(policy, sort_keys=True), base, release_base, now))
             for position, lane in enumerate(lanes):
-                c.execute("INSERT INTO lanes(batch, name, position, tip) VALUES (?, ?, ?, ?)", (batch, lane, position, base))
+                if landing is None:
+                    c.execute("INSERT INTO lanes(batch, name, position, tip) VALUES (?, ?, ?, ?)", (batch, lane, position, base))
+                else:
+                    # The staged lane is already assembled, reviewed and frozen by its stage.
+                    c.execute("INSERT INTO lanes(batch, name, position, tip, frozen) VALUES (?, ?, ?, ?, ?)", (batch, lane, position, landing["tip"], landing["tip"]))
         row = load_batch(c, batch)
     ref = refs(batch)["base"]
     if gitops.ref_value(mirror, ref) != row["base"]:
         gitops.update_ref(mirror, ref, row["base"], gitops.ref_value(mirror, ref) or gitops.zero(mirror))
-    return "ok", {**batch_summary(row, repeated), "lanes": lanes}
+    result = {**batch_summary(row, repeated), "lanes": lanes}
+    if landing is not None:
+        frozen_ref = refs(batch)["frozen"](landing["lane"])
+        current = gitops.ref_value(mirror, frozen_ref)
+        if current != landing["tip"] and not gitops.update_ref(mirror, frozen_ref, landing["tip"], current or gitops.zero(mirror), f"starlings: landing {batch}/{landing['lane']}"):
+            raise Failure("stale", "stale", f"{frozen_ref} moved concurrently")
+        result["landing"] = _landing_view(landing, frozen_ref)
+    return "ok", result
+
+
+def _landing_view(landing, frozen_ref):
+    return {"lane": landing["lane"], "lane_id": landing["lane_id"], "stage_id": landing["stage_id"], "tip": landing["tip"],
+            "target_ref": landing["target_ref"], "target_head": landing["target_head"], "frozen_ref": frozen_ref}
+
+
+def _repeated_landing(ctx, batch, lane, authority, digest):
+    """The summary of an existing landing batch for the same lane, authority and policy, or None.
+
+    A repeated prepare returns the recorded batch even after its stage has
+    landed; any other existing batch under the name falls through to the
+    ordinary idempotency check.
+    """
+    c = ctx.store.connection
+    row = c.execute("SELECT * FROM batches WHERE name = ?", (batch,)).fetchone()
+    if row is None or row["authority"] != str(authority) or row["policy_digest"] != digest or managed_batch_kind(c, row) != "landing":
+        return None
+    own = landing_lane(c, row)
+    identity = c.execute("SELECT id, name FROM lane_identities WHERE authority = ? AND name = ?", (row["authority"], own["name"])).fetchone()
+    if lane not in (own["name"], identity["id"] if identity is not None else None):
+        return None
+    stage = c.execute("SELECT id FROM lane_stages WHERE lane_id = ? AND tip = ? AND target_head = ? ORDER BY created DESC, rowid DESC LIMIT 1",
+                      (identity["id"] if identity is not None else None, own["frozen"], row["base"])).fetchone()
+    landing = {"lane": own["name"], "lane_id": identity["id"] if identity is not None else None, "stage_id": stage["id"] if stage is not None else None,
+               "tip": own["frozen"], "target_ref": f"refs/heads/{row['staging']}", "target_head": row["base"]}
+    return {**batch_summary(row, True), "lanes": [own["name"]], "landing": _landing_view(landing, refs(batch)["frozen"](own["name"]))}
 
 
 def assign(ctx, batch, task, lane, owner, after):
@@ -796,11 +885,26 @@ def build(mirror, old, tips, lanes, batch, date, identity=None):
     return gitops.commit_tree(mirror, tree, unique_parents((old, *tips)), message, date, identity), tree, None
 
 
-def finalize(tx, batch, candidate_id, names):
+def finalize(tx, batch, candidate_id, names, now):
+    """Record a landed staging candidate; a landing batch also ends its managed-lane stage ``landed`` here."""
     tx.execute("UPDATE candidates SET state = 'staged' WHERE id = ?", (candidate_id,))
     for name in names:
         tx.execute("UPDATE lanes SET staged_candidate = ? WHERE batch = ? AND name = ?", (candidate_id, batch, name))
         tx.execute("UPDATE tasks SET state = 'staged', candidate = ? WHERE batch = ? AND lane = ? AND state = 'included'", (candidate_id, batch, name))
+    b = load_batch(tx, batch)
+    if managed_batch_kind(tx, b) == "landing":
+        from . import managed_lanes
+        own = landing_lane(tx, b)
+        managed_lanes.end_landed_stage(tx, b, own["name"], own["frozen"], now)
+
+
+def landing_sources(c, b):
+    """``(reasons, verify, found)`` for a landing batch's open stage; empty for any other batch."""
+    if managed_batch_kind(c, b) != "landing":
+        return [], [], {}
+    from . import managed_lanes
+    own = landing_lane(c, b)
+    return managed_lanes.landing_reasons(c, b["authority"], own["name"], own["frozen"], b["base"], b["policy_digest"])
 
 
 def record_candidate_provenance(ctx, candidate_id, *, evidence_refs=(), connection=None):
@@ -883,13 +987,21 @@ def stage_write_admission(ctx, authority, target, owner, *, release_permit=None,
     return admit
 
 
+def _guard_landing(c, b, result):
+    """Under the target lease, refuse a landing batch whose managed-lane stage is no longer current."""
+    reasons, _, found = landing_sources(c, b)
+    if reasons:
+        result["sources"] = found
+        raise Failure("stale", "stale-source", "; ".join(reasons) + "; nothing was written", result)
+
+
 def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
           allow_unprotected=False, *, _release_permit=None, _admitted_lease=None,
           _expected_head=None, _drain_capability=None):
     owner = owner or default_owner()
     c = ctx.store.connection
     b = load_batch(c, batch)
-    refuse_trusted_managed_lanes(ctx, b, "batch stage")
+    refuse_trusted_managed_lanes(ctx, b, "batch stage", allow=("landing",))
     mirror, authority = Path(b["mirror"]), Path(b["authority"])
     policy = json.loads(b["policy"])
     if managed_topology(policy) is not None:
@@ -978,7 +1090,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             record_candidate_provenance(ctx, landed["id"])
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
-                finalize(tx, batch, landed["id"], json.loads(landed["lanes"]))
+                finalize(tx, batch, landed["id"], json.loads(landed["lanes"]), ctx.store.clock())
             entry = {**candidate_entry(landed), "state": "staged", "reconciled": True}
             entry["dispositions"] = adapters_host.record_dispositions(ctx, b, json.loads(landed["lanes"]), landed["commit_sha"])
             result["candidates"].append(entry)
@@ -1009,11 +1121,12 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                 record_candidate_provenance(ctx, landed["id"])
                 with ctx.store.transaction() as tx:
                     ctx.store.check(tx, lease)
-                    finalize(tx, batch, landed["id"], names)
+                    finalize(tx, batch, landed["id"], names, ctx.store.clock())
                 entry = {**candidate_entry(landed), "state": "staged", "reconciled": True}
                 entry["dispositions"] = adapters_host.record_dispositions(ctx, b, names, landed["commit_sha"])
                 result["candidates"].append(entry)
                 continue
+            _guard_landing(c, b, result)
             already = [name for name, tip in zip(names, tips) if tip != b["base"] and gitops.is_ancestor(mirror, tip, old)]
             if already:
                 raise Failure("blocked", "already-landed", f"frozen tips of lanes {', '.join(already)} are already contained in {target} without a recorded landing; nothing was written", result)
@@ -1065,6 +1178,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             ctx.hook("before-write", {"batch": batch, "candidate": candidate.id, "old": old, "commit": commit})
             with ctx.store.transaction() as tx:
                 ctx.store.check(tx, lease)
+            _guard_landing(c, b, result)
             _guard_staging_provenance(ctx, authority, b["staging"], gitops.resolve(authority, target))
             gitops.fetch(authority, mirror, candidate_ref)
             if not gitops.update_ref(authority, target, commit, old, f"starlings: stage {candidate.id}", hooks=hooks):
@@ -1076,7 +1190,7 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
             ctx.hook("after-write", {"batch": batch, "candidate": candidate.id, "old": old, "commit": commit})
             record_candidate_provenance(ctx, candidate.id)
             with ctx.store.transaction() as tx:
-                finalize(tx, batch, candidate.id, names)
+                finalize(tx, batch, candidate.id, names, ctx.store.clock())
             entry["state"] = "staged"
             entry["dispositions"] = adapters_host.record_dispositions(ctx, b, names, commit)
             result["candidates"].append(entry)
