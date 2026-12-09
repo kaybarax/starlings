@@ -212,29 +212,63 @@ def _read_private(path):
 
 
 def session_token(args):
-    """The presented session token, or None for the account context."""
+    """The presented session token, or None for the account context.
+
+    A set but empty ``STARLINGS_SESSION_TOKEN`` or an empty session file is a
+    refusal, never "no session": a token variable that expanded to nothing
+    must not run the command with every account role. The variable is
+    removed from this process's environment once read, so no child process
+    (Git, ssh, credential helpers) inherits it.
+    """
     path = getattr(args, "session_file", None)
-    env = os.environ.get(SESSION_ENV)
-    if path is not None and env:
+    env = os.environ.pop(SESSION_ENV, None)
+    if path is not None and env is not None:
         raise batches.invalid(f"present one session: --session-file or {SESSION_ENV}, not both")
-    if path is not None:
-        return _read_private(path)
-    return env or None
+    token = _read_private(path) if path is not None else env
+    if token is not None and not token.strip():
+        source = "--session-file" if path is not None else SESSION_ENV
+        raise batches.invalid(f"{source} is empty; present a session token, or unset it to act as the configured account")
+    return token
 
 
-def _write_token(path, token):
+def _prepare_token_file(path):
+    """Create the token file exclusively before the mint, so a refused path never costs a minted token.
+
+    The path must be absolute, must not exist, and its parent directory must
+    be owned by you and closed to group and others. Returns the open
+    descriptor; the caller writes the token or removes the empty file.
+    """
     path = Path(path)
     if not path.is_absolute():
         raise batches.invalid("--token-file must be an absolute path")
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        parent = os.stat(path.parent)
+    except OSError as exc:
+        raise batches.invalid(f"--token-file directory cannot be used: {exc.strerror}") from None
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) & 0o077:
+        raise batches.invalid("--token-file must be in a directory owned by you and closed to group and others (mode 0700)")
+    try:
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
-        raise batches.Failure("conflict", "conflict", f"{path} already exists; a token file is never replaced") from None
+        raise batches.Failure("conflict", "conflict", f"{path} already exists; a token file is never replaced and nothing was minted") from None
+    except OSError as exc:
+        raise batches.invalid(f"--token-file cannot be created: {exc.strerror}") from None
+
+
+def _write_token(fd, path, token):
     with os.fdopen(fd, "w", encoding="ascii") as stream:
         stream.write(token + "\n")
         stream.flush()
         os.fsync(stream.fileno())
     return str(path)
+
+
+def _discard_token_file(fd, path):
+    os.close(fd)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def _failure(error):
@@ -250,24 +284,42 @@ def perform(args):
     from .cli_service_bootstrap import BootstrapError, local_lane_client
 
     method, arguments, read = _request(args)
-    token = None if read else session_token(args)
+    # Read (and remove from the environment) before anything can spawn a child.
+    if read:
+        # Reads present no session; the token is still kept from any child.
+        os.environ.pop(SESSION_ENV, None)
+        token = None
+    else:
+        token = session_token(args)
+    token_path = getattr(args, "token_file", None) if method == "principal.session.mint" else None
+    token_fd = _prepare_token_file(token_path) if token_path is not None else None
     try:
-        with local_lane_client(args, access="read" if read else "mutation") as client:
-            caller = None
-            if not read:
-                handshake = client.handshake(token)
-                if not handshake.ok:
-                    raise _failure(handshake.error)
-                caller = {"principal": handshake.data["principalId"], "session": handshake.data["sessionId"]}
-            response = client.call(Request(method, arguments))
-    except BootstrapError as exc:
-        raise batches.Failure("invalid", "service_configuration", str(exc)) from None
-    if not response.ok:
-        raise _failure(response.error)
+        try:
+            with local_lane_client(args, access="read" if read else "mutation") as client:
+                caller = None
+                if not read:
+                    handshake = client.handshake(token)
+                    if not handshake.ok:
+                        raise _failure(handshake.error)
+                    caller = {"principal": handshake.data["principalId"], "session": handshake.data["sessionId"]}
+                response = client.call(Request(method, arguments))
+        except BootstrapError as exc:
+            raise batches.Failure("invalid", "service_configuration", str(exc)) from None
+        if not response.ok:
+            raise _failure(response.error)
+    except BaseException:
+        if token_fd is not None:
+            _discard_token_file(token_fd, token_path)
+        raise
     data = dict(response.data)
     status = data.pop("status")
-    if method == "principal.session.mint" and args.token_file is not None and "sessionToken" in data:
-        data["tokenFile"] = _write_token(args.token_file, data.pop("sessionToken"))
+    if token_fd is not None:
+        if "sessionToken" in data:
+            data["tokenFile"] = _write_token(token_fd, token_path, data.pop("sessionToken"))
+        else:
+            # An identical retry discloses no token: leave no empty file behind.
+            _discard_token_file(token_fd, token_path)
+            data["tokenFile"] = None
     if caller is not None:
         data["caller"] = caller
     return status, data

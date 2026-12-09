@@ -26,10 +26,14 @@ presents `sessionToken`:
   token; or
 - the `STARLINGS_SESSION_TOKEN` environment variable.
 
-Never both, and never as a command-line argument. A presented token the
-store does not accept (unknown, expired, revoked, another mode or
-generation) refuses the command as `conflict/expired_authority`; it never
-falls back to the account. Without a token the command runs as the account
+Never both, and never as a command-line argument. A set but empty
+variable, or an empty session file, is refused (`invalid`); it never means
+"no session". A presented token the store does not accept (unknown,
+expired, revoked, another mode or generation) refuses the command as
+`conflict/expired_authority`; it never falls back to the account. The
+variable is removed from the command's environment as soon as it is read,
+and the Git and upstream child environments drop it as well, so no `git`,
+ssh or credential-helper child inherits the token. Without a token the command runs as the account
 with its configured roles. `status` and `explain` are role-free reads and
 present no session.
 
@@ -110,7 +114,12 @@ starlings lanes explain ledger
 ```
 
 `session mint --token-file` writes the token to a new private file (never
-replaced) instead of printing it. `group stage` always verifies every member
+replaced) instead of printing it. Use it whenever output is kept (agent
+transcripts, trial evidence): without it the token is printed once, in the
+JSON output too. The file is validated and created exclusively before the
+mint (an absolute path that does not exist, in a directory you own with no
+group or other access), so a refused path never costs a minted token or a
+session ID; a refused mint removes the empty file. `group stage` always verifies every member
 lane ref at its tip in the candidate in the same ref transaction, so the
 target moves only while each member lane still holds that tip, and the
 publication then pushes those lane branches.

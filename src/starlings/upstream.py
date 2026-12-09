@@ -37,7 +37,8 @@ def redact(text):
 
 
 def environment():
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_") or key in KEPT}
+    env = {key: value for key, value in os.environ.items()
+           if (not key.startswith("GIT_") or key in KEPT) and key not in gitops.SECRET_ENVIRONMENT}
     env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file:https:ssh", "GIT_PROTOCOL_FROM_USER": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
     return env
 

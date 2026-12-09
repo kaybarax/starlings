@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import unittest
 from unittest import mock
 
@@ -53,23 +54,24 @@ class LaneCliCase(unittest.TestCase):
                 "--review", "review:lanes")
         self.sessions = {}
 
-    def cli(self, *argv, token=None):
+    def cli(self, *argv, token=None, env=None):
         stdout, stderr = StringIO(), StringIO()
         environment = {key: value for key, value in os.environ.items() if key != service_lanes_env()}
         if token is not None:
             environment[service_lanes_env()] = token
+        environment.update(env or {})
         with mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
             code = main(["--json", *argv, "--state-dir", str(self.fixture.state), "--directory", str(self.fixture.project)])
         self.assertEqual(stderr.getvalue(), "")
         return code, json.loads(stdout.getvalue())
 
-    def ok(self, *argv, token=None):
-        code, payload = self.cli(*argv, token=token)
+    def ok(self, *argv, token=None, env=None):
+        code, payload = self.cli(*argv, token=token, env=env)
         self.assertEqual((code, payload["ok"]), (0, True), payload)
         return payload["data"]
 
-    def refused(self, *argv, token=None):
-        code, payload = self.cli(*argv, token=token)
+    def refused(self, *argv, token=None, env=None):
+        code, payload = self.cli(*argv, token=token, env=env)
         self.assertFalse(payload["ok"], payload)
         self.assertNotEqual(code, 0)
         return payload["status"], payload["error"]
@@ -156,6 +158,65 @@ class PortTests(LaneCliCase):
         self.assertGreater(len(path.read_text().strip()), 32)
         status, error = self.refused("session", "mint", "worker-b", "--roles", "worker", "--expires-in", "600", "--token-file", str(path))
         self.assertEqual(error["code"], "conflict")
+
+    def test_a_bad_token_file_is_refused_before_anything_is_minted(self):
+        existing = self.fixture.root / "existing.token"
+        existing.write_text("")
+        shared = self.fixture.root / "shared"
+        shared.mkdir(mode=0o755)
+        shared.chmod(0o755)
+        for path, code in ((existing, "conflict"), (Path("relative.token"), "invalid"), (shared / "w.token", "invalid"),
+                           (self.fixture.root / "missing" / "w.token", "invalid")):
+            with self.subTest(path=str(path)):
+                status, error = self.refused("session", "mint", "worker-b", "--roles", "worker", "--expires-in", "600", "--token-file", str(path))
+                self.assertEqual(error["code"], code)
+        self.assertFalse((shared / "w.token").exists())
+        with self.fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM session_principals").fetchone()[0], 0)
+        # The session ID was never burned: the same mint now discloses its token.
+        good = self.fixture.root / "worker-b.token"
+        data = self.ok("session", "mint", "worker-b", "--roles", "worker", "--expires-in", "600", "--token-file", str(good))
+        self.assertEqual(data["tokenFile"], str(good))
+        self.assertGreater(len(good.read_text().strip()), 32)
+        # A refused mint removes the file it prepared.
+        refused = self.fixture.root / "refused.token"
+        self.refused("session", "mint", "worker-c", "--roles", "coordinator", "--expires-in", "600", "--token-file", str(refused))
+        self.assertFalse(refused.exists())
+
+    def test_an_empty_session_token_is_refused_never_the_account(self):
+        status, error = self.refused("lanes", "create", "alpha", "--owner", "x", token="")
+        self.assertEqual((status, error["code"]), ("invalid", "invalid"))
+        self.assertIn("empty", error["message"])
+        empty = self.fixture.root / "empty.token"
+        empty.write_text("\n")
+        empty.chmod(0o600)
+        status, error = self.refused("lanes", "create", "alpha", "--owner", "x", "--session-file", str(empty))
+        self.assertEqual((status, error["code"]), ("invalid", "invalid"))
+        self.assertEqual(self.ok("lanes", "status")["lanes"], [])
+
+    def test_the_session_token_never_reaches_a_git_child(self):
+        self.open("alpha")
+        worker = self.mint("worker-a", ["worker"])
+        assigned = self.ok("lanes", "assign", "b1", "alpha", "t1", "--principal", worker)
+        head = commit(assigned["worktree"], {"alpha.txt": "1\n"}, "alpha")
+        real = shutil.which("git")
+        wrapper = self.fixture.root / "bin"
+        wrapper.mkdir()
+        log = self.fixture.root / "git-env.log"
+        script = wrapper / "git"
+        script.write_text(f"#!/bin/sh\nif [ -n \"${{{service_lanes_env()}+set}}\" ]; then echo leaked >> {log}; else echo clean >> {log}; fi\nexec {real} \"$@\"\n")
+        script.chmod(0o700)
+        handed = self.ok("lanes", "handoff", "b1", "alpha", "t1", "--head", head, token=self.sessions["worker-a"],
+                         env={"PATH": f"{wrapper}{os.pathsep}{os.environ.get('PATH', '')}"})
+        self.assertEqual(handed["caller"]["session"], "worker-a")
+        calls = log.read_text().split()
+        self.assertTrue(calls)
+        self.assertEqual(set(calls), {"clean"})
+        # Defence in depth: the Git and upstream child environments drop it even when it is set.
+        from starlings import gitops, upstream
+        with mock.patch.dict(os.environ, {service_lanes_env(): "secret"}):
+            self.assertNotIn(service_lanes_env(), gitops.environment())
+            self.assertNotIn(service_lanes_env(), upstream.environment())
 
     def test_every_mutation_needs_its_role_and_is_audited(self):
         self.open("alpha")
