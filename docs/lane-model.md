@@ -399,6 +399,29 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
 - The network commands (`ls-remote`, `fetch`, `push`) are in `upstream.py`
   (`lane_branch_heads`, `fetch_lane_branches`, `push_lane_branches`).
 
+### Verification on every sync
+
+`verify_lanes` checks every managed lane against the record, and `authority
+sync` runs it after every successful sync when the trusted policy opts in to
+managed lanes (the sync result then carries a `lanes` section; a default
+policy's sync result is unchanged):
+
+- The authority lane ref must equal the recorded tip, unless an in-flight
+  write explains it; otherwise the lane is parked as `lane-diverged`.
+- With mirror publication each upstream lane branch must hold the tip the
+  authority last published there, or the authority's own current tip (a
+  publication that landed before its record, which is then recorded). Any
+  other value is movement the authority did not make. The lane is parked as
+  `external-movement` with how it moved: `merge-into-lane` (a merge whose
+  first parent is the published tip, as a provider pull-request merge makes;
+  the merged parents are listed), `fast-forward` (commits pushed directly),
+  `rewind`, `rewrite` (a force-push), `created` or `deleted`.
+- Nothing read from the upstream becomes a lane tip. A parked lane is not
+  republished over the outside change, and other lanes are unaffected. An
+  open park is kept, not duplicated, on the next sync. Resolving an
+  `external-movement` park (accepting or discarding the outside history) is
+  not part of this version.
+
 ### Operation tables
 
 Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`

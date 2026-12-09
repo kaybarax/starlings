@@ -808,8 +808,85 @@ def publish_lanes(ctx, authority, *, owner=None, seconds=600):
     return "ok", {"publication": "mirror", "published": published, "current": current, "skipped": skipped, "parked": parked}
 
 
+def _movement(gov, expected, observed):
+    """Classify how a lane branch moved from ``expected`` to ``observed`` and say why it is parked."""
+    if observed is None:
+        return {"kind": "deleted", "explanation": "the upstream lane branch was deleted without the authority"}
+    if expected is None:
+        return {"kind": "created", "explanation": "the upstream lane branch was created without the authority"}
+    if gitops.is_ancestor(gov.authority, expected, observed):
+        parents = list(gitops.parents_of(gov.authority, observed))
+        if len(parents) > 1 and parents[0] == expected:
+            return {"kind": "merge-into-lane", "merged": parents[1:],
+                    "explanation": "a merge (for example a provider pull-request merge) was made into the lane branch outside the authority"}
+        return {"kind": "fast-forward", "explanation": "commits were pushed to the lane branch outside the authority"}
+    if gitops.is_ancestor(gov.authority, observed, expected):
+        return {"kind": "rewind", "explanation": "the lane branch was moved back outside the authority"}
+    return {"kind": "rewrite", "explanation": "the lane branch was rewritten outside the authority"}
+
+
 def explain_lane_movement(ctx, gov, row, branch, observed, expected):
-    """Park a lane whose upstream branch moved without the authority and say how it moved."""
-    park = park_lane(ctx, row["id"], "external-movement", {"branch": branch, "expected": expected, "observed": observed,
-                                                           "explanation": "the upstream lane branch moved without the authority"})
-    return {"lane": row["name"], "branch": branch, "expected": expected, "observed": observed, "park": park_view(park)}
+    """Park a lane whose upstream branch moved without the authority and say how it moved.
+
+    Nothing read from the upstream becomes a lane tip; the lane stays parked
+    with the explanation until it is resolved.
+    """
+    from . import upstream
+
+    if observed is not None:
+        upstream.fetch_lane_branches(gov.authority, gov.policy["authority"]["upstream"], [branch])
+    movement = _movement(gov, expected, observed)
+    park = park_lane(ctx, row["id"], "external-movement", {"branch": branch, "expected": expected, "observed": observed, **movement})
+    return {"lane": row["name"], "branch": branch, "expected": expected, "observed": observed, **movement, "park": park_view(park)}
+
+
+def verify_lanes(ctx, authority):
+    """Check every managed lane against what the authority recorded, parking and explaining any difference.
+
+    The authority lane ref must equal the recorded tip (or be explained by an
+    in-flight write). With mirror publication each upstream lane branch must
+    hold the tip the authority last published there, or the authority's own
+    current tip (a publication that landed before its record). Any other
+    value is movement the authority did not make: the lane is parked as
+    ``external-movement`` with how it moved, including a merge into the lane
+    branch such as a provider pull-request merge. Independent lanes are not
+    affected. ``authority sync`` runs this after every successful sync.
+    """
+    from . import upstream
+
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    rows = _lanes_with_tips(c, gov)
+    verified, parked = [], []
+    for row in rows:
+        if c.execute("SELECT 1 FROM lane_tip_intents WHERE lane_id = ?", (row["id"],)).fetchone() is not None:
+            verified.append({"lane": row["name"], "state": "write-in-flight"})
+            continue
+        try:
+            reconcile(ctx, gov, [], row)
+        except Failure as exc:
+            parked.append({"lane": row["name"], "ref": lane_ref(row["name"]), "kind": exc.code, **exc.data["park"]["detail"], "park": exc.data["park"]})
+    if _require_mirror_publication(gov):
+        candidates = [row for row in rows if row["name"] not in {item["lane"] for item in parked}]
+        remote = upstream.lane_branch_heads(gov.authority, gov.policy["authority"]["upstream"], [lane_branch(row["name"]) for row in candidates])
+        recovered = []
+        for row in candidates:
+            branch = lane_branch(row["name"])
+            last = last_publication(c, row["id"])
+            expected = last["tip"] if last is not None else None
+            tip = current_tip(c, row["id"])["tip"]
+            observed = remote[branch]
+            if observed == expected:
+                verified.append({"lane": row["name"], "branch": branch, "state": "published" if observed else "unpublished", "tip": observed})
+            elif observed == tip:
+                recovered.append((row, branch, tip, expected))
+                verified.append({"lane": row["name"], "branch": branch, "state": "published", "tip": tip, "recovered": True})
+            else:
+                parked.append(explain_lane_movement(ctx, gov, row, branch, observed, expected))
+        if recovered:
+            with ctx.store.transaction() as tx:
+                for row, branch, tip, before in recovered:
+                    _record_publication(tx, row["id"], branch, tip, before, _now(ctx))
+    else:
+        verified.extend({"lane": row["name"], "state": "authority"} for row in rows if row["name"] not in {item["lane"] for item in parked})
+    return "ok", {"publication": gov.mode.publication, "verified": verified, "parked": parked}

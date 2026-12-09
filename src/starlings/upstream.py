@@ -22,7 +22,7 @@ import subprocess
 
 from . import audit, gitops, provenance, release_windows, signer
 from .batches import Failure, default_owner, invalid
-from .policy import PolicyError, effective_targets, managed_topology, parse, valid_branch_name
+from .policy import PolicyError, effective_targets, lane_mode, managed_topology, parse, valid_branch_name
 from .store import LeaseHeld, LeaseLost
 from .verifier import assess, current_trust, trusted_policy
 
@@ -1662,6 +1662,24 @@ def _verify_trunk_edge_chain(ctx, authority, ref, previous, head):
 
 
 def sync(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
+    status, result = _sync_targets(ctx, authority, owner, seconds, _release_permit=_release_permit, _service_fence=_service_fence)
+    lanes = _verify_managed_lanes(ctx, authority)
+    if lanes is not None:
+        result["lanes"] = lanes
+    return status, result
+
+
+def _verify_managed_lanes(ctx, authority):
+    """After a sync, verify managed lane refs and branches when the trusted policy opts in to managed lanes."""
+    path = (Path(authority) if authority is not None else ctx.root / "authority.git").resolve()
+    trusted = current_trust(ctx.store.connection, str(path))
+    if trusted is None or not lane_mode(trusted_policy(ctx, trusted["digest"])).managed:
+        return None
+    from . import managed_lanes
+    return managed_lanes.verify_lanes(ctx, path)[1]
+
+
+def _sync_targets(ctx, authority=None, owner=None, seconds=600, *, _release_permit=None, _service_fence=None):
     wanted = Path(authority) if authority is not None else ctx.root / "authority.git"
     result = {}
     identity = str(wanted.resolve())

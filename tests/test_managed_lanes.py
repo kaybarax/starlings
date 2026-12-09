@@ -331,6 +331,96 @@ class PublicationTests(ManagedMirrorCase):
         self.assertEqual((status, failure.code), ("stale", "publish-refused"))
         self.assertEqual(self.publications(ids["ledger"]), [])
 
+    def clone_lane(self, lane):
+        clone = self.fixture.root / f"outside-{lane}"
+        if not clone.exists():
+            git(self.fixture.root, "clone", "--quiet", "--branch", managed_lanes.lane_branch(lane), str(self.fixture.upstream), str(clone))
+        return clone
+
+    def outside_push(self, lane, files, message="outside change"):
+        clone = self.clone_lane(lane)
+        for path, content in files.items():
+            (clone / path).write_text(content)
+        git(clone, "add", "-A")
+        git(clone, "commit", "--quiet", "-m", message)
+        git(clone, "push", "--quiet", "origin", f"HEAD:refs/heads/{managed_lanes.lane_branch(lane)}")
+        return git(clone, "rev-parse", "HEAD")
+
+    def test_sync_verifies_lane_branches_and_parks_out_of_band_pushes(self):
+        ids = self.lanes("ledger", "reports", "shared", "docs")
+        pinned = self.ok("open_batch", "b1", ["ledger", "reports", "shared", "docs"])["pinned_head"]
+        self.ok("publish_lanes")
+        status, clean = self.sync()
+        self.assertEqual(status, "ok")
+        self.assertEqual(clean["lanes"]["parked"], [])
+        self.assertEqual({item["lane"] for item in clean["lanes"]["verified"]}, set(ids))
+        # A provider pull-request merge into one lane branch.
+        clone = self.clone_lane("ledger")
+        git(clone, "checkout", "--quiet", "-b", "feature")
+        (clone / "ledger.txt").write_text("entry = outside\n")
+        git(clone, "add", "-A")
+        git(clone, "commit", "--quiet", "-m", "feature")
+        git(clone, "checkout", "--quiet", "lanes/ledger")
+        git(clone, "merge", "--quiet", "--no-ff", "-m", "Merge pull request #7", "feature")
+        merge = git(clone, "rev-parse", "HEAD")
+        feature = git(clone, "rev-parse", "feature")
+        git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/lanes/ledger")
+        # A direct push, a force-push rewrite and a deletion on the others.
+        pushed = self.outside_push("reports", {"reports.txt": "report = outside\n"})
+        rewrite = self.clone_lane("shared")
+        git(rewrite, "commit", "--quiet", "--amend", "-m", "rewritten seed")
+        git(rewrite, "push", "--quiet", "--force", "origin", "HEAD:refs/heads/lanes/shared")
+        rewritten = git(rewrite, "rev-parse", "HEAD")
+        git(self.fixture.upstream, "update-ref", "-d", "refs/heads/lanes/docs")
+        status, result = self.sync()
+        self.assertEqual(status, "ok")
+        found = {item["lane"]: item for item in result["lanes"]["parked"]}
+        self.assertEqual(set(found), {"ledger", "reports", "shared", "docs"})
+        self.assertEqual((found["ledger"]["kind"], found["ledger"]["merged"], found["ledger"]["observed"], found["ledger"]["expected"]),
+                         ("merge-into-lane", [feature], merge, pinned))
+        self.assertIn("pull-request", found["ledger"]["explanation"])
+        self.assertEqual((found["reports"]["kind"], found["reports"]["observed"]), ("fast-forward", pushed))
+        self.assertEqual((found["shared"]["kind"], found["shared"]["observed"]), ("rewrite", rewritten))
+        self.assertEqual((found["docs"]["kind"], found["docs"]["observed"]), ("deleted", None))
+        for name, lane_id in ids.items():
+            with self.subTest(lane=name):
+                view = self.ok("lane_view", name)
+                self.assertEqual((view["park"]["reason"], view["park"]["detail"]["kind"]), ("external-movement", found[name]["kind"]))
+                # Nothing read from the upstream became a lane tip.
+                self.assertEqual(view["tip"], pinned)
+                self.assertEqual(self.ref(name), pinned)
+        # Parked lanes are not republished over the outside change; the park stays explained.
+        again = self.ok("publish_lanes")
+        self.assertEqual(again["published"], [])
+        self.assertEqual({item["lane"] for item in again["skipped"]}, set(ids))
+        self.assertEqual(self.upstream_branch("ledger"), merge)
+        repeated = self.sync()[1]
+        self.assertEqual({item["lane"]: item["park"]["id"] for item in repeated["lanes"]["parked"]},
+                         {name: item["park"]["id"] for name, item in found.items()})
+
+    def test_sync_parks_a_lane_whose_authority_ref_moved_and_leaves_other_lanes_alone(self):
+        self.lanes("ledger", "reports")
+        pinned = self.ok("open_batch", "b1", ["ledger", "reports"])["pinned_head"]
+        self.ok("publish_lanes")
+        outside = self.move_target()
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("ledger"), outside)
+        status, result = self.sync()
+        self.assertEqual(status, "ok")
+        [parked] = result["lanes"]["parked"]
+        self.assertEqual((parked["lane"], parked["kind"], parked["recorded"], parked["observed"]), ("ledger", "lane-diverged", pinned, outside))
+        self.assertEqual([item["lane"] for item in result["lanes"]["verified"]], ["reports"])
+
+    def test_default_mirror_sync_carries_no_lane_section(self):
+        mirror = Mirror()
+        self.addCleanup(mirror.close)
+        with mirror.context() as ctx:
+            status, result = upstream.sync(ctx)
+            verifier.trust(ctx, str(mirror.authority), mirror.head("dev"), "review:policy")
+            status, again = upstream.sync(ctx)
+        self.assertEqual(status, "ok")
+        self.assertNotIn("lanes", result)
+        self.assertNotIn("lanes", again)
+
     def test_a_local_bare_authority_publishes_nothing(self):
         case = ManagedCase("run")
         case.setUp()
