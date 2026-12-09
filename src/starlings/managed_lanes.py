@@ -1205,22 +1205,48 @@ def stage(ctx, authority, batch, *, owner=None, seconds=600):
 
 
 def revalidate(ctx, gov, b, row, ready, leases):
-    """Recheck a ready lane immediately before staging; return the stale inputs (empty when current)."""
+    """Recheck a ready lane immediately before staging; return the stale inputs (empty when current).
+
+    Runs under the staging lease and the lane lease, after the first-ready
+    order is read, and checks each input readiness was established on:
+
+    - readiness: the record is still open, the lane is unparked and still in
+      the open batch;
+    - candidate: the authority lane ref equals the recorded tip (an
+      unexplained difference parks the lane) and the tip is the ready tip;
+    - review: every lane tip not yet in the target still has a satisfied
+      review;
+    - dependencies: the prerequisite seam still answers satisfied;
+    - target: the integration target head is still the ready target head.
+    """
     c = ctx.store.connection
-    current = c.execute("SELECT cleared FROM lane_ready WHERE seq = ?", (ready["seq"],)).fetchone()
+    stale = []
+    current = c.execute("SELECT cleared, clear_reason FROM lane_ready WHERE seq = ?", (ready["seq"],)).fetchone()
     if current["cleared"] is not None:
-        return [{"code": "readiness-cleared"}]
+        stale.append({"code": "readiness-cleared", "clear_reason": current["clear_reason"]})
+    if load_batch(c, gov, b["name"])["ended"] is not None:
+        stale.append({"code": "batch-ended"})
+    elif batch_member(c, b["name"], row["id"]) is None:
+        stale.append({"code": "lane-not-in-batch"})
     try:
         reconcile(ctx, gov, leases, row)
     except Failure as exc:
-        return [{"code": exc.code}]
+        return stale + [{"code": exc.code, **(exc.data or {})}]
+    park = open_park(c, row["id"])
+    if park is not None:
+        stale.append({"code": "lane-parked", "park": park_view(park)})
     tip = current_tip(c, row["id"])["tip"]
     if tip != ready["tip"]:
-        return [{"code": "candidate-moved", "ready_tip": ready["tip"], "tip": tip}]
+        stale.append({"code": "candidate-moved", "ready_tip": ready["tip"], "tip": tip})
     target_head = _target_head(gov)
+    for reason in _review_reasons(ctx, gov, row, ready["target_head"]):
+        stale.append({**reason, "code": "review-stale", "review": reason["code"]})
+    dependencies_ok, dependency_reasons = prerequisites_satisfied(ctx, gov, row)
+    if not dependencies_ok:
+        stale.append({"code": "prerequisites-unsatisfied", "reasons": list(dependency_reasons)})
     if target_head != ready["target_head"]:
-        return [{"code": "target-moved", "ready_target_head": ready["target_head"], "target_head": target_head}]
-    return []
+        stale.append({"code": "target-moved", "ready_target_head": ready["target_head"], "target_head": target_head})
+    return stale
 
 
 def prerequisites_satisfied(ctx, gov, row):

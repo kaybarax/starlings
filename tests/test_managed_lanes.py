@@ -3,6 +3,7 @@
 import copy
 import time
 import unittest
+from unittest import mock
 
 from fixtures import Fixture, Mirror, git, policy_text
 from starlings import batches, managed_lanes, principals, upstream, verifier
@@ -395,7 +396,7 @@ class AssemblyTests(ManagedCase):
 FIXED = 1_800_000_000.0
 
 
-class ReadinessTests(ManagedCase):
+class LaneWorkCase(ManagedCase):
     def setUp(self):
         super().setUp()
         self.ids = self.lanes("alpha", "beta", "gamma")
@@ -410,6 +411,9 @@ class ReadinessTests(ManagedCase):
         """Stand in for the gated promotion path landing a staged candidate."""
         git(self.fixture.authority, "update-ref", "refs/heads/dev", tip)
 
+
+
+class ReadinessTests(LaneWorkCase):
     def test_readiness_needs_assembled_reviewed_work_against_the_current_target(self):
         status, failure = self.refused("mark_ready", "b1", "alpha")
         self.assertEqual((status, failure.code, [item["code"] for item in failure.data["reasons"]]), ("blocked", "not-ready", ["nothing-to-stage"]))
@@ -482,6 +486,78 @@ class ReadinessTests(ManagedCase):
         self.work("beta", "t3", {"reports.txt": "report = 2\n"})
         status, failure = self.refused("mark_ready", "b1", "beta")
         self.assertIn("refresh-required", [item["code"] for item in failure.data["reasons"]])
+
+
+class RevalidationTests(LaneWorkCase):
+    """Each input readiness rests on is rechecked under the staging lease, after the order is read."""
+
+    def setUp(self):
+        super().setUp()
+        self.alpha = self.work("alpha", "t1", {"ledger.txt": "entry = 1\n"})
+        self.beta = self.work("beta", "t2", {"reports.txt": "report = 1\n"})
+        self.ok("mark_ready", "b1", "alpha")
+        self.ok("mark_ready", "b1", "beta")
+
+    def stage_with(self, change):
+        done = []
+
+        def hook(point, info):
+            if point == "managed-stage-candidate" and info["lane"] == "alpha" and not done:
+                done.append(change())
+
+        return self.ok("stage", "b1", hook=hook)
+
+    def assert_skipped_then_next(self, result, code):
+        [skipped] = result["skipped"]
+        self.assertEqual((skipped["lane"], skipped["reason"]), ("alpha", code))
+        self.assertEqual(result["staged"]["lane"], "beta")
+        with self.fixture.context() as ctx:
+            row = ctx.store.connection.execute("SELECT cleared, clear_reason FROM lane_ready WHERE lane_id = ? ORDER BY seq DESC LIMIT 1",
+                                               (self.ids["alpha"],)).fetchone()
+        self.assertIsNotNone(row["cleared"])
+        return skipped
+
+    def test_a_readiness_cleared_after_the_order_was_read_is_not_staged(self):
+        def clear():
+            with self.fixture.context() as ctx, ctx.store.transaction() as tx:
+                managed_lanes.clear_ready(tx, self.ids["alpha"], "tip-moved", time.time())
+
+        skipped = self.assert_skipped_then_next(self.stage_with(clear), "readiness-cleared")
+        self.assertEqual(skipped["reasons"][0]["clear_reason"], "tip-moved")
+
+    def test_a_candidate_ref_moved_outside_the_record_is_parked_not_staged(self):
+        outside = git(self.fixture.authority, "commit-tree", f"{self.alpha}^{{tree}}", "-p", self.alpha, "-m", "outside")
+        skipped = self.assert_skipped_then_next(self.stage_with(lambda: git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("alpha"), outside)),
+                                                "lane-diverged")
+        self.assertEqual(skipped["reasons"][0]["park"]["reason"], "lane-diverged")
+        self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+
+    def test_a_review_withdrawn_after_readiness_is_not_staged(self):
+        skipped = self.assert_skipped_then_next(
+            self.stage_with(lambda: self.review("alpha", "t1", self.alpha, reviewer="reviewer-2", verdict="request_changes")), "review-stale")
+        self.assertEqual((skipped["reasons"][0]["review"], skipped["reasons"][0]["task"]), ("review-not-passed", "t1"))
+
+    def test_unsatisfied_prerequisites_are_not_staged(self):
+        def blocked(ctx, gov, row):
+            return (False, [{"code": "prerequisite-pending", "lane": "beta"}]) if row["name"] == "alpha" else (True, [])
+
+        with mock.patch.object(managed_lanes, "prerequisites_satisfied", blocked):
+            skipped = self.assert_skipped_then_next(self.ok("stage", "b1"), "prerequisites-unsatisfied")
+        self.assertEqual(skipped["reasons"][0]["reasons"], [{"code": "prerequisite-pending", "lane": "beta"}])
+
+    def test_a_target_moved_after_readiness_stages_nothing(self):
+        moved = []
+        result = self.stage_with(lambda: moved.append(self.move_target("shared.txt", "outside\n")))
+        self.assertIsNone(result["staged"])
+        self.assertEqual([(item["lane"], item["reason"]) for item in result["skipped"]], [("alpha", "target-moved"), ("beta", "target-moved")])
+        self.assertEqual(result["skipped"][0]["reasons"][0]["target_head"], moved[0])
+        # Both lanes must refresh before they can be ready again.
+        status, failure = self.refused("mark_ready", "b1", "alpha")
+        self.assertIn("refresh-required", [item["code"] for item in failure.data["reasons"]])
+
+    def test_current_inputs_stage_the_exact_ready_candidate(self):
+        result = self.ok("stage", "b1")
+        self.assertEqual((result["skipped"], result["staged"]["lane"], result["staged"]["tip"]), ([], "alpha", self.alpha))
 
 
 MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}

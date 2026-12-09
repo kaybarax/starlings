@@ -435,6 +435,33 @@ stages whose tip the target now contains end as `landed`. Landing a staged
 candidate on the integration target belongs to the gated promotion path and
 is not part of these operations.
 
+### Revalidation before staging
+
+`revalidate` runs for each candidate in first-ready order, under both the
+staging lease and the lane lease, after the order is read and immediately
+before the stage is recorded. It rechecks every input readiness rested on and
+reports each stale one:
+
+- readiness: the record is still open (`readiness-cleared`, with why), the
+  batch is still open (`batch-ended`) and the lane still in it;
+- candidate: the authority lane ref equals the recorded tip (an unexplained
+  difference parks the lane as `lane-diverged`), the lane is unparked
+  (`lane-parked`) and the tip is the ready tip (`candidate-moved`);
+- review: every lane tip not yet in the target still has a satisfied review
+  (`review-stale`);
+- dependencies: the prerequisite seam still answers satisfied
+  (`prerequisites-unsatisfied`);
+- target: the integration target head is still the ready target head
+  (`target-moved`).
+
+A stale candidate loses its readiness with the first reason and the next lane
+in order is considered.
+
+**Dependency seam.** `prerequisites_satisfied(ctx, gov, lane_row)` answers
+`(ok, reasons)` and is called by `mark_ready` and `revalidate`. This version
+has no dependency graph and always answers satisfied; the dependency graph
+replaces the function without changing its callers.
+
 ### Publication
 
 - With `publication = "mirror"` (managed lanes under a mirror authority),
