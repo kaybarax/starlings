@@ -118,7 +118,7 @@ def parser():
     writes.add_argument("--write", action="store_true", help="write the workflow files; never replace existing files")
     authority = commands.add_parser("authority", help="protect a local bare authority with the generated enforcement hook, evaluate a ref update for the hook, or follow and publish to the upstream of a mirror authority").add_subparsers(dest="action", required=True, parser_class=Parser)
     sync = authority.add_parser("sync", help="mirror authority: bring the upstream staging and release heads into the bare authority; refuses when the authority is ahead")
-    publish = authority.add_parser("publish", help="mirror authority: push the landed, verified release to the upstream in one atomic, non-forced push")
+    publish = authority.add_parser("publish", help="mirror authority: push the landed, verified release to the upstream in one atomic fast-forward-only push with an exact-value lease on each ref")
     discard = authority.add_parser("discard", help="mirror authority: set an unpublished promotion aside under refs/discarded/ and follow the upstream again")
     discard.add_argument("--force", action="store_true", help="also set aside a valid, publishable promotion of the current upstream heads")
     for command in (sync, publish, discard):

@@ -404,11 +404,18 @@ interrupted write is finished by the next lease holder. Skipped handoffs
 stay pending with `unreviewed`, `review-not-passed`, `excluded-path` or
 `conflict`. A parked or staged lane is not assembled.
 
-**Review seam.** `review_satisfied(store, lane_id, task, head)` answers
-`(ok, reason)`: at least one recorded reviewer of the exact lane, task and
-head, and every recorded verdict `pass` (`principals.record_review` already
-refuses the head's authors). Review binding replaces this function without
-changing its callers.
+**Review seam.** `review_satisfied(ctx, lane_id, task, head, *, gate="task")`
+answers `(ok, reason)` as an adapter over review binding
+(`review_binding.review_decision`, see [Review binding](#review-binding))
+under the policy the authority trusts now: the exact head needs recorded
+authors, no rejecting verdict and a `pass` recorded after every author by a
+reviewer independent of all of them at the gate's level. Assembled task
+heads use the `task` gate; a refresh resolution (`@refresh`) and an accepted
+outside tip (`@external`) use the `staging` gate. The reason is the first
+review-binding reason, with `review-missing` reported as `unreviewed` and
+`review-rejected` as `review-not-passed`; `authors-missing`,
+`review-stale`, `authors-changed` and `reviewer-not-independent` keep their
+names.
 
 ### Ready state and first-ready order
 
@@ -474,9 +481,16 @@ A stale candidate loses its readiness with the first reason and the next lane
 in order is considered.
 
 **Dependency seam.** `prerequisites_satisfied(ctx, gov, lane_row)` answers
-`(ok, reasons)` and is called by `mark_ready` and `revalidate`. This version
-has no dependency graph and always answers satisfied; the dependency graph
-replaces the function without changing its callers.
+`(ok, reasons)` and is called by `mark_ready` and `revalidate`. It is an
+adapter over the dependency graph (see [The staging seam](#the-staging-seam)):
+it reads the authority's active edges, observes every task they name with
+`managed_lanes.task_state` against the current integration target head and
+returns the `lane_deps.prerequisites_satisfied` decision and its reasons. A
+task is `integrated` when its included handoff head is in the target head;
+otherwise `parked` while its lane has an open park, `staged` or `ready` when
+the lane's open stage or readiness covers that head, and `pending` when it is
+assigned but not yet included or not ready. A task its lane has never been
+assigned is missing.
 
 ### Refresh from a moved target
 
@@ -587,7 +601,10 @@ state (`park-outdated` otherwise) and nothing else is written on a refusal.
   commit at `refs/discarded/lanes/<lane>/<park ID>`. If that write landed but
   the resolution was not recorded (a crash in between), a repeated discard
   sees the ref at the recorded tip with the outside commit kept, and resolves
-  and audits the park. Starlings never
+  and audits the park; it is recorded `recovered` only when a discard of
+  that park audited its `intent` first. A lane ref that was deleted and then
+  put back at the recorded tip by something else, with no discard intent, is
+  resolved with `restored: "outside"`, never as recovered. Starlings never
   force-pushes an upstream lane branch: an `external-movement` park resolves
   only once the branch again holds the tip the authority last published there
   (the operator restores it; `upstream-still-moved` until then), or once it is
@@ -716,7 +733,13 @@ A group is reviewed as its combined result, never member by member.
   adds must lie at or below one of that member's attributed heads; a member
   with a commit above its last attributed head, or with no recorded author,
   cannot be reviewed (`unattributed-member`), because the unrecorded author
-  of that commit could otherwise review the group.
+  of that commit could otherwise review the group. The one exception is a
+  merge the managed-lane operations made themselves
+  (`stage_groups.system_merges`): a commit recorded as a lane tip with cause
+  `assemble` or `refresh`, with exactly two parents that are each attributed
+  work (or such a merge), and whose tree is exactly the clean merge of those
+  parents. It adds no authored content, so it needs no author; a recorded
+  merge whose tree differs from the clean merge stays unattributed.
 - **Who may review.** A live principal with the `reviewer` role that is
   independent of every author: not an author principal, not an author's
   session and not a session minted by an author principal (reason
@@ -760,10 +783,12 @@ that call it.
   and new value) while the stage intent is open. Like every journalled
   intent, this admits any process that makes exactly that write while the
   intent is open; the result is the same as the authorized write, and
-  `reconcile` records it. It moves
-  the target from the candidate's exact target head to the combined commit,
-  plus any `extra_updates` `(ref, new, expected old or None)`, in one `git
-  update-ref --stdin` transaction: all move or none do. The intent journals
+  `reconcile` records it. A member lane with an open managed-lane park is
+  refused (`member-parked`). It moves the target from the candidate's exact
+  target head to the combined commit, and verifies any `extra_updates`
+  `(ref, new, expected old)`, in one `git update-ref --stdin` transaction:
+  the target moves only if every verified ref still holds its value. The
+  intent journals
   the group review IDs and the trusted policy digest that authorized the
   write. Whichever path records the stage `applied` (the stage itself,
   `reconcile` after process death, or an operator `resolve`) records, in the
@@ -772,15 +797,23 @@ that call it.
   an `Assembly` naming each member lane at its tip and the group review), so
   a later provenance check explains the new head after a recovery as after
   an uninterrupted stage.
-- **What a group may write.** Only the integration target and the managed
-  lane refs of its own member lanes (`group_publish.member_lane_ref`,
-  `refs/heads/lanes/<lane name>`; the one place that names the namespace),
-  each lane ref only to its member's tip in the candidate and only by
-  fast-forward (`non-fast-forward`). The release branch, every other
-  configured target and the private `refs/starlings/` namespace are refused
-  (`gated-ref`); only `promote` writes the release branch. Any other ref is
-  refused (`ref-not-allowed`). A retry of an applied stage with the same
-  updates returns it; with different updates it is an `idempotency_conflict`.
+- **What a group may write.** Only the integration target. An extra update
+  may name only the authority lane ref of one of its own member lanes
+  (`managed_lanes.lane_ref`, `refs/starlings/@lanes/<lane name>`, the
+  namespace the managed-lane operations own), the one exception to the
+  refusal of the private `refs/starlings/` namespace. It must name its
+  member's tip in the candidate (`lane-ref-not-member-tip`) as both new and
+  expected old value: lane tips move only through the managed-lane tip
+  writes (`managed_lanes.write_tips`), so a group verifies a lane ref and
+  never moves it (`lane-ref-moves`). A lane ref that left its recorded tip
+  fails the verification and the stage writes nothing; the managed-lane
+  verification parks that lane. The release branch, every other configured
+  target and the rest of `refs/starlings/` are refused (`gated-ref`); only
+  `promote` writes the release branch. Any other ref is refused
+  (`ref-not-allowed`). The protect hook guards only the configured targets,
+  so it never sees a lane ref as protected. A retry of an applied stage with
+  the same updates returns it; with different updates it is an
+  `idempotency_conflict`.
 - **Publish.** `group_publish.publish_group(ctx, context, candidate_id, *,
   owner=None, seconds=600, release_permit=None, hook=None)` needs the
   `coordinator` role (the `authority.publish` row), a trusted managed-lane
@@ -791,17 +824,32 @@ that call it.
   `authority publish` does, with release-window admission) across the
   read-back, the intent, the push and the final read-back, re-checks them
   before the push, and refuses a parked target or a changed trusted policy.
-  The upstream must still hold that stage's expected old values, and every
-  ref must fast-forward from them to the staged values; it is then sent one
-  atomic push with an exact-value lease on every ref, so the upstream takes
-  every ref or none. An upstream that already holds every staged value is
-  recorded `applied` without a push; one that moved is refused before any
-  push.
+  Each verified lane ref is published as its member's lane branch
+  `refs/heads/lanes/<lane name>` (`managed_lanes.lane_branch`; the authority
+  lane ref itself is never pushed), under that lane's managed-lane lease:
+  the lane must be unparked and still record the staged tip (`lane-moved`),
+  after finishing or dropping any interrupted lane tip write, and its branch
+  must not collide with a configured target. The journal names each item
+  twice, the authority ref (`ref`) and the upstream ref (`remote`). The
+  upstream target must still hold the stage's expected old value; a lane
+  branch must hold the tip the authority last published there (or already
+  the staged tip). Every upstream ref must fast-forward from that value to
+  the staged value; it is then sent one atomic push with an exact-value lease
+  on every upstream ref name, so the upstream takes every ref or none. An
+  upstream that already holds every staged value is recorded `applied`
+  without a push; one that moved is refused before any push. Whichever path
+  records the publication `applied` (the push, `reconcile` or `resolve`)
+  records, in the same transaction and under the lane leases, each lane
+  branch as a managed-lane publication (`lane_publications`), so the
+  verification `authority sync` runs finds the branch at the value the
+  authority last published and parks nothing.
 - **Journal.** Both steps commit an `intent` row to
   `lane_group_publications` before the write and record the outcome after
   it from a read-back of every ref, with the exact per-ref values and, for a
-  push, Git's per-ref porcelain report and exit status. Every ref at its new
-  value is `applied`; every ref at its expected old value is `not-applied`
+  push, Git's per-ref porcelain report and exit status (both keyed by the
+  upstream ref names). The outcome is decided by the refs the write moves (a
+  verified ref is evidence of neither): every such ref at its new
+  value is `applied`; every one at its expected old value is `not-applied`
   (except after a push that reported success, which is `ambiguous`); a
   push Git rejected for every ref is `not-applied` even when another writer
   moved one of the refs meanwhile; anything else, or an upstream that cannot
