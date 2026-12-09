@@ -199,3 +199,74 @@ schema. The current tip and owner of a lane are the highest-sequence rows; no
 mutable copy is kept that could disagree with the history. Cycle detection,
 readiness ordering and group membership rules are enforced by the code that
 writes these rows, not by the schema alone.
+
+## Session principals, authorship and reviewer identity
+
+**Implemented:** cooperative minting, resolution and attribution in
+`starlings.principals` with store schema 20, migration
+`add-session-principals-and-lane-attribution` (tests in
+`tests/test_session_principals.py`). **Design:** the `principal.session.mint`
+API method, the socket handshake and enforced mode.
+
+### What the authority already provides
+
+The authority API contract and startup configuration already fix the role and
+session rules; this section reuses them rather than restating new ones:
+
+- **Closed role vocabulary.** `coordinator`, `staging`, `worker`, `reviewer`,
+  `policy_role`, `distinct_approver_role` and `operator`, shared by the
+  protected-operation table, the cooperative startup record and the socket
+  map (see [socket-authorization.md](socket-authorization.md)).
+- **Role grants.** An account principal's roles come only from trusted
+  startup configuration: the cooperative startup record's `cooperativeRoles`
+  (audited as `role.grant`, `not_enforced_cooperative`) or, in enforced mode,
+  the root-owned uid-to-role map. No request grants a role, and
+  `coordinator` and `distinct_approver_role` are granted only that way.
+- **Who may mint.** The `principal.session.mint` row of
+  `protected-operations-v1.json` requires `coordinator` and carries the
+  constraints: mintable roles, the subset rule, the 24-hour maximum, binding
+  to the configuration generation and one-time token disclosure. The code
+  reads these constraints from the table.
+- **Presentation.** The frozen handshake carries an optional `sessionToken`;
+  any token the server does not accept refuses with `expired_authority`.
+
+### What session principals add
+
+- **Principal records.** A minted session principal is an immutable row with
+  an opaque principal ID, the caller-chosen session ID, the issuer (the
+  minting principal), its roles, an optional harness label, the authority
+  mode and configuration generation, creation and expiry times and the ID of
+  its audit event. Only a SHA-256 digest of the token is stored; the token is
+  returned once, in the mint result, and never appears in the store or the
+  audit log. An identical retry returns the principal without a token; a
+  different request for the same session ID is an `idempotency_conflict`.
+- **Minting rules.** The caller must hold `coordinator`; the minted roles must
+  be mintable session roles that the caller itself holds; expiry must be in
+  the future and at most 24 hours after the mint. A session context never
+  holds `coordinator`, so a session cannot mint further sessions.
+- **Audit.** Every mint attempt that reaches authorization is audited: a
+  `principal-session-mint` event with the requested roles and the outcome
+  (`minted` with the new principal ID, or `denied` with the reason), written
+  in the same transaction as the principal record.
+- **Resolution.** A presented token resolves only while it is unexpired and
+  only under the same mode and configuration generation it was minted under.
+  The resolved session gives a context with the session's principal ID and
+  roles and without local-state-owner standing.
+- **Authorship and reviewer identity.** Authors (role `worker`) and reviewers
+  (role `reviewer`) are recorded against an exact lane, task and head, with
+  their principal, session and harness label, each with an audited
+  `lane-attribution` event. A review needs the recorded authors of that exact
+  head and is refused for any of them, by principal or by session, whatever
+  harness label or Git identity is involved; a reviewer of a head cannot
+  later be added as its author. A separate session on the same harness is a
+  valid reviewer, the generic minimum; policy options that require a
+  different harness or a human are defined with review binding.
+
+### Limits
+
+These are cooperative identities. On one uid every process can present any
+token it can read, so distinct principals rest on honest minting by the
+launcher; they are recorded and checked, not enforced against a misbehaving
+coordinator. The `principal.session.mint` method is declared in the API
+contract but not advertised in `supportedMethods`; exposing it is an API
+minor-version change. Session revocation is not part of this schema.

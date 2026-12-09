@@ -107,6 +107,81 @@ class StoreMigrationTests(unittest.TestCase):
         with store.Store(self.path) as resumed:
             self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
 
+    def schema19(self):
+        connection = sqlite3.connect(self.path)
+        for statement in store._schema_statements(store.SCHEMA_V19):
+            connection.execute(statement)
+        connection.execute("CREATE UNIQUE INDEX operations_idempotency_key_unique ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL")
+        connection.execute("INSERT INTO schema_version(version) VALUES (19)")
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO schema_migrations(version,name) VALUES (19,'initialize-schema-19')")
+        connection.execute("INSERT INTO lane_identities VALUES ('lane-1', '/authority.git', 'ledger', 'coordinator', 1)")
+        connection.execute("INSERT INTO lane_tips VALUES ('lane-1', 1, 'tip-a', NULL, 'initialize', NULL, NULL, 1)")
+        connection.commit()
+        connection.close()
+
+    def test_schema19_to20_adds_session_principals_and_lane_attributions(self):
+        self.schema19()
+        preview = store.migration_preview(self.path)
+        self.assertEqual((preview["from_version"], preview["to_version"], preview["steps"]), (19, 20, [19]))
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
+                             [(19, "initialize-schema-19"), (20, "add-session-principals-and-lane-attribution")])
+            self.assertEqual(tuple(connection.execute("SELECT id, name FROM lane_identities").fetchone()), ("lane-1", "ledger"))
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertLessEqual({"session_principals", "lane_attributions"}, tables)
+            # A session lives at most 24 hours and carries no peer uid in cooperative mode.
+            insert = ("INSERT INTO session_principals(id, session_id, token_digest, issuer, roles_json, harness, mode, mode_generation, peer_uid, created, expires, audit_ref) "
+                      "VALUES (?, ?, ?, 'owner', '[\"worker\"]', NULL, ?, 'gen', ?, 10, ?, 'audit-1')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", None, 10 + 86401))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", None, 10))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", 501, 100))
+            connection.execute(insert, ("sp-1", "s-1", "d-1", "cooperative", None, 10 + 86400))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-2", "s-1", "d-2", "cooperative", None, 100))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(insert, ("sp-2", "s-2", "d-1", "cooperative", None, 100))
+            attribution = ("INSERT INTO lane_attributions(id, lane_id, task, head, kind, principal_id, session_id, harness, verdict, audit_ref, recorded) "
+                           "VALUES (?, 'lane-1', 'task-a', 'head-a', ?, ?, NULL, NULL, ?, 'audit-2', 1)")
+            connection.execute(attribution, ("at-1", "author", "sp-1", None))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(attribution, ("at-2", "author", "sp-2", "pass"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(attribution, ("at-2", "reviewer", "sp-2", None))
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(attribution, ("at-2", "author", "sp-1", None))
+            connection.execute(attribution, ("at-2", "reviewer", "sp-2", "pass"))
+            for statement in ("UPDATE session_principals SET roles_json = '[\"staging\"]'", "DELETE FROM session_principals",
+                              "UPDATE lane_attributions SET verdict = 'fail'", "DELETE FROM lane_attributions"):
+                with self.subTest(statement=statement):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                        connection.execute(statement)
+        backup = sqlite3.connect(next((self.root / "migration-backups").glob("*.sqlite3")))
+        self.assertEqual(backup.execute("SELECT version FROM schema_version").fetchone()[0], 19)
+        backup.close()
+
+    def test_schema19_to20_step_failure_rolls_back(self):
+        self.schema19()
+
+        def fail(point, step):
+            if step["from_version"] == 19:
+                raise RuntimeError("injected principal migration failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected principal"):
+            store.Store(self.path, _migration_hook=fail)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 19)
+        names = {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")}
+        self.assertFalse({name for name in names if name.startswith(("session_principals", "lane_attributions"))})
+        raw.close()
+        with store.Store(self.path) as resumed:
+            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], 20)
+
     def test_lane_tables_keep_durable_identity_history_and_order(self):
         with store.Store(self.path) as current:
             c = current.connection
@@ -227,7 +302,16 @@ class StoreMigrationTests(unittest.TestCase):
         connection.execute("DROP TABLE provenance_park_resolutions")
 
     @staticmethod
+    def drop_schema20(connection):
+        connection.execute("PRAGMA foreign_keys=OFF")
+        for name in ("session_principals", "lane_attributions"):
+            connection.execute(f"DROP TRIGGER {name}_no_update")
+            connection.execute(f"DROP TRIGGER {name}_no_delete")
+            connection.execute(f"DROP TABLE {name}")
+
+    @staticmethod
     def drop_schema19(connection):
+        StoreMigrationTests.drop_schema20(connection)
         connection.execute("PRAGMA foreign_keys=OFF")
         for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'lane\\_%' ESCAPE '\\'").fetchall():
             connection.execute(f"DROP TRIGGER {name}")
