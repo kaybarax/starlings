@@ -32,6 +32,8 @@ from .store import MIGRATION_NAMES, SCHEMA_VERSION
 
 
 CONFIG_NAME = "starlings-service.json"
+# The authority-scoped selector of the pre-1.1 managed-lane client port.
+LANE_PORT_COMMAND = "lanes.port"
 _CONFIG_FIELDS_V1 = {"schema", "authority", "deploymentMode", "modeGeneration"}
 _CONFIG_FIELDS_V2 = _CONFIG_FIELDS_V1 | {"cooperativeRoles"}
 _MAX_CONFIG_BYTES = 64 * 1024
@@ -267,10 +269,14 @@ def _startup_bundle(state_dir, version, ledger, *, allow_missing_authority=False
 _AUTHORITY_SCOPED_COMMANDS = frozenset({
     "policy.trust", "authority.sync", "authority.publish", "authority.discard",
     "release.execute", "provenance.baseline.set", "history.accept_out_of_band",
-    "release.advance", "authority.fence.get",
+    "release.advance", "authority.fence.get", LANE_PORT_COMMAND,
 })
 _FIRST_USE_COMMANDS = frozenset({"authority.sync", "release.execute", "authority.fence.get"})
 _ROLE_FREE_EVALUATIONS = frozenset({"check", "receipt.check"})
+
+
+def _default_client(context, authority_context, authority):
+    return InProcessClient(AuthorityService(context, authority_context, authority))
 
 
 def _command_key(command):
@@ -426,13 +432,17 @@ def _match_optional_cli_authority(args, actual_authority, *, allow_missing):
 
 
 @contextmanager
-def local_resource_client(args, command, resource_id=None, *, access="mutation"):
+def local_resource_client(args, command, resource_id=None, *, access="mutation", client_factory=None):
     """Yield a trusted ClientPort bound to one stored resource or authority.
 
     Read access pins validation, binding, and projection to a query-only
     snapshot. Receipt checking remains a persisted evaluation and uses mutation
     access while retaining the service's role-free check semantics.
+    ``client_factory(context, authority_context, authority)`` builds the
+    client for that same trusted startup (default: the authority service's
+    ``InProcessClient``; the pre-1.1 lane port passes its own).
     """
+    client_factory = client_factory or _default_client
     if access not in {"read", "mutation"}:
         _fail("unsupported local resource access mode")
     command_key = _command_key(command)
@@ -481,7 +491,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
                     startup.mode, principal_id=PRINCIPAL_ID,
                     roles=frozenset(), local_state_owner=True,
                 )
-                yield InProcessClient(AuthorityService(readonly_context, authority_context, actual_authority))
+                yield client_factory(readonly_context, authority_context, actual_authority)
         except BootstrapError:
             raise
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -533,8 +543,7 @@ def local_resource_client(args, command, resource_id=None, *, access="mutation")
                 startup.mode, principal_id=PRINCIPAL_ID,
                 roles=startup.roles, local_state_owner=True,
             )
-            service = AuthorityService(context, authority_context, actual_authority)
-            yield InProcessClient(service)
+            yield client_factory(context, authority_context, actual_authority)
     except BootstrapError:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -654,3 +663,21 @@ def local_inspection_client(args):
             if connection.in_transaction:
                 connection.rollback()
             connection.close()
+
+
+@contextmanager
+def local_lane_client(args, *, access="mutation"):
+    """Yield the pre-1.1 managed-lane ``LaneClient`` bound to the trusted startup authority and roles.
+
+    The same trusted startup as every other converted command: the authority
+    comes from the operator startup record (or the one registered legacy
+    authority), never from the request, and the account roles from its
+    ``cooperativeRoles``. Read access is role-free and query-only.
+    """
+    from .service_lanes import LaneClient, LaneService
+
+    def factory(context, authority_context, authority):
+        return LaneClient(LaneService(context, authority_context, authority))
+
+    with local_resource_client(args, LANE_PORT_COMMAND, None, access=access, client_factory=factory) as client:
+        yield client

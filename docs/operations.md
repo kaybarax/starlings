@@ -10,6 +10,10 @@ The provisional in-process authority service stores an operation record before d
 
 An accepted operation is conditionally claimed once before owner dispatch. A handle left in `running` after a process interruption remains nonterminal and is marked as requiring reconciliation; it is never automatically replayed because an external effect may already have occurred. The current service does not provide client idempotency keys, structured API error catalogues, append-only audit records, background workers, socket/MCP/CLI transport parity, or external-effect reconciliation.
 
+## Managed lanes
+
+`starlings lanes ...` (lanes, rolling batches, assignment, handoff, review, assembly, readiness, staging, refresh and resolutions, dependencies, atomic stage groups, publication, park resolution, `status` and `explain`) and `starlings session mint` drive the managed-lane model of [lane-model.md](lane-model.md) through the provisional pre-1.1 lane client port; they are not part of authority API 1.0. Roles, session presentation, outputs and examples are in [cli-lanes.md](cli-lanes.md). The 0.2 `batch`, `task`, `lane`, `stage` and `status` commands keep refusing a managed-lane policy.
+
 ## Local assembly
 
 ```sh

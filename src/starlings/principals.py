@@ -60,11 +60,12 @@ MAX_SESSION_ROLES = 5
 
 
 class PrincipalError(ValueError):
-    """A refused principal operation; ``code`` is a stable API error code."""
+    """A refused principal operation; ``code`` is a stable API error code and ``reason`` an optional stable refusal reason (for example ``self-review``)."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, reason=None):
         super().__init__(message)
         self.code = code
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -128,8 +129,8 @@ def _evaluation(context, method, authority, result):
     }
 
 
-def _audit_context(context, method, principal_id, authority, allowed):
-    result = "authorized_role" if allowed else "denied_role"
+def _audit_context(context, method, principal_id, authority, allowed, result=None):
+    result = result or ("authorized_role" if allowed else "denied_role")
     return audit.AuditContext(
         correlation_id="corr_" + secrets.token_hex(16),
         operation_id="principal_" + secrets.token_hex(16),
@@ -141,9 +142,33 @@ def _audit_context(context, method, principal_id, authority, allowed):
     )
 
 
-def audit_context(context, method, principal_id, authority, allowed):
-    """A correlated audit context for one lane-model write evaluated against ``authority``."""
-    return _audit_context(context, method, principal_id, authority, allowed)
+def audit_context(context, method, principal_id, authority, allowed, result=None):
+    """A correlated audit context for one lane-model write evaluated against ``authority``.
+
+    ``result`` overrides the evaluation result (for a ``uid-0`` decision, the
+    service's ``not_enforced_cooperative`` or ``denied_role``).
+    """
+    return _audit_context(context, method, principal_id, authority, allowed, result)
+
+
+def park_resolution_authority(context, action):
+    """The authority a lane park resolution needs, whether ``context`` holds it, and its audit result.
+
+    ``discard`` keeps the recorded lane tip: the ``recovery.resolve`` row
+    (coordinator). ``accept`` makes an outside commit the lane tip, which is
+    an out-of-band history acceptance: the ``history.accept_out_of_band`` row
+    (``uid-0``), decided exactly as the authority service decides it
+    (``service.uid0_satisfied``).
+    """
+    from .service import uid0_satisfied
+
+    if action == "accept":
+        allowed = uid0_satisfied(context)
+        # As the service records a uid-0 evaluation: not enforced in cooperative mode, denied otherwise.
+        result = "not_enforced_cooperative" if context.mode.deployment_mode == "cooperative" else "denied_role"
+        return "uid-0", "history.accept_out_of_band", allowed, result
+    allowed = "coordinator" in context.roles
+    return "coordinator", "recovery.resolve", allowed, "authorized_role" if allowed else "denied_role"
 
 
 def _row(row):
@@ -391,7 +416,7 @@ def _attribute(store, context, actor, *, kind, lane_id, task, head, verdict=None
             )
             recorded = dict(connection.execute("SELECT * FROM lane_attributions WHERE id = ?", (attribution_id,)).fetchone())
     if refusal is not None:
-        raise PrincipalError("policy_denied", refusal[1])
+        raise PrincipalError("policy_denied", refusal[1], refusal[0])
     return recorded
 
 

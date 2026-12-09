@@ -384,7 +384,16 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
   replaces the 0.2 rule that a head descends from the batch base. The head is
   fetched from the task branch into the authority and pinned by
   `refs/starlings/@tasks/<lane>/<task>`. A task already included in its lane
-  takes no further handoff.
+  takes no further handoff. Given the caller's context and the worker's
+  authenticated identity (`context`, `actor`: a live session principal), the
+  actor must be the task's assignee (its principal ID or session ID is the
+  assignment's principal; `blocked/not-assignee` otherwise) and is recorded
+  as an author of the exact head (`principals.record_author`, which needs the
+  `worker` role) before the task ref or handoff row is written; a refused
+  author writes nothing (`blocked/handoff-author-refused`), and a repeat keeps
+  the earlier record. The author is never derived from the assignment's
+  principal ID. The CLI and the lane client port always pass the presented
+  session and refuse a handoff without one (`session-required`).
 
 ### Assembly
 
@@ -415,10 +424,10 @@ outside tip (`@external`) use the `staging` gate. The reason is the first
 review-binding reason, with `review-missing` reported as `unreviewed` and
 `review-rejected` as `review-not-passed`; `authors-missing`,
 `review-stale`, `authors-changed` and `reviewer-not-independent` keep their
-names. `handoff` records no author, because it is not given the worker's
-authenticated session: the command or API surface that calls it must record
-that session's principal as author of the handed-off head
-(`principals.record_author`), or the head is refused as `authors-missing`.
+names. `handoff` records the presented worker session as author of the
+handed-off head (see above); a library caller that passes no `actor` records
+none, and the head is then refused as `authors-missing` until an author is
+recorded.
 
 ### Ready state and first-ready order
 
@@ -454,12 +463,27 @@ that is still validly first-ready. At most one lane is staged per call: the
 stage records the exact lane tip and target head and the readiness record it
 came from. Open stages whose tip the target now contains end as `landed`.
 
-**Open: landing.** Nothing in these operations lands a staged candidate on the
-integration target. A stage is a recorded candidate only; wiring
+**Open: landing.** Nothing in these operations lands a single-lane stage on
+the integration target. A stage is a recorded candidate only; wiring
 `lane_stages` into the gated promotion path (plan, run, check, `promote`) is
-open and belongs to the managed-lane exit trial or the closure work. Until
-then a stage ends as `landed` only when the target comes to contain its tip
-by other means.
+open and belongs to the closure work. Until then a stage ends as `landed`
+only when the target comes to contain its tip by other means (an atomic
+group stage writes the target itself, see below). What remains, precisely:
+
+- planning: `verifier.plan` selects its candidate from the 0.2 `batches` and
+  `staging_candidates` rows; it needs a managed source that takes an open
+  `lane_stages` row (exact tip and target head) as the candidate, with the
+  stage ID in the plan record;
+- run and check: unchanged once a plan exists, since a receipt binds the
+  candidate commit, tree and plan;
+- promotion: `promote` must re-check, under the target lease and in the
+  journalled ref transaction, that the stage is still open, the lane ref
+  still holds the staged tip and the target still holds the staged target
+  head, then fast-forward the target to the tip and end the stage `landed`
+  in the same commit as the journal outcome; a refreshed stage replaces the
+  plan's candidate and must invalidate it;
+- recovery: the promotion journal's recover and resolve paths must decide
+  the stage end the same way.
 
 ### Revalidation before staging
 
@@ -595,8 +619,18 @@ version exposes it.
 ### Resolving movement parks
 
 `resolve_lane_park(ctx, authority, lane, action=..., context=..., reason=...)`
-resolves a `lane-diverged` or `external-movement` park. It needs the
-`coordinator` role. Every attempt is written to the audit log as a
+resolves a `lane-diverged` or `external-movement` park. The authority
+depends on the action and never goes below the protected-operation table:
+`discard` keeps the recorded tip and follows `recovery.resolve`
+(`coordinator`); `accept` makes an outside commit the lane tip, an
+out-of-band history acceptance, and follows `history.accept_out_of_band`
+(`uid-0`), decided by the same function the authority service uses for that
+row (`service.uid0_satisfied`): in cooperative mode only the local state
+owner (the account context, never a session principal, whatever its roles),
+and in enforced mode never on the in-process path, because uid 0 is proven
+only by the authenticated connector, which the lane client port does not
+provide. The accepting operator is also recorded as the `@external` author,
+which needs the `worker` role. Every attempt is written to the audit log as a
 `lane-park-resolution` event: `denied` for a missing role, `refused` with the
 refusal code for any later refusal, `intent` before a discard moves an
 authority lane ref, and `resolved`. The park must still describe the current
@@ -619,9 +653,19 @@ state (`park-outdated` otherwise) and nothing else is written on a refusal.
 - `accept` makes the outside commit the lane tip with cause `accept-external`
   (for an upstream branch, after checking the branch still holds it and
   fetching it, and recording it as the published value). The accepting
-  coordinator is recorded as an author of that exact head under the task name
+  operator is recorded as an author of that exact head under the task name
   `@external`, so the lane cannot be ready until someone else records a
   passing review of it there.
+
+### Public CLI and client port
+
+Every operation above is reachable through `starlings lanes ...` and
+`starlings session mint`, which call the pre-1.1 in-process lane client port
+(`service_lanes.LaneClient`) the way other commands reach the authority
+service. The port is not part of authority API 1.0: its methods are not in
+the frozen `supportedMethods` and its shapes are provisional until the API
+1.1 minor version defines them. Roles, sessions and outputs are described in
+[cli-lanes.md](cli-lanes.md).
 
 ### Operation tables
 
@@ -848,7 +892,18 @@ that call it.
   ref must hold) must equal or contain the staged tip (`lane-moved`
   otherwise). A lane that advanced legitimately after the group stage
   therefore still publishes exactly its staged tip, a fast-forward its next
-  publication continues from. Its branch must not collide with a configured
+  publication continues from. When `publish_lanes` already published a later
+  recorded tip of the lane that contains the staged tip (the upstream lane
+  branch holds exactly the tip the authority last published there), the lane
+  ref is verified rather than pushed: the journal records it with `new`
+  equal to `old` (that later tip) and `staged` naming the staged tip, the
+  target is published alone, and no lane publication is recorded again. Git
+  never sends an up-to-date ref in a push, so a verified lane branch cannot be
+  fenced inside the upstream's atomic transaction (not even by a lease whose
+  old and new values are equal); instead its read-back right after the push
+  must still show the verified value, and a branch that moved meanwhile makes
+  the publication `ambiguous` (the outcome names it under `verifiedMoved`).
+  A later `reconcile` decides by the refs the push moves. Its branch must not collide with a configured
   target (`lane-publication-unsupported`). The journal names each item
   twice, the authority ref (`ref`) and the upstream ref (`remote`). The
   upstream target must still hold the stage's expected old value; a lane

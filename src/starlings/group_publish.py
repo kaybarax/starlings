@@ -542,6 +542,25 @@ def _publishable_lane_tip(store, repository, row, staged_tip):
     return recorded["tip"]
 
 
+def _published_beyond(store, repository, row, staged_tip, published, observed, recorded_tip):
+    """Whether the lane branch already holds a later publication of the lane that contains the staged tip.
+
+    True only when the upstream branch holds exactly the tip the authority
+    last published there, that tip is one the managed-lane operations
+    recorded for this lane, it contains the staged tip, and the lane's
+    current recorded tip equals or contains it. Such a branch is verified,
+    not pushed: pushing the staged tip would rewind it. A branch published
+    beyond the lane's own history (for example after the lane was moved back)
+    is not covered and is still refused as a non-fast-forward.
+    """
+    if published is None or observed != published or published == staged_tip:
+        return False
+    known = store.connection.execute("SELECT 1 FROM lane_tips WHERE lane_id = ? AND tip = ? LIMIT 1", (row["id"], published)).fetchone()
+    return (known is not None and gitops.resolve(repository, published) == published
+            and gitops.is_ancestor(repository, staged_tip, published)
+            and gitops.is_ancestor(repository, published, recorded_tip))
+
+
 def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, release_permit=None, hook=None):
     """Publish a locally staged group to the trusted upstream in one atomic push, all or nothing.
 
@@ -555,7 +574,10 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
     and passes the release-window admission. Each member lane ref is
     published as its lane branch under that lane's lease: the lane must be
     unparked and its recorded tip must equal or contain the staged tip, which
-    is what is pushed. Every target and lane lease is re-checked right before
+    is what is pushed. A lane branch that already holds a later publication
+    of the lane containing the staged tip (``publish_lanes`` ran after the
+    group stage) is verified in the journal (new equal to old) and not
+    pushed, and the target is published alone. Every target and lane lease is re-checked right before
     the intent and the push. Every ref must fast-forward from the upstream
     value to the staged value; the push then carries a lease on every exact
     upstream value. ``hook(point, data)`` (default ``ctx.hook``)
@@ -642,8 +664,19 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
                     expected = item["old"]
                 else:
                     last = managed_lanes.last_publication(store.connection, lane_rows[name]["id"])
-                    expected = remote[remote_name] if remote[remote_name] == item["new"] else (last["tip"] if last is not None else None)
+                    published = last["tip"] if last is not None else None
+                    if remote[remote_name] != item["new"] and _published_beyond(store, repository, lane_rows[name], item["new"],
+                                                                                published, remote[remote_name], lane_tips[name]):
+                        # The lane was already published at a later tip of its
+                        # own that contains the staged tip: verify it there,
+                        # never push it back, and publish the target alone.
+                        updates.append({"ref": item["ref"], "remote": remote_name, "new": published, "old": published, "staged": item["new"]})
+                        continue
+                    expected = remote[remote_name] if remote[remote_name] == item["new"] else published
                 updates.append({"ref": item["ref"], "remote": remote_name, "new": item["new"], "old": expected})
+            # A verified lane branch (new equal to old) is not pushed; its
+            # read-back is evidence of neither outcome (``_classify``).
+            pushed = [item for item in updates if item["new"] != item["old"]]
             destination = upstream.redact(str(url))
             if all(remote[item["remote"]] == item["new"] for item in updates):
                 publication_id = _open(store, context, value, "publish", destination, updates)
@@ -671,7 +704,7 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
             hook("group-before-push", {"publicationId": publication_id, "updates": updates})
             held()
             try:
-                status, porcelain = upstream.push_atomic(repository, url, [(item["remote"], item["new"], item["old"]) for item in updates])
+                status, porcelain = upstream.push_atomic(repository, url, [(item["remote"], item["new"], item["old"]) for item in pushed])
             except OSError as exc:
                 status, porcelain = None, {"spawn": {"flag": "!", "summary": str(exc)[:200]}}
             hook("group-after-push", {"publicationId": publication_id, "status": status})
@@ -681,14 +714,25 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
             except Failure as exc:
                 observed, read_error = None, exc.message
             state = _classify(updates, observed)
+            # A verified lane branch is not in the push: Git never sends an
+            # up-to-date ref, so no lease can fence it inside the upstream's
+            # atomic transaction. Its read-back right after the push must
+            # still show the verified value; a branch that moved meanwhile
+            # makes the publication ambiguous, never applied.
+            moved_verified = [item["remote"] for item in updates if item["new"] == item["old"]
+                              and observed is not None and observed.get(item["remote"]) != item["new"]]
+            if state == "applied" and moved_verified:
+                state = "ambiguous"
             if state == "not-applied" and status == 0:
                 # A push that reported success must show its values; anything else is not decisive.
                 state = "ambiguous"
-            elif state == "ambiguous" and _rejected_whole(status, porcelain, updates):
+            elif state == "ambiguous" and _rejected_whole(status, porcelain, pushed):
                 # An atomic push Git rejected for every ref applied none of them,
                 # whatever else moved the upstream refs meanwhile.
                 state = "not-applied"
             outcome = {"push": {"status": status, "refs": porcelain}, "observed": observed}
+            if moved_verified:
+                outcome["verifiedMoved"] = moved_verified
             if read_error is not None:
                 outcome["readError"] = read_error[:500]
             also = _lane_publication_writer(ctx, lane_rows, lane_leases, updates, outcome) if state == "applied" else None

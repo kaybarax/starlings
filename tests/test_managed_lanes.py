@@ -260,6 +260,48 @@ class AssignmentTests(ManagedCase):
         with self.fixture.context() as ctx:
             self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM lane_handoffs").fetchone()[0], 1)
 
+    def session(self, session_id, roles=("worker",), harness="harness-a"):
+        from datetime import datetime, timezone
+        expires = datetime.fromtimestamp(time.time() + 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+        with self.fixture.context() as ctx:
+            grant = principals.mint_session(ctx.store, authority_context(), session_id=session_id, roles=list(roles), expires_at=expires, harness=harness)
+            return principals.resolve_session(ctx.store, authority_context(), grant["sessionToken"])
+
+    def test_handoff_records_the_authenticated_worker_session_as_author_of_the_exact_head(self):
+        worker = self.session("worker-a")
+        assigned = self.ok("assign_task", "b1", "ledger", "t1", principal=worker.id, harness="harness-a")
+        head = self.fixture.work(assigned["worktree"], {"ledger.txt": "entry = 1\n"}, "t1 work")
+        handed = self.ok("handoff", "b1", "ledger", "t1", head, context=principals.session_context(authority_context(), worker), actor=worker)
+        self.assertEqual((handed["author"]["principal"], handed["author"]["session"], handed["author"]["recorded"]), (worker.id, "worker-a", True))
+        with self.fixture.context() as ctx:
+            authors = principals.attributions_of(ctx.store, self.ids["ledger"], "t1", head, "author")
+        self.assertEqual([(row["principal_id"], row["session_id"], row["harness"]) for row in authors], [(worker.id, "worker-a", "harness-a")])
+        # A repeat records nothing twice.
+        again = self.ok("handoff", "b1", "ledger", "t1", head, context=principals.session_context(authority_context(), worker), actor=worker)
+        self.assertEqual((again["repeated"], again["author"]["recorded"]), (True, False))
+        with self.fixture.context() as ctx:
+            self.assertEqual(len(principals.attributions_of(ctx.store, self.ids["ledger"], "t1", head, "author")), 1)
+
+    def test_handoff_author_is_never_forged_from_the_assignment_principal(self):
+        assignee = self.session("worker-a")
+        other = self.session("worker-b", harness="harness-b")
+        assigned = self.ok("assign_task", "b1", "ledger", "t1", principal=assignee.id)
+        head = self.fixture.work(assigned["worktree"], {"ledger.txt": "entry = 1\n"}, "t1 work")
+        # Another worker's session cannot hand off (and so cannot author) the assignee's task.
+        status, failure = self.refused("handoff", "b1", "ledger", "t1", head, context=principals.session_context(authority_context(), other), actor=other)
+        self.assertEqual((status, failure.code), ("blocked", "not-assignee"))
+        # A session without the worker role is refused as author; nothing is written.
+        reviewer = self.session("reviewer-a", roles=("reviewer",))
+        self.ok("reassign_task", "ledger", "t1", principal=reviewer.id, reason="test a non-worker assignee")
+        status, failure = self.refused("handoff", "b1", "ledger", "t1", head, context=principals.session_context(authority_context(), reviewer), actor=reviewer)
+        self.assertEqual((status, failure.code), ("blocked", "handoff-author-refused"))
+        with self.fixture.context() as ctx:
+            c = ctx.store.connection
+            self.assertEqual(c.execute("SELECT count(*) FROM lane_handoffs").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT count(*) FROM lane_attributions").fetchone()[0], 0)
+        self.assertEqual(self.ref("ledger"), self.pinned)
+        self.assertEqual(git(self.fixture.authority, "rev-parse", "--verify", "--quiet", "refs/starlings/@tasks/ledger/t1", check=False), "")
+
     def test_reassigning_a_task_keeps_its_start_tip_history_and_reviews(self):
         first = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1", harness="harness-a")
         head = self.fixture.work(first["worktree"], {"ledger.txt": "entry = 1\n"}, "t1 work")
@@ -1058,6 +1100,29 @@ class LaneParkResolutionTests(LaneWorkCase):
     def audit_events(self):
         with self.fixture.context() as ctx:
             return [json.loads(row["record"]) for row in ctx.store.connection.execute("SELECT record FROM audit_events WHERE event = 'lane-park-resolution' ORDER BY rowid")]
+
+    def test_accepting_outside_movement_follows_the_out_of_band_history_row(self):
+        from starlings.service import AuthorityContext, ModeConfiguration
+
+        tip, outside = self.diverge()
+        # A session principal never satisfies uid-0, whatever roles it holds.
+        worker = AssignmentTests.session(self, "coordinating-session", roles=("worker", "reviewer", "staging"))
+        status, failure = self.call("resolve_lane_park", "alpha", action="accept", context=principals.session_context(authority_context(), worker), reason="operator review")
+        self.assertEqual((status, failure.code, failure.data["requiredRole"], failure.data["rule"]), ("blocked", "policy_denied", "uid-0", "history.accept_out_of_band"))
+        # Neither does any in-process context in enforced mode.
+        enforced = AuthorityContext(ModeConfiguration("enforced", "gen-1", "sha256:" + "b" * 64, "trusted_startup_configuration"),
+                                    principal_id="uid-0-claim", roles=frozenset({"coordinator"}))
+        status, failure = self.call("resolve_lane_park", "alpha", action="accept", context=enforced, reason="operator review")
+        self.assertEqual((status, failure.code, failure.data["requiredRole"]), ("blocked", "policy_denied", "uid-0"))
+        self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+        denials = [event for event in self.audit_events() if event["outcome"] == "denied"]
+        self.assertEqual([event["authorityEvaluations"][0]["requiredAuthority"] for event in denials], ["uid-0", "uid-0"])
+        self.assertEqual([event["authorityEvaluations"][0]["result"] for event in denials], ["not_enforced_cooperative", "denied_role"])
+        # The cooperative local state owner accepts as it would accept out-of-band history, coordinator or not (it is
+        # recorded as the @external author, which needs the worker role).
+        status, accepted = self.resolve("alpha", "accept", roles=("worker",), principal="cooperative-local-owner")
+        self.assertEqual(status, "ok", getattr(accepted, "message", accepted))
+        self.assertEqual(self.ok("lane_view", "alpha")["tip"], outside)
 
     def test_only_a_coordinator_resolves_a_park_and_the_denial_is_audited(self):
         self.diverge()

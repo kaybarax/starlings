@@ -161,6 +161,18 @@ def _protected_operations():
 
 
 _AUTHORITY_MATRIX = _protected_operations()
+
+
+def uid0_satisfied(authority_context):
+    """Whether ``authority_context`` satisfies a ``uid-0`` row on the in-process path.
+
+    Only the cooperative local state owner does (``not_enforced_cooperative``):
+    a session principal never does, and in enforced mode the in-process path
+    never does, because uid 0 is proven only by the authenticated connector.
+    Every in-process ``uid-0`` decision (the service's rows and the lane
+    operations that follow them) uses this one function.
+    """
+    return authority_context.mode.deployment_mode == "cooperative" and authority_context.local_state_owner
 # Features this in-process instance does not provide; capabilities report them
 # as `unsupported` (wire) and, for existing in-process callers, `deferredFeatures`.
 _DEFERRED_FEATURES = ("socket_transport", "mcp_adapter")
@@ -305,9 +317,8 @@ class AuthorityService:
         if entry is None:
             return None, ServiceError.create("unsupported")
         authority = self._required_authority(method, request)
-        mode = self.authority_context.mode.deployment_mode
         if authority == "uid-0":
-            if mode == "cooperative" and self.authority_context.local_state_owner:
+            if uid0_satisfied(self.authority_context):
                 return "not_enforced_cooperative", None
             return None, ServiceError.create("policy_denied")
         if authority == "distinct_approver_role":

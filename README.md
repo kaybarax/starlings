@@ -297,6 +297,7 @@ Workers can come from one harness or several. Tell your agents in your project's
 | --- | --- | --- |
 | Setup and policy | `init`, `policy show`, `policy validate`, `policy trust`, `signer init`, `examples init`, `demo`, `authority protect`, `doctor` | Create project files, register the policy, manage the signer, run the demo, protect the authority and check the setup. |
 | Batch, tasks and lanes | `batch prepare`, `task assign`, `task handoff`, `lane assemble`, `lane resolve`, `lane freeze`, `stage`, `status` | Move work from task worktrees into lanes and onto staging. |
+| Managed lanes (provisional) | `lanes ...`, `session mint` | Durable lanes with rolling batches, first-ready staging, refresh, dependencies and atomic stage groups, with `lanes status` and `lanes explain`. Pre-1.1 and not part of API 1.0; a single-lane stage does not yet land through `promote`. See [docs/cli-lanes.md](docs/cli-lanes.md). |
 | Verification | `plan`, `run`, `cancel`, `check` | Plan a gate, run its checks and validate the receipt. |
 | Landing and recovery | `approve`, `revoke`, `promote`, `recover` | Record approvals, land a verified candidate and reconcile after an interruption. |
 | Diagnostics | `diagnose` | Find the task or lane responsible for a failed release gate. Results never authorize a promotion. |

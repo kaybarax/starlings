@@ -681,18 +681,54 @@ def reassign_task(ctx, authority, lane, task, *, principal, harness=None, reason
     return "ok", {**_assignment_view(created), "reason": reason}
 
 
-def handoff(ctx, authority, batch, lane, task, head):
+def _handoff_assignee(ctx, context, actor, assignment):
+    """The live identity of ``actor``, which must be the task's assignee (by principal or session ID)."""
+    from . import principals
+
+    if context is None:
+        raise invalid("a handoff author needs the caller's authority context")
+    try:
+        identity = principals.actor_identity(ctx.store, context, actor)
+    except principals.PrincipalError as exc:
+        raise Failure("blocked", "handoff-author-refused", f"the handing-off session is not accepted: {exc}", {"reason": exc.code}) from exc
+    if assignment["principal_id"] not in {identity.principal_id, identity.session_id}:
+        raise Failure("blocked", "not-assignee", f"task {assignment['task']!r} is assigned to {assignment['principal_id']!r}, not to the handing-off principal; nothing was written",
+                      {"assignee": assignment["principal_id"], "principal": identity.principal_id, "session": identity.session_id})
+    return identity
+
+
+def _record_handoff_author(ctx, context, actor, identity, row, task, head):
+    """Record the handing-off worker as an author of the exact head; an earlier identical record is kept."""
+    from . import principals
+
+    try:
+        principals.record_author(ctx.store, context, actor, lane_id=row["id"], task=task, head=head)
+        recorded = True
+    except principals.PrincipalError as exc:
+        if exc.code != "idempotency_conflict":
+            raise Failure("blocked", "handoff-author-refused", f"the worker could not be recorded as author of {head}: {exc}",
+                          {"reason": getattr(exc, "reason", None) or exc.code, "head": head}) from exc
+        recorded = False
+    return {"principal": identity.principal_id, "session": identity.session_id, "harness": identity.harness, "recorded": recorded}
+
+
+def handoff(ctx, authority, batch, lane, task, head, *, context=None, actor=None):
     """Hand off a task head for assembly.
 
     The head must descend from the exact lane tip recorded when the task was
     assigned (this replaces the 0.2 batch-base invariant). It is fetched from
     the worker's branch into the authority and pinned by a task ref.
 
-    It records no author: an author attribution needs the authenticated
-    session principal of the worker (``principals.record_author``), which
-    this function is not given. The command or API surface that calls it
-    must record that principal as author of the head, or review binding
-    refuses the head as ``authors-missing``.
+    ``actor`` is the worker's authenticated identity (a live session
+    principal, normally) and ``context`` the caller's authority context. The
+    actor must be the task's assignee (its principal or session ID is the
+    assignment's principal; ``not-assignee`` otherwise) and is recorded as an
+    author of the exact head (``principals.record_author``, which needs the
+    ``worker`` role) before anything else is written; a refused author writes
+    nothing (``handoff-author-refused``). The author is never derived from
+    the assignment's principal ID. Without ``actor`` no author is recorded and
+    review binding refuses the head as ``authors-missing`` until one is: the
+    command and client-port surfaces always pass the presented session.
     """
     check_object(head, "--head")
     gov = governing(ctx, authority)
@@ -704,9 +740,13 @@ def handoff(ctx, authority, batch, lane, task, head):
         raise invalid(f"task {task!r} has no active assignment in lane {row['name']!r}")
     if included_handoff(c, row["id"], task) is not None:
         raise Failure("conflict", "task-included", f"task {task!r} is already included in lane {row['name']!r}; its handoff cannot change")
+    identity = _handoff_assignee(ctx, context, actor, assignment) if actor is not None else None
     existing = c.execute("SELECT * FROM lane_handoffs WHERE assignment_id = ? AND head = ?", (assignment["id"], head)).fetchone()
     if existing is not None:
-        return "ok", {**_handoff_view(existing), "repeated": True}
+        view = {**_handoff_view(existing), "repeated": True}
+        if identity is not None:
+            view["author"] = _record_handoff_author(ctx, context, actor, identity, row, task, head)
+        return "ok", view
     if gitops.resolve(gov.authority, head) != head:
         mirror = mirror_path(ctx, gov)
         branch = task_branch(row["name"], task)
@@ -718,6 +758,9 @@ def handoff(ctx, authority, batch, lane, task, head):
     if head == start or not gitops.is_ancestor(gov.authority, start, head):
         raise Failure("invalid", "ancestry", f"--head {head} does not descend from the lane tip {start} that task {task!r} started from; nothing was written",
                       {"start_tip": start, "head": head})
+    # The author is recorded before the task ref and handoff row: a refused
+    # author writes nothing, and a retry after a later failure keeps it.
+    author = _record_handoff_author(ctx, context, actor, identity, row, task, head) if identity is not None else None
     ref = f"{TASK_REF_PREFIX}{row['name']}/{task}"
     current = gitops.ref_value(gov.authority, ref)
     if current != head and not gitops.update_ref(gov.authority, ref, head, current or gitops.zero(gov.authority), "starlings: managed lane handoff"):
@@ -727,7 +770,10 @@ def handoff(ctx, authority, batch, lane, task, head):
         tx.execute("INSERT INTO lane_handoffs(id, assignment_id, lane_id, task, head, start_tip, batch, recorded) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    (handoff_id, assignment["id"], row["id"], task, head, start, b["name"], _now(ctx)))
         created = tx.execute("SELECT * FROM lane_handoffs WHERE id = ?", (handoff_id,)).fetchone()
-    return "ok", {**_handoff_view(created), "repeated": False}
+    view = {**_handoff_view(created), "repeated": False}
+    if author is not None:
+        view["author"] = author
+    return "ok", view
 
 
 def _handoff_view(row):
@@ -1627,7 +1673,13 @@ DISCARDED_REF_PREFIX = "refs/discarded/lanes/"
 
 
 def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=None, seconds=600):
-    """Resolve a ``lane-diverged`` or ``external-movement`` park; coordinator only, always audited.
+    """Resolve a ``lane-diverged`` or ``external-movement`` park; always audited.
+
+    ``discard`` follows ``recovery.resolve`` (coordinator). ``accept`` follows
+    ``history.accept_out_of_band`` (``uid-0``), decided exactly as the
+    authority service decides that row (``principals.park_resolution_authority``):
+    only the cooperative local state owner, never a session principal, and
+    never on the in-process path in enforced mode.
 
     ``action`` is ``discard`` or ``accept``:
 
@@ -1656,8 +1708,8 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
     c = ctx.store.connection
     row = load_lane(c, gov.authority, lane)
     park = open_park(c, row["id"])
-    allowed = "coordinator" in context.roles
-    record = principals._audit_context(context, "lane.park.resolve", context.principal_id, "coordinator", allowed)
+    required, rule, allowed, result = principals.park_resolution_authority(context, action)
+    record = principals._audit_context(context, "lane.park.resolve", context.principal_id, required, allowed, result)
 
     def audited(outcome, **fields):
         audit.append(ctx.store, record, "lane-park-resolution", laneId=row["id"], parkId=park["id"] if park else None,
@@ -1665,7 +1717,9 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
 
     if not allowed:
         audited("denied", refusalCode="policy_denied")
-        raise Failure("blocked", "policy_denied", "resolving a lane park requires the coordinator role")
+        raise Failure("blocked", "policy_denied",
+                      "accepting outside lane movement is an out-of-band history acceptance and needs uid 0 (the local state owner, never a session, in cooperative mode)"
+                      if action == "accept" else "resolving a lane park requires the coordinator role", {"requiredRole": required, "rule": rule})
     try:
         return _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, audited, owner, seconds)
     except Failure as exc:
