@@ -615,3 +615,317 @@ write beside the schema-19 lane tables:
 | `lane_parks` | Why a lane is parked (`lane-diverged`, `external-movement`, `refresh-conflict`, `refresh-review`) and the explanation | Resolved once; one open park per lane |
 | `lane_stages` | A staged lane candidate: exact lane tip and target head, the first-ready record it was chosen from, and the stage it refreshed | Ended once; one open stage per lane |
 | `lane_publications` | Each lane branch tip the authority published upstream, with the remote value it replaced | Append-only |
+
+## Cross-lane prerequisites
+
+**Implemented:** `starlings.lane_deps` (tests in
+`tests/test_lane_dependencies.py`). **Design:** the commands and API methods
+that declare dependencies and report them.
+
+A dependency says that one lane's task needs another lane's task first. It is
+stored in `lane_dependencies` and written only by `lane_deps.add_dependency`
+and `lane_deps.withdraw_dependency`, which need the `coordinator` role
+(dependencies are declared with assignments, the `assignment.create` row of
+the protected-operation table). Every declaration, withdrawal and refusal is
+audited as a `lane-dependency` event.
+
+- **Lane-level acyclic graph.** Lanes are the staging unit, so the graph is
+  checked at lane level. A dependency that would let a lane reach itself
+  through prerequisites is refused with reason `dependency-cycle` and the
+  cycle named (for example `schema -> ui -> api -> schema`). Mutually
+  dependent work is staged as one atomic stage group, not expressed as a
+  cycle.
+- **One authority.** Both lanes must exist under the same authority; a lane
+  never depends on itself.
+- **Withdrawal.** A withdrawn dependency keeps its row and withdrawal time and
+  is not re-declared; a later need is declared on a new task.
+
+### The staging seam
+
+Staging asks one pure question before it stages a lane, at revalidation and
+after a refresh:
+
+```python
+lane_deps.prerequisites_satisfied(edges, tasks, lane_id, *, staging_with=frozenset()) -> Decision
+```
+
+- `edges` is `lane_deps.active_edges(store, authority)`, a tuple of
+  `Edge(lane_id, task, prerequisite_lane_id, prerequisite_task)`.
+- `tasks` is a tuple of `TaskState(lane_id, task, state)` observed by the
+  caller, with `state` one of `integrated` (in the integration target),
+  `staged`, `ready`, `pending`, `parked` or `superseded` (replaced, with no
+  current candidate of its own).
+- `staging_with` names the other lanes of the atomic group being staged.
+
+A prerequisite is satisfied when its task is `integrated` or `staged`, or its
+lane is staged in the same group and its task is `ready`. Edges of a
+dependent task that is itself integrated or superseded no longer apply. The
+`Decision` is `ok` or carries reasons with stable codes and the lane, task and
+prerequisite named: `dependency-cycle` (the lane is on a cycle; the lanes are
+listed), `prerequisite-missing` (no known candidate), `prerequisite-parked`,
+`prerequisite-superseded`, `prerequisite-blocked` (the prerequisite's lane is
+on a cycle) and `prerequisite-pending` (not yet staged or integrated). Each
+lane is decided independently (`lane_deps.evaluate`), so a cycle, a park or a
+missing prerequisite holds only the lanes that depend on it. A refresh does
+not change the graph: the decision is recomputed from the task states the
+refresh produced.
+
+## Atomic stage groups
+
+**Implemented:** group definition and combined candidates in
+`starlings.stage_groups` with store schema 22, migration
+`add-lane-group-candidates-reviews-and-publications` (tests in
+`tests/test_stage_groups.py`). **Design:** the commands and API methods.
+
+- **Chosen by the staging authority.** Only a caller holding the `staging`
+  role (the `candidate.stage` row) names a group, with two to sixteen distinct
+  lanes of one authority, in order. A lane is in at most one open group. An
+  identical retry returns the group; another use of the name is refused.
+  Closing a group keeps its rows, candidates and reviews. Every creation,
+  closure, build and refusal is audited as a `lane-stage-group` event.
+- **One combined candidate.** `stage_groups.build_candidate` reads the exact
+  current tip of every member from the lane tip history and the exact target
+  head from the authority, and merges the member tips in member order on top
+  of the target. The result is one commit whose first parent is the target
+  head and whose other parents are the member tips, so first-parent history
+  of the target gains exactly one commit for the whole group. Nothing moves a
+  ref. A member tip that is missing from the authority or already in the
+  target refuses the build; a conflict refuses it as `parked_conflict` with
+  reason `member-conflict`, the lane and the paths.
+- **Exact inputs.** The candidate row is immutable and its ID is a digest of
+  the group, target ref, target head and ordered member tips: rebuilding from
+  identical inputs returns the same candidate, and any moved input builds a
+  new one. `stage_groups.candidate_status` reports a candidate as current, or
+  stale with `target-moved`, `member-moved` (expected and observed tip),
+  `superseded` or `group-closed`.
+
+### Group review binding
+
+**Implemented:** `stage_groups.record_group_review` and
+`stage_groups.group_review_decision` (tests in `tests/test_group_review.py`).
+
+A group is reviewed as its combined result, never member by member.
+
+- **What a review binds.** A group review row binds the exact candidate (so
+  the exact target head, member tips and combined commit), the reviewer
+  principal, session and harness label, the verdict and the full set of
+  author principals of the work the group adds. Those authors are every
+  author attribution on a member lane whose head is contained in the member
+  tip and not in the target, or whose head is not in the authority at all
+  (it cannot be shown to lie outside the candidate). Every commit a member
+  adds must lie at or below one of that member's attributed heads; a member
+  with a commit above its last attributed head, or with no recorded author,
+  cannot be reviewed (`unattributed-member`), because the unrecorded author
+  of that commit could otherwise review the group.
+- **Who may review.** A live principal with the `reviewer` role that is
+  independent of every author: not an author principal, not an author's
+  session and not a session minted by an author principal (reason
+  `self-review`). The last rule is conservative: in cooperative mode every
+  session is minted by the coordinator, so work the coordinator authors
+  itself cannot be reviewed by a session it minted. Recording against a
+  stale candidate is refused as `stale_candidate`. Every recorded and
+  refused group review is audited as a `lane-group-review` event.
+- **When it is valid.** `group_review_decision` is `ok` only while the
+  candidate is current, no reviewer of it gave `fail` or `request_changes`,
+  and a `pass` review is bound to exactly the current author set by a
+  reviewer still independent of it. A moved target or member tip reports
+  `candidate-stale` with the moved inputs: the group is rebuilt (a new
+  candidate) and the rebuilt result is reviewed again. An author recorded
+  after the review reports `authors-changed`.
+
+### All-or-nothing group stage and publication
+
+**Implemented:** `starlings.group_publish` with the generic
+`upstream.remote_refs` read-back and `upstream.push_atomic` (tests in
+`tests/test_group_publish.py`). **Design:** the staging flow and commands
+that call it.
+
+- **Stage (the staging seam).** `group_publish.stage_group(ctx, context,
+  candidate_id, *, extra_updates=(), dependencies=None, owner=None,
+  seconds=600, allow_unprotected=False, release_permit=None, hook=None)`
+  (`ctx` is the command context, `context` the caller's authority context)
+  needs the `staging` role, a trusted managed-lane policy whose integration
+  (staging) branch is the candidate's target (a managed trunk is refused:
+  only release promotion writes it), a current candidate and an `ok`
+  `group_review_decision` under that policy. With `dependencies=(edges,
+  tasks)` it also asks `lane_deps.prerequisites_satisfied` for every member
+  with the other members as `staging_with`. It passes the same guards as
+  `stage`: it holds the target lease `target:<authority>:<ref>` (shared with
+  `stage`, `promote`, trust and protect), whose admission refuses a write
+  inside an open release window or ahead of a queued stage request
+  (`batches.stage_write_admission`); it refuses a parked target, a target
+  with an ambiguous promotion and an enrolled target whose current head its
+  provenance does not explain; and it writes through the authority's
+  protect hook, which admits exactly the journalled updates (each ref, old
+  and new value) while the stage intent is open. Like every journalled
+  intent, this admits any process that makes exactly that write while the
+  intent is open; the result is the same as the authorized write, and
+  `reconcile` records it. It moves
+  the target from the candidate's exact target head to the combined commit,
+  plus any `extra_updates` `(ref, new, expected old or None)`, in one `git
+  update-ref --stdin` transaction: all move or none do. The intent journals
+  the group review IDs and the trusted policy digest that authorized the
+  write. Whichever path records the stage `applied` (the stage itself,
+  `reconcile` after process death, or an operator `resolve`) records, in the
+  same transaction, staged-candidate provenance for the combined commit
+  from that journal (a `Candidate` with the target head as first parent and
+  an `Assembly` naming each member lane at its tip and the group review), so
+  a later provenance check explains the new head after a recovery as after
+  an uninterrupted stage.
+- **What a group may write.** Only the integration target and the managed
+  lane refs of its own member lanes (`group_publish.member_lane_ref`,
+  `refs/heads/lanes/<lane name>`; the one place that names the namespace),
+  each lane ref only to its member's tip in the candidate and only by
+  fast-forward (`non-fast-forward`). The release branch, every other
+  configured target and the private `refs/starlings/` namespace are refused
+  (`gated-ref`); only `promote` writes the release branch. Any other ref is
+  refused (`ref-not-allowed`). A retry of an applied stage with the same
+  updates returns it; with different updates it is an `idempotency_conflict`.
+- **Publish.** `group_publish.publish_group(ctx, context, candidate_id, *,
+  owner=None, seconds=600, release_permit=None, hook=None)` needs the
+  `coordinator` role (the `authority.publish` row), a trusted managed-lane
+  policy with `[authority] mode = "mirror"` (a batch-lane or local-bare
+  policy is refused as `unsupported` before any push) and an `applied` local
+  stage whose values the authority still holds. The upstream is the trusted
+  policy's; the caller cannot name one. It holds every target lease (as
+  `authority publish` does, with release-window admission) across the
+  read-back, the intent, the push and the final read-back, re-checks them
+  before the push, and refuses a parked target or a changed trusted policy.
+  The upstream must still hold that stage's expected old values, and every
+  ref must fast-forward from them to the staged values; it is then sent one
+  atomic push with an exact-value lease on every ref, so the upstream takes
+  every ref or none. An upstream that already holds every staged value is
+  recorded `applied` without a push; one that moved is refused before any
+  push.
+- **Journal.** Both steps commit an `intent` row to
+  `lane_group_publications` before the write and record the outcome after
+  it from a read-back of every ref, with the exact per-ref values and, for a
+  push, Git's per-ref porcelain report and exit status. Every ref at its new
+  value is `applied`; every ref at its expected old value is `not-applied`
+  (except after a push that reported success, which is `ambiguous`); a
+  push Git rejected for every ref is `not-applied` even when another writer
+  moved one of the refs meanwhile; anything else, or an upstream that cannot
+  be read, is `ambiguous`. An open `intent` or `ambiguous` row blocks another
+  attempt for the same candidate and kind; a racing second attempt is
+  refused as pending, re-checked inside the intent transaction.
+  `group_publish.reconcile(ctx, context, publication_id)` (the `coordinator`
+  role, as `recovery.reconcile`) decides an open or ambiguous row from a
+  fresh read-back (locally, or from the trusted upstream) after process
+  death or a lost acknowledgement, and leaves it ambiguous while the
+  read-back is not decisive. `group_publish.resolve(ctx, context,
+  publication_id, *, outcome, review)` is the audited operator resolution of
+  an ambiguous row: `not-applied` on the operator's review, or `applied`
+  only when the read-back shows exactly every new value (a later value that
+  merely contains it is not evidence that this write applied, and is
+  refused as `not-applied-exactly`); the decision, review and read-back are
+  recorded with the row. Hook points:
+  `group-before-write`, `group-after-write`, `group-before-push` and
+  `group-after-push`.
+
+## Review binding
+
+**Implemented:** `starlings.review_binding` over the schema-20 attribution
+records (tests in `tests/test_review_binding.py`). **Design:** the review
+commands and API methods.
+
+An ordinary review is bound to exactly what it reviewed:
+
+- **Exact head.** A review names one lane, one task (or one conflict
+  resolution) and one exact head commit, and authorizes nothing else.
+- **Reviewer principal.** The review row records the reviewer's principal,
+  session and harness label.
+- **Every author principal.** A review needs the recorded authors of its
+  exact head, and once reviewed the head takes no further author
+  (`author-after-review`), so the author set a review covers is fixed.
+  `review_binding.record_review` returns that set with the review and
+  refuses a reviewer who is an author, an author's session or a session
+  minted by an author of the head (reason `self-review`, audited as a
+  `lane-attribution` refusal).
+
+`review_binding.record_review(ctx, context, actor, *, lane_id, task, head,
+verdict, gate="task")` records a review, and
+`review_binding.review_decision(ctx, lane_id, task, head, *, gate="task")` is the check
+staging makes for one task candidate. It returns disposition `valid` or
+`parked`, with reasons `authors-missing`, `review-missing`, `review-stale`
+(reviews exist only for earlier heads of the same task, listed in
+`reviewedHeads`: the candidate changed), `review-rejected` (a `fail` or
+`request_changes` verdict on the exact head), `authors-changed` and
+`reviewer-not-independent`.
+
+- **Changed candidates park.** A new head for a task, for example after
+  further work or a refresh that changed reviewed content, has no review of
+  its own and is parked as `review-stale` until a valid review of that exact
+  head exists.
+- **Conflict resolutions park.** A conflict resolution is reviewed as its
+  own subject: its `task` is the resolution's identity (for example
+  `resolution/<id>`) and its head the exact resolution commit, authored by
+  whoever resolved it. It is parked until an independent reviewer reviews
+  that exact commit; a different resolution commit needs its own review.
+
+## Reviewer independence policy
+
+**Implemented:** `policy.lane_review_policy` and the levels in
+`review_binding.independence_refusal`, applied by `review_binding`,
+`stage_groups` and `group_publish` (tests in
+`tests/test_reviewer_independence.py`). The decision is ST-D16.
+
+The author's own session is never eligible under any option. Independently
+of the option, a reviewer is refused (`self-review`) when it is an author
+principal, an author's session or a session minted by an author principal,
+whatever harness label or Git identity either side uses: identity is the
+recorded principal and session, never a commit's author name or email, and
+a session's harness label is fixed when it is minted (re-minting a session
+ID with another label is refused).
+
+The options are policy, per lane review gate, in `[lanes]` schema 2:
+
+```toml
+[lanes]
+schema = 2
+mode = "managed"
+task_reviewer = "session"        # option (a), the default
+staging_reviewer = "harness"     # option (b) for group and resolution reviews
+human_reviewers = ["principal-id"]
+```
+
+| Option | Level | A reviewer qualifies when | Refusal reason |
+| --- | --- | --- | --- |
+| (a) | `session` | it is a separate session or principal from every author | `self-review` |
+| (b) | `harness` | additionally its harness label and every author's are known and its own differs from each, or it is a named human reviewer | `same-harness`, `harness-unknown` |
+| (c) | `human` | additionally it is an account principal (never a session) named in `human_reviewers` | `human-required` |
+
+- **Default.** Without `[lanes]`, with `[lanes]` schema 1 and with schema 2
+  and no key, every gate requires option (a). The decision text makes (a)
+  the generic minimum with (b) or (c) required per gate, so (a) is the
+  safest default consistent with it; the self-review rules above hold under
+  every option.
+- **Versioned and explicit.** The keys exist only under `[lanes]` schema 2;
+  raising a gate is a policy change that takes effect only through policy
+  trust. Review decisions are evaluated under the current trusted policy, so
+  a review recorded under a weaker policy stops counting
+  (`reviewer-not-independent`) once a gate is raised.
+- **Gates.** Task reviews use `task_reviewer`; group reviews and
+  conflict-resolution reviews use `staging_reviewer`.
+- **Only from the trusted policy.** The record and decision functions take
+  the command context and read the levels themselves from the policy the
+  lane's or group's authority trusts now
+  (`review_binding.trusted_review_policy`); no caller passes levels in, so
+  none can substitute weaker ones, and an authority that trusts no policy
+  records and decides no lane review (`policy_denied`).
+- **Direction.** A session minted by an author counts as that author. The
+  reverse does not hold: an author session minted by the reviewer does not
+  make the reviewer an author, so the account or coordinator that launches
+  sessions may review work those sessions did, at every level including
+  `human`. This is intended: the launcher (often the human) is the
+  reviewer of last resort, and it is not one of the sessions that wrote the
+  work.
+- **`human` is cooperative-only.** In cooperative mode every process on the
+  uid that presents no session token is the account principal, so an agent
+  process can act as a listed human reviewer. Option (c) is therefore
+  recorded, not enforced, until an enforced mode binds principals to peer
+  uids.
+- **Limit.** These are cooperative identities: on one uid a harness label
+  and a human principal are what the coordinator and the trusted policy
+  recorded, and they rest on honest principal minting by the launcher. The
+  earlier `principals.record_review` applies only the author and session
+  rules; lane reviews are recorded through `review_binding.record_review`.

@@ -181,6 +181,47 @@ def fetch(authority, policy, expected):
         raise Failure("stale", "upstream-moved", "the upstream moved while it was being read; nothing was written. Start again.", {"read": list(expected), "fetched": list(fetched)})
 
 
+def remote_refs(authority, url, refs):
+    """Read the exact upstream values of ``refs``; an absent ref reads as None.
+
+    Raises ``Failure`` when the upstream cannot be read or returns an invalid
+    or duplicate line, so a caller never mistakes an unreadable remote for an
+    absent ref.
+    """
+    rows = {}
+    for line in git(authority, "ls-remote", "--", url, *refs).splitlines():
+        sha, separator, name = line.partition("\t")
+        if not separator or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) or name in rows:
+            raise Failure("failed", "upstream-readback", "the upstream returned an invalid or duplicate read-back")
+        rows[name] = sha
+    return {ref: rows.get(ref) for ref in refs}
+
+
+def push_atomic(authority, url, updates):
+    """One atomic push of ``updates`` ``(ref, new, expected_old)`` with an exact-value lease per ref.
+
+    Each ref carries ``--force-with-lease=<ref>:<expected_old>`` and no ``+``
+    refspec: the push succeeds only if every upstream ref still holds exactly
+    its expected value, and then it may move a ref to any value, including a
+    non-fast-forward. The lease is the exact-value fence, not a fast-forward
+    check: callers must check that each update fast-forwards from its
+    expected value before pushing, as ``publish`` and
+    ``group_publish.publish_group`` do. Returns ``(returncode, porcelain)``: the push status and the per-ref
+    porcelain lines ``{ref: {"flag": ..., "summary": ...}}`` Git reported.
+    Nothing is retried. An expected old value of None means the ref must not
+    exist upstream.
+    """
+    leases = [f"--force-with-lease={ref}:{old or ''}" for ref, _, old in updates]
+    refspecs = [f"{new}:{ref}" for ref, new, _ in updates]
+    result = run(authority, "push", "--atomic", "--porcelain", *leases, "--", url, *refspecs)
+    porcelain = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 3 and len(fields[0]) == 1 and ":" in fields[1]:
+            porcelain[fields[1].rsplit(":", 1)[1]] = {"flag": fields[0], "summary": redact(fields[2])[:200]}
+    return result.returncode, porcelain
+
+
 def has_commit(authority, commit):
     return gitops.git(authority, "cat-file", "-e", commit + "^{commit}", ok=(0, 1, 128)).returncode == 0
 

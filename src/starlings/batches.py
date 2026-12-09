@@ -857,6 +857,32 @@ def apply_resolution(ctx, b, old, tips, names, resolution, review, result):
     return gitops.commit_tree(mirror, tree, unique_parents((old, *tips)), message, b["created"], batch_identity(b)), tree
 
 
+def stage_write_admission(ctx, authority, target, owner, *, release_permit=None,
+                          drain_capability=None, expected_head=None):
+    """The admission check every write to an integration target passes while its target lease is taken.
+
+    It refuses a write inside an open release window (``require_write_admission``)
+    and a write that would overtake a queued durable stage request
+    (``staging_queue.require_no_backlog``); both raise
+    ``release_windows.WindowConflict``. ``stage`` and the atomic group stage
+    (``group_publish.stage_group``) use the same check.
+    """
+    from . import staging_queue
+
+    def admit(connection):
+        release_windows.require_write_admission(
+            ctx.store, str(authority), release_permit, connection=connection,
+        )
+        baseline = provenance.get_active_baseline(ctx.store, str(authority), target)
+        staging_queue.require_no_backlog(
+            connection, str(authority), drain_capability=drain_capability,
+            store=ctx.store, child_id=owner, target=target,
+            expected_head=expected_head,
+            resource_version=baseline["version"] if baseline else 0,
+        )
+    return admit
+
+
 def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=None,
           allow_unprotected=False, *, _release_permit=None, _admitted_lease=None,
           _expected_head=None, _drain_capability=None):
@@ -892,6 +918,10 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
     target = f"refs/heads/{b['staging']}"
     from . import enforcement
     hooks = enforcement.hook_guard(c, str(authority), allow_unprotected)
+    admit = stage_write_admission(
+        ctx, authority, target, owner, release_permit=_release_permit,
+        drain_capability=_drain_capability, expected_head=_expected_head,
+    )
     try:
         if _admitted_lease is not None:
             current = __import__("starlings.audit", fromlist=["current"]).current()
@@ -902,31 +932,9 @@ def stage(ctx, batch, lanes, owner=None, seconds=600, resolution=None, review=No
                 raise Failure("blocked", "lease-held", "the internal stage admission does not match this operation")
             with ctx.store.transaction() as connection:
                 ctx.store.check(connection, _admitted_lease)
-                release_windows.require_write_admission(
-                    ctx.store, str(authority), _release_permit, connection=connection,
-                )
-                from . import staging_queue
-                baseline = provenance.get_active_baseline(ctx.store, str(authority), target)
-                staging_queue.require_no_backlog(
-                    connection, str(authority), drain_capability=_drain_capability,
-                    store=ctx.store, child_id=owner, target=target,
-                    expected_head=_expected_head,
-                    resource_version=baseline["version"] if baseline else 0,
-                )
+                admit(connection)
             lease = _admitted_lease
         else:
-            def admit(connection):
-                release_windows.require_write_admission(
-                    ctx.store, str(authority), _release_permit, connection=connection,
-                )
-                from . import staging_queue
-                baseline = provenance.get_active_baseline(ctx.store, str(authority), target)
-                staging_queue.require_no_backlog(
-                    connection, str(authority), drain_capability=_drain_capability,
-                    store=ctx.store, child_id=owner, target=target,
-                    expected_head=_expected_head,
-                    resource_version=baseline["version"] if baseline else 0,
-                )
             lease = ctx.store.acquire(
                 f"target:{authority}:{target}", owner, seconds,
                 admission_check=admit,

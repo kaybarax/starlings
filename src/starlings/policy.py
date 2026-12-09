@@ -104,12 +104,68 @@ def lane_mode(policy: Mapping) -> LaneMode:
         return LaneMode("batch", None, "none")
     require(type(policy.get("schema")) is int and policy["schema"] == 2, "lanes", "the [lanes] selector requires policy schema 2")
     lanes = policy["lanes"]
-    table(lanes, "lanes", ("schema", "mode"))
-    require(type(lanes["schema"]) is int and lanes["schema"] == 1, "lanes.schema", "only integer lanes schema version 1 is supported")
+    require(type(lanes) is dict, "lanes", "expected a table")
+    require("schema" in lanes, "lanes", "required fields: schema, mode")
+    require(type(lanes.get("schema")) is int and lanes.get("schema") in (1, 2), "lanes.schema", "only integer lanes schema versions 1 and 2 are supported")
+    # Schema 2 adds the optional reviewer-independence keys; schema 1 keeps
+    # its exact closed shape.
+    table(lanes, "lanes", ("schema", "mode"), LANE_REVIEW_KEYS if lanes["schema"] == 2 else ())
     choice(lanes["mode"], "lanes.mode", ("managed",))
+    _lane_review(lanes)
     authority = policy.get("authority")
     publication = "mirror" if isinstance(authority, Mapping) and authority.get("mode") == "mirror" else "authority"
     return LaneMode(lanes["mode"], lanes["schema"], publication)
+
+
+REVIEWER_INDEPENDENCE = ("session", "harness", "human")
+LANE_REVIEW_GATES = ("task", "staging")
+LANE_REVIEW_KEYS = ("task_reviewer", "staging_reviewer", "human_reviewers")
+
+
+@dataclass(frozen=True)
+class LaneReviewPolicy:
+    """Reviewer independence per lane review gate (decision ST-D16).
+
+    ``session``: a separate session (a different principal and session from
+    every author) qualifies; ``harness``: the reviewer's harness label must
+    differ from every author's; ``human``: the reviewer must be an account
+    principal named in ``human_reviewers``. The author's own principal or
+    session never qualifies under any level. Task reviews use ``task``;
+    group reviews and conflict-resolution reviews use ``staging``.
+    """
+
+    task: str = "session"
+    staging: str = "session"
+    human_reviewers: tuple[str, ...] = ()
+
+    def level(self, gate):
+        require(gate in LANE_REVIEW_GATES, "gate", f"expected one of {', '.join(LANE_REVIEW_GATES)}")
+        return getattr(self, gate)
+
+
+def _lane_review(lanes):
+    for gate in LANE_REVIEW_GATES:
+        if f"{gate}_reviewer" in lanes:
+            choice(lanes[f"{gate}_reviewer"], f"lanes.{gate}_reviewer", REVIEWER_INDEPENDENCE)
+    humans = lanes.get("human_reviewers", [])
+    if "human_reviewers" in lanes:
+        strings(humans, "lanes.human_reviewers")
+    require(bool(humans) or all(lanes.get(f"{gate}_reviewer") != "human" for gate in LANE_REVIEW_GATES), "lanes.human_reviewers",
+            "a gate that requires a human reviewer needs at least one named human reviewer principal")
+
+
+def lane_review_policy(policy: Mapping) -> LaneReviewPolicy:
+    """The validated reviewer-independence policy; the default is ``session`` for every gate.
+
+    Absence of ``[lanes]``, and ``[lanes]`` schema 1, give the default. Only
+    ``[lanes]`` schema 2 can raise a gate to ``harness`` or ``human``.
+    """
+    mode = lane_mode(policy)
+    if mode.schema != 2:
+        return LaneReviewPolicy()
+    lanes = policy["lanes"]
+    return LaneReviewPolicy(lanes.get("task_reviewer", "session"), lanes.get("staging_reviewer", "session"),
+                            tuple(lanes.get("human_reviewers", ())))
 
 
 def effective_targets(policy: Mapping) -> tuple[str, ...]:

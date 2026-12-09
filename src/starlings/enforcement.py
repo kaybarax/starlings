@@ -246,6 +246,16 @@ def check_intent(state_dir, authority, refname, old, new):
             record = json.loads(candidate["record"])
             if record.get("authority") == authority_text and record.get("target") == refname and record.get("base") == old:
                 return "ok", {"allowed": True, "ref": refname, "protected": True, "intent": "staging candidate " + record["id"]}
+        # An atomic group stage journals its exact updates as an open intent
+        # before its one ref transaction (group_publish.stage_group).
+        try:
+            groups = conn.execute("SELECT id, updates_json FROM lane_group_publications WHERE kind = 'stage' AND state = 'intent' AND destination = ?", (authority_text,)).fetchall()
+        except sqlite3.Error:
+            groups = []
+        for row in groups:
+            for item in json.loads(row["updates_json"]):
+                if item.get("ref") == refname and item.get("new") == new and (item.get("old") or "0" * len(new)) == old:
+                    return "ok", {"allowed": True, "ref": refname, "protected": True, "intent": "group stage " + row["id"]}
     finally:
         conn.close()
     raise Failure("blocked", "ref-update-refused", f"{refname} is a protected ref of {authority_text}; updates to it require a promotion intent journaled by starlings promote or stage; refusing {old} -> {new}", {"ref": refname, "old": old, "new": new, "authority": authority_text})

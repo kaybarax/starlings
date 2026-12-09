@@ -68,6 +68,10 @@ def append(store, context, event, *, connection=None, **fields):
         "principal-session-mint": {"sessionId", "sessionPrincipalId", "roles", "expiresAt", "harness", "outcome", "reason"},
         "lane-attribution": {"laneId", "task", "head", "kind", "sessionId", "harness", "verdict", "outcome", "reason"},
         "lane-park-resolution": {"laneId", "parkId", "parkReason", "action", "recordedTip", "observedTip", "reviewReason", "outcome", "refusalCode"},
+        "lane-dependency": {"laneId", "task", "prerequisiteLaneId", "prerequisiteTask", "outcome", "reason"},
+        "lane-stage-group": {"groupId", "name", "lanes", "candidateId", "commit", "targetRef", "targetHead",
+                             "publicationId", "kind", "state", "outcome", "reason", "reviews", "policyDigest"},
+        "lane-group-review": {"groupId", "candidateId", "sessionId", "harness", "verdict", "independence", "authors", "outcome", "reason"},
     }
     if event not in allowed_fields or set(fields) - allowed_fields[event]:
         raise AuditFailure("audit event shape is unsupported", context)
