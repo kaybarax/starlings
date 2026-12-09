@@ -191,5 +191,72 @@ class RollingBatchTests(ManagedCase):
             self.assertIsNone(ctx.store.connection.execute("SELECT 1 FROM managed_lane_batches WHERE name = 'b2'").fetchone())
 
 
+class AssignmentTests(ManagedCase):
+    def setUp(self):
+        super().setUp()
+        self.ids = self.lanes("ledger", "reports")
+        self.pinned = self.ok("open_batch", "b1", ["ledger", "reports"])["pinned_head"]
+
+    def test_assignment_records_the_exact_lane_tip_the_task_starts_from(self):
+        assigned = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1", harness="harness-a")
+        self.assertEqual(assigned["start_tip"], self.pinned)
+        self.assertEqual(git(assigned["worktree"], "rev-parse", "HEAD"), self.pinned)
+        self.assertEqual(git(assigned["worktree"], "rev-parse", "--abbrev-ref", "HEAD"), "starlings-lanes/ledger/t1")
+        with self.fixture.context() as ctx:
+            row = ctx.store.connection.execute("SELECT * FROM lane_assignments WHERE id = ?", (assigned["assignment_id"],)).fetchone()
+        self.assertEqual((row["lane_id"], row["start_tip"], row["principal_id"], row["harness"]), (self.ids["ledger"], self.pinned, "worker-1", "harness-a"))
+        again = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1", harness="harness-a")
+        self.assertEqual((again["assignment_id"], again["repeated"]), (assigned["assignment_id"], True))
+        status, failure = self.refused("assign_task", "b1", "reports", "t1", principal="worker-2")
+        self.assertEqual((status, failure.code), ("conflict", "claimed"))
+
+    def test_handoff_requires_ancestry_from_the_recorded_start_tip(self):
+        assigned = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1")
+        worktree = assigned["worktree"]
+        head = self.fixture.work(worktree, {"ledger.txt": "entry = 1\n"}, "t1 work")
+        handed = self.ok("handoff", "b1", "ledger", "t1", head)
+        self.assertEqual((handed["head"], handed["start_tip"]), (head, self.pinned))
+        self.assertEqual(git(self.fixture.authority, "rev-parse", "refs/starlings/@tasks/ledger/t1"), head)
+        self.assertTrue(self.ok("handoff", "b1", "ledger", "t1", head)["repeated"])
+        # A head that does not descend from the start tip is refused.
+        orphan = git(worktree, "commit-tree", git(worktree, "rev-parse", "HEAD^{tree}"), "-m", "unrelated history")
+        git(worktree, "reset", "--quiet", "--hard", orphan)
+        status, failure = self.refused("handoff", "b1", "ledger", "t1", orphan)
+        self.assertEqual((status, failure.code), ("invalid", "ancestry"))
+        self.assertEqual(failure.data, {"start_tip": self.pinned, "head": orphan})
+        # The start tip itself carries no work.
+        status, failure = self.refused("handoff", "b1", "ledger", "t1", self.pinned)
+        self.assertEqual(failure.code, "ancestry")
+        status, failure = self.refused("handoff", "b1", "ledger", "t1", "f" * 40)
+        self.assertEqual(status, "invalid")
+        with self.fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM lane_handoffs").fetchone()[0], 1)
+
+    def test_reassigning_a_task_keeps_its_start_tip_history_and_reviews(self):
+        first = self.ok("assign_task", "b1", "ledger", "t1", principal="worker-1", harness="harness-a")
+        head = self.fixture.work(first["worktree"], {"ledger.txt": "entry = 1\n"}, "t1 work")
+        self.ok("handoff", "b1", "ledger", "t1", head)
+        with self.fixture.context() as ctx:
+            author = principals.record_author(ctx.store, authority_context(), authority_context(principal_id="worker-1"), lane_id=self.ids["ledger"], task="t1", head=head)
+        moved = self.ok("reassign_task", "ledger", "t1", principal="worker-2", harness="harness-b", reason="harness-a retired")
+        self.assertEqual((moved["start_tip"], moved["supersedes"], moved["harness"]), (self.pinned, first["assignment_id"], "harness-b"))
+        # The new assignee hands off against the same start tip; history stays.
+        second = self.fixture.work(first["worktree"], {"ledger.txt": "entry = 2\n"}, "t1 follow-up")
+        handed = self.ok("handoff", "b1", "ledger", "t1", second)
+        self.assertEqual((handed["assignment_id"], handed["start_tip"]), (moved["assignment_id"], self.pinned))
+        with self.fixture.context() as ctx:
+            c = ctx.store.connection
+            self.assertEqual(c.execute("SELECT count(*) FROM lane_assignments WHERE task = 't1'").fetchone()[0], 2)
+            self.assertEqual(c.execute("SELECT count(*) FROM lane_handoffs WHERE task = 't1'").fetchone()[0], 2)
+            self.assertEqual([item["id"] for item in principals.attributions(ctx.store, self.ids["ledger"], "t1", head)], [author["id"]])
+        self.assertEqual([item["name"] for item in self.ok("lanes_for_harness", "harness-b")["lanes"]], ["ledger"])
+        self.assertEqual(self.ok("lane_view", "ledger")["lane_id"], self.ids["ledger"])
+
+    def test_assignment_needs_a_lane_in_the_open_batch(self):
+        self.lanes("docs")
+        status, failure = self.refused("assign_task", "b1", "docs", "t9", principal="worker-1")
+        self.assertEqual((status, failure.code), ("blocked", "lane-not-in-batch"))
+
+
 if __name__ == "__main__":
     unittest.main()

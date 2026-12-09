@@ -13,12 +13,13 @@ authority, so the two paths never run side by side.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import secrets
 
 from . import gitops, provenance
-from .batches import Failure, check_name, check_text, default_owner, invalid
+from .batches import Failure, check_name, check_object, check_text, default_owner, invalid
 from .policy import lane_mode, managed_topology
 from .store import LeaseHeld, LeaseLost, RequestConflict
 
@@ -93,7 +94,7 @@ def active_assignments(c, lane_id):
     ).fetchall()
 
 
-def lane_view(ctx, authority, lane):
+def _lane_view(ctx, authority, lane):
     c = ctx.store.connection
     row = load_lane(c, authority, lane)
     owner = current_owner(c, row["id"])
@@ -110,7 +111,14 @@ def lane_view(ctx, authority, lane):
                    for item in c.execute("SELECT * FROM lane_owners WHERE lane_id = ? ORDER BY seq", (row["id"],))],
         "assignments": [{"id": item["id"], "task": item["task"], "principal": item["principal_id"], "harness": item["harness"], "start_tip": item["start_tip"]}
                         for item in active_assignments(c, row["id"])],
+        "park": park_view(open_park(c, row["id"])),
     }
+
+
+def lane_view(ctx, authority, lane):
+    """Read one lane by ID or name: identity, current tip and owner, histories and any open park."""
+    gov = governing(ctx, authority)
+    return "ok", _lane_view(ctx, gov.authority, lane)
 
 
 def create_lane(ctx, authority, name, *, owner, harness=None, created_by="coordinator"):
@@ -134,7 +142,7 @@ def create_lane(ctx, authority, name, *, owner, harness=None, created_by="coordi
             lane_id = "lane_" + secrets.token_hex(16)
             c.execute("INSERT INTO lane_identities(id, authority, name, created_by, created) VALUES (?, ?, ?, ?, ?)", (lane_id, str(gov.authority), name, created_by, now))
             c.execute("INSERT INTO lane_owners(lane_id, seq, principal_id, harness, reason, recorded) VALUES (?, 1, ?, ?, 'create', ?)", (lane_id, owner, harness, now))
-    return "ok", {**lane_view(ctx, gov.authority, name), "repeated": repeated}
+    return "ok", {**_lane_view(ctx, gov.authority, name), "repeated": repeated}
 
 
 def set_owner(ctx, authority, lane, *, owner, harness=None, reason):
@@ -157,7 +165,7 @@ def set_owner(ctx, authority, lane, *, owner, harness=None, reason):
             repeated = False
             c.execute("INSERT INTO lane_owners(lane_id, seq, principal_id, harness, reason, recorded) VALUES (?, ?, ?, ?, ?, ?)",
                       (row["id"], (latest["seq"] if latest is not None else 0) + 1, owner, harness, reason, ctx.store.clock()))
-    return "ok", {**lane_view(ctx, gov.authority, row["id"]), "repeated": repeated}
+    return "ok", {**_lane_view(ctx, gov.authority, row["id"]), "repeated": repeated}
 
 
 def lanes_for_harness(ctx, authority, harness):
@@ -520,3 +528,170 @@ def open_assignments(c, lane_id):
     return [row for row in active_assignments(c, lane_id) if c.execute(
         "SELECT 1 FROM lane_handoffs h JOIN lane_tips t ON t.lane_id = h.lane_id AND t.operation_id = h.id AND t.cause = 'assemble' WHERE h.assignment_id = ?",
         (row["id"],)).fetchone() is None]
+
+
+TASK_REF_PREFIX = "refs/starlings/@tasks/"
+INCOMING_REF_PREFIX = "refs/starlings/@incoming/"
+
+
+def mirror_path(ctx, gov):
+    """The coordinator object store shared with batch lanes for one authority."""
+    return gitops.init_mirror(ctx.root / "mirrors" / (hashlib.sha256(str(gov.authority).encode("utf-8")).hexdigest() + ".git"))
+
+
+def task_branch(lane, task):
+    return f"starlings-lanes/{lane}/{task}"
+
+
+def task_worktree(ctx, lane, task):
+    return ctx.root / "worktrees" / "@lanes" / lane / task
+
+
+def active_assignment(c, lane_id, task):
+    rows = [row for row in active_assignments(c, lane_id) if row["task"] == task]
+    return rows[-1] if rows else None
+
+
+def included_handoff(c, lane_id, task):
+    return c.execute(
+        "SELECT h.* FROM lane_handoffs h JOIN lane_tips t ON t.lane_id = h.lane_id AND t.operation_id = h.id AND t.cause = 'assemble' WHERE h.lane_id = ? AND h.task = ?",
+        (lane_id, task),
+    ).fetchone()
+
+
+def _assignment_view(row, worktree=None, branch=None, repeated=False):
+    view = {"assignment_id": row["id"], "lane_id": row["lane_id"], "task": row["task"], "principal": row["principal_id"],
+            "harness": row["harness"], "start_tip": row["start_tip"], "supersedes": row["supersedes"], "repeated": repeated}
+    if worktree is not None:
+        view.update({"worktree": str(worktree), "branch": branch})
+    return view
+
+
+def _member_lane(c, gov, b, lane):
+    row = load_lane(c, gov.authority, lane)
+    if batch_member(c, b["name"], row["id"]) is None:
+        raise Failure("blocked", "lane-not-in-batch", f"lane {row['name']!r} has not joined batch {b['name']!r}")
+    return row
+
+
+def _unparked(c, row):
+    park = open_park(c, row["id"])
+    if park is not None:
+        raise Failure("blocked", "lane-parked", f"lane {row['name']!r} is parked ({park['reason']}); nothing was written", {"park": park_view(park)})
+
+
+def assign_task(ctx, authority, batch, lane, task, *, principal, harness=None, owner=None, seconds=600):
+    """Assign a task to a lane, recording the exact lane tip the task starts from.
+
+    The start tip is the lane's recorded tip, checked against the authority
+    ref under the lane lease. The worker gets a worktree on its own branch at
+    that tip in the coordinator object store.
+    """
+    check_name(task, "task")
+    check_text(principal, "--principal")
+    harness = _harness(harness)
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    worktree, branch = task_worktree(ctx, row["name"], task), task_branch(row["name"], task)
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    try:
+        existing = c.execute(
+            "SELECT a.* FROM lane_assignments a JOIN lane_identities i ON i.id = a.lane_id WHERE i.authority = ? AND a.task = ? "
+            "AND NOT EXISTS (SELECT 1 FROM lane_assignments s WHERE s.supersedes = a.id)", (str(gov.authority), task)).fetchone()
+        if existing is not None:
+            if (existing["lane_id"], existing["principal_id"], existing["harness"]) == (row["id"], principal, harness):
+                return "ok", _assignment_view(existing, worktree, branch, repeated=True)
+            raise Failure("conflict", "claimed", f"task {task!r} is already assigned to {existing['principal_id']!r} in lane {existing['lane_id']}")
+        _unparked(c, row)
+        reconcile(ctx, gov, [lease], row)
+        start = current_tip(c, row["id"])["tip"]
+        assignment_id = "asg_" + secrets.token_hex(16)
+        with ctx.store.transaction() as tx:
+            _check_leases(ctx, tx, [lease])
+            tx.execute("INSERT INTO lane_assignments(id, lane_id, task, principal_id, harness, start_tip, supersedes, created) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                       (assignment_id, row["id"], task, principal, harness, start, _now(ctx)))
+            created = tx.execute("SELECT * FROM lane_assignments WHERE id = ?", (assignment_id,)).fetchone()
+    finally:
+        _release(ctx, [lease])
+    mirror = mirror_path(ctx, gov)
+    gitops.fetch(mirror, gov.authority, f"+{lane_ref(row['name'])}:refs/remotes/authority-lanes/{row['name']}")
+    worktree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    gitops.add_worktree(mirror, worktree, branch, start)
+    return "ok", _assignment_view(created, worktree, branch)
+
+
+def reassign_task(ctx, authority, lane, task, *, principal, harness=None, reason):
+    """Move a task to another principal or harness, keeping its start tip and history.
+
+    The new assignment supersedes exactly one earlier assignment and keeps the
+    same start tip; earlier handoffs, reviews and tips stay recorded.
+    """
+    check_text(principal, "--principal")
+    check_text(reason, "--reason")
+    harness = _harness(harness)
+    gov = governing(ctx, authority)
+    with ctx.store.transaction() as c:
+        row = load_lane(c, gov.authority, lane)
+        current = active_assignment(c, row["id"], task)
+        if current is None:
+            raise invalid(f"task {task!r} has no active assignment in lane {row['name']!r}")
+        if included_handoff(c, row["id"], task) is not None:
+            raise Failure("conflict", "task-included", f"task {task!r} is already included in lane {row['name']!r}")
+        if (current["principal_id"], current["harness"]) == (principal, harness):
+            return "ok", _assignment_view(current, repeated=True)
+        assignment_id = "asg_" + secrets.token_hex(16)
+        c.execute("INSERT INTO lane_assignments(id, lane_id, task, principal_id, harness, start_tip, supersedes, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                  (assignment_id, row["id"], task, principal, harness, current["start_tip"], current["id"], _now(ctx)))
+        created = c.execute("SELECT * FROM lane_assignments WHERE id = ?", (assignment_id,)).fetchone()
+    return "ok", {**_assignment_view(created), "reason": reason}
+
+
+def handoff(ctx, authority, batch, lane, task, head):
+    """Hand off a task head for assembly.
+
+    The head must descend from the exact lane tip recorded when the task was
+    assigned (this replaces the 0.2 batch-base invariant). It is fetched from
+    the worker's branch into the authority and pinned by a task ref.
+    """
+    check_object(head, "--head")
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    assignment = active_assignment(c, row["id"], task)
+    if assignment is None:
+        raise invalid(f"task {task!r} has no active assignment in lane {row['name']!r}")
+    if included_handoff(c, row["id"], task) is not None:
+        raise Failure("conflict", "task-included", f"task {task!r} is already included in lane {row['name']!r}; its handoff cannot change")
+    existing = c.execute("SELECT * FROM lane_handoffs WHERE assignment_id = ? AND head = ?", (assignment["id"], head)).fetchone()
+    if existing is not None:
+        return "ok", {**_handoff_view(existing), "repeated": True}
+    if gitops.resolve(gov.authority, head) != head:
+        mirror = mirror_path(ctx, gov)
+        branch = task_branch(row["name"], task)
+        if gitops.ref_value(mirror, "refs/heads/" + branch) is not None:
+            gitops.fetch(gov.authority, mirror, f"+refs/heads/{branch}:{INCOMING_REF_PREFIX}{row['name']}/{task}")
+        if gitops.resolve(gov.authority, head) != head:
+            raise invalid(f"--head {head} is not a commit on the task branch {branch}")
+    start = assignment["start_tip"]
+    if head == start or not gitops.is_ancestor(gov.authority, start, head):
+        raise Failure("invalid", "ancestry", f"--head {head} does not descend from the lane tip {start} that task {task!r} started from; nothing was written",
+                      {"start_tip": start, "head": head})
+    ref = f"{TASK_REF_PREFIX}{row['name']}/{task}"
+    current = gitops.ref_value(gov.authority, ref)
+    if current != head and not gitops.update_ref(gov.authority, ref, head, current or gitops.zero(gov.authority), "starlings: managed lane handoff"):
+        raise Failure("stale", "stale", f"{ref} moved during the handoff; nothing was recorded")
+    handoff_id = "hnd_" + secrets.token_hex(16)
+    with ctx.store.transaction() as tx:
+        tx.execute("INSERT INTO lane_handoffs(id, assignment_id, lane_id, task, head, start_tip, batch, recorded) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (handoff_id, assignment["id"], row["id"], task, head, start, b["name"], _now(ctx)))
+        created = tx.execute("SELECT * FROM lane_handoffs WHERE id = ?", (handoff_id,)).fetchone()
+    return "ok", {**_handoff_view(created), "repeated": False}
+
+
+def _handoff_view(row):
+    return {"handoff_id": row["id"], "assignment_id": row["assignment_id"], "lane_id": row["lane_id"], "task": row["task"],
+            "head": row["head"], "start_tip": row["start_tip"], "batch": row["batch"]}

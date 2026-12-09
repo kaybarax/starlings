@@ -363,6 +363,23 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
   recorded state, ends the batch and clears open readiness with reason
   `batch-ended`; lanes, tips, assignments and parks carry.
 
+### Assignment and handoff
+
+- `assign_task` assigns a task to a lane of the open batch and records the
+  exact lane tip the task starts from (the recorded tip, checked against the
+  authority ref under the lane lease). The worker gets a worktree on branch
+  `starlings-lanes/<lane>/<task>` at that tip in the coordinator object store.
+  A task name has one active assignment per authority (`claimed` otherwise).
+- `reassign_task` moves a task to another principal or harness label. The new
+  assignment supersedes exactly one earlier assignment and keeps the same
+  start tip; earlier handoffs, attributions and tips stay recorded.
+- `handoff` records a task head for assembly. The head must descend from the
+  task's recorded start tip and differ from it (`ancestry` otherwise); this
+  replaces the 0.2 rule that a head descends from the batch base. The head is
+  fetched from the task branch into the authority and pinned by
+  `refs/starlings/@tasks/<lane>/<task>`. A task already included in its lane
+  takes no further handoff.
+
 ### Operation tables
 
 Store schema 21, migration `add-managed-lane-batches-handoffs-parks-and-stages`
