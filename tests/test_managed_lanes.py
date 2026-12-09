@@ -1,6 +1,7 @@
 """Managed-lane operations: durable lanes, rolling batches, assembly, readiness, staging and refresh."""
 
 import copy
+import time
 import unittest
 
 from fixtures import Fixture, Mirror, git, policy_text
@@ -62,6 +63,25 @@ class ManagedCase(unittest.TestCase):
 
     def move_target(self, path="shared.txt", content="moved\n"):
         return self.fixture.external_commit("dev", path, content)
+
+    def lane_id(self, lane):
+        return self.ok("lane_view", lane)["lane_id"]
+
+    def review(self, lane, task, head, author="worker-1", reviewer="reviewer-1", verdict="pass"):
+        lane_id = self.lane_id(lane)
+        with self.fixture.context() as ctx:
+            if not any(row["kind"] == "author" for row in principals.attributions(ctx.store, lane_id, task, head)):
+                principals.record_author(ctx.store, authority_context(), authority_context(principal_id=author), lane_id=lane_id, task=task, head=head)
+            principals.record_review(ctx.store, authority_context(), authority_context(principal_id=reviewer), lane_id=lane_id, task=task, head=head, verdict=verdict)
+
+    def task(self, batch, lane, task, files, reviewed=True, principal="worker-1"):
+        """Assign, work, hand off and (by default) review one task; return its head."""
+        assigned = self.ok("assign_task", batch, lane, task, principal=principal)
+        head = self.fixture.work(assigned["worktree"], files, f"{task} work")
+        self.ok("handoff", batch, lane, task, head)
+        if reviewed:
+            self.review(lane, task, head, author=principal)
+        return head
 
 
 class LaneIdentityTests(ManagedCase):
@@ -256,6 +276,120 @@ class AssignmentTests(ManagedCase):
         self.lanes("docs")
         status, failure = self.refused("assign_task", "b1", "docs", "t9", principal="worker-1")
         self.assertEqual((status, failure.code), ("blocked", "lane-not-in-batch"))
+
+
+class AssemblyTests(ManagedCase):
+    def setUp(self):
+        super().setUp()
+        self.ids = self.lanes("ledger", "reports")
+        self.pinned = self.ok("open_batch", "b1", ["ledger", "reports"])["pinned_head"]
+
+    def test_reviewed_handoffs_are_included_under_the_lane_lease(self):
+        first = self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        second = self.task("b1", "ledger", "t2", {"notes.txt": "note\n"})
+        unreviewed = self.task("b1", "ledger", "t3", {"more.txt": "more\n"}, reviewed=False)
+        assembled = self.ok("assemble", "b1", "ledger")
+        self.assertEqual([item["task"] for item in assembled["included"]], ["t1", "t2"])
+        self.assertEqual(assembled["included"][0]["tip"], first)
+        merge = assembled["included"][1]["tip"]
+        self.assertEqual(git(self.fixture.authority, "rev-list", "--parents", "-n", "1", merge).split()[1:], [first, second])
+        self.assertEqual([(item["task"], item["reason"]) for item in assembled["skipped"]], [("t3", "unreviewed")])
+        self.assertEqual(self.ref("ledger"), merge)
+        self.assertEqual([(row["cause"], row["operation_id"] is not None) for row in self.tips(self.ids["ledger"])],
+                         [("initialize", False), ("assemble", True), ("assemble", True)])
+        # A failing verdict keeps the head out; a passing review lets it in.
+        self.review("ledger", "t3", unreviewed, author="worker-1", reviewer="reviewer-2", verdict="request_changes")
+        self.assertEqual(self.ok("assemble", "b1", "ledger")["skipped"][0]["reason"], "review-not-passed")
+        nothing = self.ok("assemble", "b1", "ledger")
+        self.assertEqual(nothing["included"], [])
+
+    def test_conflicting_and_excluded_handoffs_are_skipped_without_a_write(self):
+        self.task("b1", "ledger", "t1", {"shared.txt": "one\n"})
+        clash = self.task("b1", "ledger", "t2", {"shared.txt": "two\n"})
+        workflow = self.task("b1", "ledger", "t3", {".github/workflows/ci.yml": "on: push\n"})
+        assembled = self.ok("assemble", "b1", "ledger")
+        self.assertEqual([item["task"] for item in assembled["included"]], ["t1"])
+        skipped = {item["task"]: item for item in assembled["skipped"]}
+        self.assertEqual((skipped["t2"]["reason"], skipped["t2"]["paths"], skipped["t2"]["head"]), ("conflict", ["shared.txt"], clash))
+        self.assertEqual((skipped["t3"]["reason"], skipped["t3"]["paths"], skipped["t3"]["head"]), ("excluded-path", [".github/workflows/ci.yml"], workflow))
+        self.assertEqual(len(self.tips(self.ids["ledger"])), 2)
+
+    def test_a_second_assembler_is_refused_while_the_lane_lease_is_held(self):
+        self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        seen = []
+
+        def hook(point, info):
+            if point == "managed-lane-lease" and not seen:
+                seen.append(self.call("assemble", "b1", "ledger", owner="second"))
+
+        assembled = self.ok("assemble", "b1", "ledger", owner="first", hook=hook)
+        self.assertEqual([item["task"] for item in assembled["included"]], ["t1"])
+        status, failure = seen[0]
+        self.assertEqual((status, failure.code), ("blocked", "lease-held"))
+        self.assertEqual(len(self.tips(self.ids["ledger"])), 2)
+
+    def test_a_lease_taker_wins_and_the_stalled_writer_fails_its_compare_and_swap(self):
+        head = self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        later = lambda: time.time() + 10_000  # noqa: E731 - the stalled lease has expired for the taker
+        taken = []
+
+        def stall(point, info):
+            if point == "managed-lane-before-write" and not taken:
+                taken.append(self.ok("assemble", "b1", "ledger", owner="taker", clock=later))
+
+        status, failure = self.refused("assemble", "b1", "ledger", owner="stalled", hook=stall)
+        self.assertEqual((status, failure.code), ("stale", "lane-moved"))
+        self.assertTrue(taken[0]["lease_taken_over"])
+        self.assertEqual([item["tip"] for item in taken[0]["included"]], [head])
+        tips = self.tips(self.ids["ledger"])
+        self.assertEqual([(row["tip"], row["cause"]) for row in tips], [(self.pinned, "initialize"), (head, "assemble")])
+        self.assertEqual(self.ref("ledger"), head)
+        with self.fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM lane_tip_intents").fetchone()[0], 0)
+
+    def test_a_writer_that_lost_its_lease_after_the_ref_write_is_finished_by_the_next_holder(self):
+        head = self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        later = lambda: time.time() + 10_000  # noqa: E731
+        stolen = []
+
+        def lose(point, info):
+            if point == "managed-lane-after-write":
+                return
+            if point == "managed-lane-before-write" and not stolen:
+                # Another owner takes the expired lease but writes nothing.
+                with self.fixture.context(clock=later) as ctx:
+                    stolen.append(ctx.store.acquire(f"managed-lane:{self.fixture.authority}:{self.ids['ledger']}", "idle", 600))
+
+        status, failure = self.refused("assemble", "b1", "ledger", owner="slow", hook=lose)
+        self.assertEqual((status, failure.code), ("stale", "lease-lost"))
+        self.assertEqual(self.ref("ledger"), head)
+        self.assertEqual(len(self.tips(self.ids["ledger"])), 1)
+        with self.fixture.context(clock=lambda: time.time() + 20_000) as ctx:
+            recovered = managed_lanes.assemble(ctx, self.authority, "b1", "ledger", owner="next")[1]
+        self.assertEqual(recovered["recovery"], [{"lane": "ledger", "action": "finished", "tip": head}])
+        self.assertEqual([row["tip"] for row in self.tips(self.ids["ledger"])], [self.pinned, head])
+        self.assertEqual(recovered["included"], [])
+
+    def test_assemblers_on_different_lanes_proceed_concurrently(self):
+        ledger = self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        reports = self.task("b1", "reports", "t2", {"reports.txt": "report = 1\n"})
+        inner = []
+
+        def hook(point, info):
+            if point == "managed-lane-before-write" and info["lanes"] == ["ledger"] and not inner:
+                inner.append(self.ok("assemble", "b1", "reports", owner="other"))
+
+        self.ok("assemble", "b1", "ledger", owner="one", hook=hook)
+        self.assertEqual(inner[0]["tip"], reports)
+        self.assertEqual((self.ref("ledger"), self.ref("reports")), (ledger, reports))
+
+    def test_a_parked_lane_is_not_assembled(self):
+        self.task("b1", "ledger", "t1", {"ledger.txt": "entry = 1\n"})
+        git(self.fixture.authority, "update-ref", managed_lanes.lane_ref("ledger"), self.move_target())
+        status, failure = self.refused("assemble", "b1", "ledger")
+        self.assertEqual((status, failure.code), ("blocked", "lane-diverged"))
+        status, failure = self.refused("assemble", "b1", "ledger")
+        self.assertEqual((status, failure.code), ("blocked", "lane-parked"))
 
 
 MANAGED = {"schema": 2, "lanes": {"schema": 1, "mode": "managed"}}

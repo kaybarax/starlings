@@ -13,6 +13,7 @@ authority, so the two paths never run side by side.
 
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path
@@ -292,8 +293,9 @@ def write_tips(ctx, gov, leases, moves, *, batch, operation_id=None):
                                        "starlings: managed lane tip")
     if not ok:
         with ctx.store.transaction() as c:
-            for row, *_ in moves:
-                c.execute("DELETE FROM lane_tip_intents WHERE lane_id = ?", (row["id"],))
+            for row, old, new, _ in moves:
+                # Drop only this write's intent; a lease taker may have its own.
+                c.execute("DELETE FROM lane_tip_intents WHERE lane_id = ? AND old_tip IS ? AND new_tip = ?", (row["id"], old, new))
         observed = {row["name"]: gitops.ref_value(gov.authority, lane_ref(row["name"])) for row, *_ in moves}
         raise Failure("stale", "lane-moved", "a lane ref no longer held its expected tip; nothing was written", {"observed": observed, "error": error})
     with ctx.store.transaction() as c:
@@ -890,3 +892,99 @@ def verify_lanes(ctx, authority):
     else:
         verified.extend({"lane": row["name"], "state": "authority"} for row in rows if row["name"] not in {item["lane"] for item in parked})
     return "ok", {"publication": gov.mode.publication, "verified": verified, "parked": parked}
+
+
+def review_satisfied(store, lane_id, task, head):
+    """Seam: whether an exact head carries a passing recorded review.
+
+    This version requires at least one recorded reviewer of the exact lane,
+    task and head (``principals.record_review`` already refuses the head's
+    authors) and every recorded verdict to be ``pass``. Binding a review to
+    every author principal and parking changed candidates is defined with
+    review binding, which replaces this function; callers use only its
+    ``(ok, reason)`` answer.
+    """
+    from . import principals
+
+    reviewers = [row for row in principals.attributions(store, lane_id, task, head) if row["kind"] == "reviewer"]
+    if not reviewers:
+        return False, "unreviewed"
+    if any(row["verdict"] != "pass" for row in reviewers):
+        return False, "review-not-passed"
+    return True, None
+
+
+def pending_handoffs(c, lane_id):
+    """The latest handoff of each active assignment whose task is not yet included, oldest first."""
+    pending = []
+    for assignment in active_assignments(c, lane_id):
+        if included_handoff(c, lane_id, assignment["task"]) is not None:
+            continue
+        latest = c.execute("SELECT * FROM lane_handoffs WHERE assignment_id = ? ORDER BY recorded DESC, rowid DESC LIMIT 1", (assignment["id"],)).fetchone()
+        if latest is not None:
+            pending.append(latest)
+    return sorted(pending, key=lambda row: (row["recorded"], row["id"]))
+
+
+def _excluded(gov, old, new):
+    globs = gov.policy.get("assembly", {}).get("excluded", [])
+    if not globs:
+        return []
+    return [path for path in gitops.changed_paths(gov.authority, old, new) if any(fnmatchcase(path, pattern) for pattern in globs)]
+
+
+def _identity(gov):
+    chosen = gov.policy.get("identity")
+    return (chosen["name"], chosen["email"]) if chosen else None
+
+
+def assemble(ctx, authority, batch, lane, *, owner=None, seconds=600):
+    """Include reviewed task handoffs into a lane under the lane lease.
+
+    Each pending handoff is included in handoff order when its exact head has
+    a passing review, touches no excluded path and merges cleanly with the
+    lane tip: a head that descends from the tip becomes the tip, otherwise a
+    merge commit of tip and head does. Every inclusion is its own
+    compare-and-swap tip write recorded with the handoff as its operation, so
+    a concurrent writer that moved the lane makes the write fail without
+    recording anything. Skipped handoffs stay pending with a reason.
+    """
+    owner = owner or default_owner()
+    gov = governing(ctx, authority)
+    c = ctx.store.connection
+    b = require_open_batch(c, gov, batch)
+    row = _member_lane(c, gov, b, lane)
+    lease = lane_lease(ctx, gov, row["id"], owner, seconds)
+    result = {"batch": batch, "lane": row["name"], "lane_id": row["id"], "included": [], "skipped": [], "lease_taken_over": lease["taken_over"]}
+    try:
+        ctx.hook("managed-lane-lease", {"batch": batch, "lane": row["name"], "owner": owner})
+        _unparked(c, row)
+        result["recovery"] = reconcile(ctx, gov, [lease], row)
+        staged = c.execute("SELECT id FROM lane_stages WHERE lane_id = ? AND ended IS NULL", (row["id"],)).fetchone()
+        if staged is not None:
+            raise Failure("blocked", "lane-staged", f"lane {row['name']!r} has staged candidate {staged['id']}; assemble after it lands or is refreshed", {"stage_id": staged["id"]})
+        for item in pending_handoffs(c, row["id"]):
+            entry = {"task": item["task"], "handoff_id": item["id"], "head": item["head"]}
+            ok, reason = review_satisfied(ctx.store, row["id"], item["task"], item["head"])
+            if not ok:
+                result["skipped"].append({**entry, "reason": reason})
+                continue
+            excluded = _excluded(gov, item["start_tip"], item["head"])
+            if excluded:
+                result["skipped"].append({**entry, "reason": "excluded-path", "paths": excluded})
+                continue
+            tip = current_tip(c, row["id"])["tip"]
+            if gitops.is_ancestor(gov.authority, tip, item["head"]):
+                new = item["head"]
+            else:
+                tree, conflicts = gitops.merge(gov.authority, tip, item["head"])
+                if conflicts:
+                    result["skipped"].append({**entry, "reason": "conflict", "paths": conflicts})
+                    continue
+                new = gitops.commit_tree(gov.authority, tree, (tip, item["head"]), f"starlings: assemble {row['name']}/{item['task']}", _now(ctx), _identity(gov))
+            write_tips(ctx, gov, [lease], [(row, tip, new, "assemble")], batch=batch, operation_id=item["id"])
+            result["included"].append({**entry, "old": tip, "tip": new})
+        result["tip"] = current_tip(c, row["id"])["tip"]
+    finally:
+        _release(ctx, [lease])
+    return "ok", result

@@ -380,6 +380,30 @@ in to managed lanes; otherwise it refuses with `untrusted-policy` or
   `refs/starlings/@tasks/<lane>/<task>`. A task already included in its lane
   takes no further handoff.
 
+### Assembly
+
+`assemble` includes reviewed task handoffs into a lane under the lane lease
+(`managed-lane:<authority>:<lane ID>`). A second assembler of the same lane is
+refused as `lease-held`; lanes are assembled independently. Pending handoffs
+(the latest handoff of each active assignment whose task is not yet included)
+are taken in handoff order. A handoff is included only when its exact head
+has a passing review (see the review seam below), touches no path the
+policy's `[assembly] excluded` globs name, and merges cleanly with the lane
+tip: a head that descends from the tip becomes the tip, otherwise a merge
+commit of tip and head does. Each inclusion is its own compare-and-swap tip
+write whose operation ID is the handoff ID, which is how a task is known to
+be included. A writer whose lease was taken over fails the swap
+(`lane-moved`) or the record (`lease-lost`) and records nothing; an
+interrupted write is finished by the next lease holder. Skipped handoffs
+stay pending with `unreviewed`, `review-not-passed`, `excluded-path` or
+`conflict`. A parked or staged lane is not assembled.
+
+**Review seam.** `review_satisfied(store, lane_id, task, head)` answers
+`(ok, reason)`: at least one recorded reviewer of the exact lane, task and
+head, and every recorded verdict `pass` (`principals.record_review` already
+refuses the head's authors). Review binding replaces this function without
+changing its callers.
+
 ### Publication
 
 - With `publication = "mirror"` (managed lanes under a mirror authority),
