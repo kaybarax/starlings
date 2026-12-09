@@ -385,6 +385,45 @@ class GroupPublicationTests(GroupPublishCase):
         self.assertEqual(self.remote("refs/heads/dev"), self.base)
         self.assertIsNone(self.remote(REMOTE_LANE))
 
+    def test_a_lane_already_published_beyond_its_staged_tip_is_verified_and_the_target_published_alone(self):
+        # Stage group, then the lane advances legitimately and publish_lanes
+        # publishes the later tip, which contains the staged tip.
+        advanced = self.beyond(self.ledger_tip, "ledger advances after the group stage")
+        self.authority.move_lane("ledger", advanced)
+        status, lanes = managed_lanes.publish_lanes(self.authority.ctx, str(self.repository))
+        self.assertEqual(status, "ok")
+        self.assertIn({"lane": "ledger", "branch": "lanes/ledger", "tip": advanced, "remote_before": None}, lanes["published"])
+        self.assertEqual(self.remote(REMOTE_LANE), advanced)
+        result = self.publish()
+        self.assertEqual(result["state"], "applied")
+        self.assertEqual(self.remote("refs/heads/dev"), self.candidate["commit_id"])
+        # The lane branch is verified, never pushed back to the staged tip.
+        self.assertEqual(self.remote(REMOTE_LANE), advanced)
+        self.assertEqual(set(result["outcome"]["push"]["refs"]), {"refs/heads/dev"})
+        self.assertEqual(result["updates"], [
+            {"ref": "refs/heads/dev", "remote": "refs/heads/dev", "new": self.candidate["commit_id"], "old": self.base},
+            {"ref": LANE_REF, "remote": REMOTE_LANE, "new": advanced, "old": advanced, "staged": self.ledger_tip},
+        ])
+        self.assertEqual(result["outcome"]["lanePublications"], [])
+        last = managed_lanes.last_publication(self.store.connection, "ledger")
+        self.assertEqual(last["tip"], advanced)
+        # The next sync verification finds the branch where the authority published it.
+        status, verified = managed_lanes.verify_lanes(self.authority.ctx, str(self.repository))
+        self.assertEqual((status, verified["parked"]), ("ok", []))
+        self.assertEqual(self.publish()["id"], result["id"])
+
+    def test_a_verified_lane_whose_target_push_is_rejected_is_not_applied(self):
+        advanced = self.beyond(self.ledger_tip, "ledger advances after the group stage")
+        self.authority.move_lane("ledger", advanced)
+        managed_lanes.publish_lanes(self.authority.ctx, str(self.repository))
+        (self.upstream / "refs" / "heads" / "dev.lock").write_text("held\n")
+        with self.assertRaises(GroupError) as caught:
+            self.publish()
+        self.assertEqual(caught.exception.reason, "not-applied")
+        self.assertEqual((self.remote("refs/heads/dev"), self.remote(REMOTE_LANE)), (self.base, advanced))
+        (self.upstream / "refs" / "heads" / "dev.lock").unlink()
+        self.assertEqual(self.publish()["state"], "applied")
+
     def test_a_lost_lane_lease_is_caught_right_before_the_push(self):
         def take_lane_leases(name, data):
             if name == "group-before-push":
