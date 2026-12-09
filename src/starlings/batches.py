@@ -10,7 +10,7 @@ from . import gitops, provenance, release_windows
 from .contracts import Assembly, Candidate
 from .policy import lane_mode, managed_topology, parse
 from .state import prepare as prepare_state
-from .store import LeaseHeld, LeaseLost, RequestConflict, Store
+from .store import LeaseHeld, LeaseLost, RequestConflict, Store, request_digest
 
 EXIT = {"ok": 0, "invalid": 2, "conflict": 3, "pending": 4, "parked": 5, "blocked": 5, "stale": 6, "failed": 7}
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
@@ -109,11 +109,19 @@ RELEASE_FORM = ["release"]
 
 
 def managed_batch_kind(c, b):
-    """``release`` or ``landing`` for a batch prepared under a managed-lane policy, None for a batch-lane batch."""
+    """``release`` or ``landing`` for a batch prepared under a managed-lane policy, None for a batch-lane batch.
+
+    Decided by the recorded prepare request, never by lane names: a release
+    batch's request is exactly the release form, while a landing batch's also
+    names the stage it lands (so a managed lane named ``release`` still has a
+    landing batch). A batch whose request matches neither is a landing batch,
+    which only its open stage can make land.
+    """
     if not lane_mode(json.loads(b["policy"])).managed:
         return None
-    names = [row["name"] for row in c.execute("SELECT name FROM lanes WHERE batch = ? ORDER BY position", (b["name"],)).fetchall()]
-    return "release" if names == RELEASE_FORM else "landing"
+    row = c.execute("SELECT digest FROM requests WHERE scope = 'batch-prepare' AND key = ?", (b["name"],)).fetchone()
+    release = request_digest({"authority": b["authority"], "lanes": RELEASE_FORM, "policy_digest": b["policy_digest"]})
+    return "release" if row is not None and row["digest"] == release else "landing"
 
 
 def landing_lane(c, b):

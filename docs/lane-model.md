@@ -110,8 +110,11 @@ mode = "managed"
     `run`, `check` and `promote` apply to it, so a release under `[lanes]`
     goes through the same plan, run, check and promote path, signed receipt
     and journalled promotion as any other release, and `starlings release`
-    runs that chain end to end on a mirror authority. A managed lane named
-    `release` is landed by its lane ID.
+    runs that chain end to end on a mirror authority. `--lanes release`
+    always means the release batch, so a managed lane named `release` is
+    landed by its lane ID (`--lanes <lane ID>`). A batch's kind is decided by
+    its recorded prepare request, which for a landing batch also names the
+    stage it lands, never by its lane names.
   - The name or ID of one managed lane with an open stage prepares that
     lane's landing batch (see "Landing a single lane" below). Only `stage`,
     staging planning, `run`, `check` and `promote` apply to it.
