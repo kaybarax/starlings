@@ -8,6 +8,10 @@ import unittest
 
 from starlings import migrations, store
 
+# Ledger steps after schema 18, which each schema-specific test below pins
+# explicitly; older fixtures only need to reach the current version.
+LATER_STEPS = [(version, store.MIGRATION_NAMES[version - 1]) for version in range(19, store.SCHEMA_VERSION + 1)]
+
 
 class StoreMigrationTests(unittest.TestCase):
     def setUp(self):
@@ -48,12 +52,157 @@ class StoreMigrationTests(unittest.TestCase):
         connection.commit()
         connection.close()
 
+    LANE_TABLES = (
+        "lane_identities", "lane_tips", "lane_owners", "lane_assignments", "lane_dependencies",
+        "lane_stage_groups", "lane_stage_group_members", "lane_ready",
+    )
+
+    def schema18(self):
+        connection = sqlite3.connect(self.path)
+        for statement in store._schema_statements(store.SCHEMA_V18):
+            connection.execute(statement)
+        connection.execute("CREATE UNIQUE INDEX operations_idempotency_key_unique ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL")
+        connection.execute("INSERT INTO schema_version(version) VALUES (18)")
+        connection.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO schema_migrations(version,name) VALUES (18,'initialize-schema-18')")
+        connection.execute("INSERT INTO batches VALUES ('b1', 'project', '/authority.git', '/mirror.git', 'staging', 'release', 'policy-digest', '{}', 'base', '', 1)")
+        connection.execute("INSERT INTO lanes(batch, name, position, tip) VALUES ('b1', 'ledger', 0, 'commit-a')")
+        connection.commit()
+        connection.close()
+
+    def test_schema18_to19_adds_durable_lane_tables_and_keeps_batch_lanes(self):
+        self.schema18()
+        preview = store.migration_preview(self.path)
+        self.assertEqual((preview["from_version"], preview["to_version"]), (18, store.SCHEMA_VERSION))
+        self.assertEqual(preview["steps"][0], 18)
+        with store.Store(self.path) as migrated:
+            connection = migrated.connection
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertLessEqual(set(self.LANE_TABLES), tables)
+            self.assertEqual(tuple(connection.execute("SELECT batch, name, tip FROM lanes").fetchone()), ("b1", "ledger", "commit-a"))
+            ledger = [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")]
+            self.assertEqual(ledger[:2], [(18, "initialize-schema-18"), (19, "add-durable-lane-tables")])
+        backups = list((self.root / "migration-backups").glob("*.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        backup = sqlite3.connect(backups[0])
+        self.assertEqual(backup.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+        self.assertFalse({row[0] for row in backup.execute("SELECT name FROM sqlite_master WHERE type='table'")} & set(self.LANE_TABLES))
+        backup.close()
+
+    def test_schema18_to19_step_failure_rolls_back_without_lane_tables(self):
+        self.schema18()
+
+        def fail(point, step):
+            if step["from_version"] == 18:
+                raise RuntimeError("injected lane migration failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected lane"):
+            store.Store(self.path, _migration_hook=fail)
+        raw = sqlite3.connect(self.path)
+        self.assertEqual(raw.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+        names = {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")}
+        self.assertFalse({name for name in names if name.startswith("lane_")})
+        self.assertEqual(raw.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 18)
+        raw.close()
+        with store.Store(self.path) as resumed:
+            self.assertEqual(resumed.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
+
+    def test_lane_tables_keep_durable_identity_history_and_order(self):
+        with store.Store(self.path) as current:
+            c = current.connection
+            c.execute("INSERT INTO lane_identities VALUES ('lane-1', '/authority.git', 'ledger', 'coordinator', 1)")
+            c.execute("INSERT INTO lane_identities VALUES ('lane-2', '/authority.git', 'reports', 'coordinator', 1)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_identities VALUES ('lane-3', '/authority.git', 'ledger', 'coordinator', 2)")
+            c.execute("INSERT INTO lane_identities VALUES ('lane-3', '/other.git', 'ledger', 'coordinator', 2)")
+            # Tip history: the first entry has no predecessor; later ones must name one.
+            c.execute("INSERT INTO lane_tips VALUES ('lane-1', 1, 'tip-a', NULL, 'initialize', 'b1', NULL, 1)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_tips VALUES ('lane-1', 2, 'tip-b', NULL, 'assemble', 'b1', NULL, 2)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_tips VALUES ('lane-1', 2, 'tip-b', 'tip-a', 'push', 'b1', NULL, 2)")
+            c.execute("INSERT INTO lane_tips VALUES ('lane-1', 2, 'tip-b', 'tip-a', 'assemble', 'b1', NULL, 2)")
+            c.execute("INSERT INTO lane_tips VALUES ('lane-1', 3, 'tip-c', 'tip-b', 'refresh', 'b2', 'op-1', 3)")
+            # Ownership moves between harnesses without a new lane.
+            c.execute("INSERT INTO lane_owners VALUES ('lane-1', 1, 'principal-a', 'harness-x', 'created', 1)")
+            c.execute("INSERT INTO lane_owners VALUES ('lane-1', 2, 'principal-b', 'harness-y', 'reassigned', 2)")
+            c.execute("INSERT INTO lane_owners VALUES ('lane-2', 1, 'principal-b', 'harness-y', 'created', 2)")
+            # Reassigning a task supersedes its assignment exactly once.
+            c.execute("INSERT INTO lane_assignments VALUES ('as-1', 'lane-1', 'task-a', 'principal-a', 'harness-x', 'tip-b', NULL, 2)")
+            c.execute("INSERT INTO lane_assignments VALUES ('as-2', 'lane-1', 'task-a', 'principal-b', 'harness-y', 'tip-b', 'as-1', 3)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_assignments VALUES ('as-3', 'lane-1', 'task-a', 'principal-c', NULL, 'tip-b', 'as-1', 4)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_assignments VALUES ('as-4', 'lane-1', 'task-a', 'principal-c', NULL, 'tip-b', 'as-4', 4)")
+            # Dependencies are cross-lane only and withdrawn rather than deleted.
+            c.execute("INSERT INTO lane_dependencies VALUES ('lane-2', 'task-r', 'lane-1', 'task-a', 3, NULL)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_dependencies VALUES ('lane-1', 'task-b', 'lane-1', 'task-a', 3, NULL)")
+            c.execute("UPDATE lane_dependencies SET withdrawn = 4 WHERE lane_id = 'lane-2'")
+            # Atomic stage groups: one name per authority and an ordered member list.
+            c.execute("INSERT INTO lane_stage_groups VALUES ('group-1', '/authority.git', 'release-pair', 'coordinator', 3, NULL)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_stage_groups VALUES ('group-2', '/authority.git', 'release-pair', 'coordinator', 3, NULL)")
+            c.execute("INSERT INTO lane_stage_group_members VALUES ('group-1', 'lane-1', 0)")
+            c.execute("INSERT INTO lane_stage_group_members VALUES ('group-1', 'lane-2', 1)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_stage_group_members VALUES ('group-1', 'lane-3', 1)")
+            # First-ready order is a durable sequence per exact tip and target head.
+            c.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES ('lane-2', 'tip-r', 'refs/heads/dev', 'head-1', 5)")
+            c.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES ('lane-1', 'tip-c', 'refs/heads/dev', 'head-1', 5)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO lane_ready(lane_id, tip, target_ref, target_head, first_ready) VALUES ('lane-1', 'tip-c', 'refs/heads/dev', 'head-1', 6)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("UPDATE lane_ready SET cleared = 7 WHERE lane_id = 'lane-1'")
+            c.execute("UPDATE lane_ready SET cleared = 7, clear_reason = 'tip-moved' WHERE lane_id = 'lane-1'")
+            self.assertEqual([row[0] for row in c.execute("SELECT lane_id FROM lane_ready ORDER BY seq")], ["lane-2", "lane-1"])
+            self.assertEqual(
+                [tuple(row) for row in c.execute("SELECT seq, tip, previous_tip, cause FROM lane_tips WHERE lane_id='lane-1' ORDER BY seq")],
+                [(1, "tip-a", None, "initialize"), (2, "tip-b", "tip-a", "assemble"), (3, "tip-c", "tip-b", "refresh")],
+            )
+            for statement, message in (
+                ("UPDATE lane_identities SET name = 'renamed' WHERE id = 'lane-1'", "lane identities are immutable"),
+                ("DELETE FROM lane_identities WHERE id = 'lane-3'", "lane identities are immutable"),
+                ("UPDATE lane_tips SET tip = 'forged' WHERE lane_id = 'lane-1' AND seq = 3", "append-only"),
+                ("DELETE FROM lane_tips WHERE lane_id = 'lane-1'", "append-only"),
+                ("UPDATE lane_owners SET principal_id = 'forged' WHERE lane_id = 'lane-1'", "append-only"),
+                ("DELETE FROM lane_owners WHERE lane_id = 'lane-1'", "append-only"),
+                ("UPDATE lane_assignments SET principal_id = 'forged' WHERE id = 'as-1'", "append-only"),
+                ("DELETE FROM lane_assignments WHERE id = 'as-2'", "append-only"),
+                ("DELETE FROM lane_dependencies", "withdrawn, not deleted"),
+                ("DELETE FROM lane_stage_groups", "closed, not deleted"),
+                ("UPDATE lane_stage_group_members SET position = 5 WHERE lane_id = 'lane-1'", "immutable"),
+                ("DELETE FROM lane_stage_group_members", "immutable"),
+                ("DELETE FROM lane_ready", "cleared, not deleted"),
+            ):
+                with self.subTest(statement=statement):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, message):
+                        c.execute(statement)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY"):
+                c.execute("INSERT INTO lane_tips VALUES ('missing-lane', 1, 'tip-x', NULL, 'initialize', NULL, NULL, 1)")
+
+    def test_tampered_lane_trigger_is_refused(self):
+        with store.Store(self.path):
+            pass
+        raw = sqlite3.connect(self.path)
+        raw.execute("DROP TRIGGER lane_tips_no_update")
+        raw.commit()
+        raw.close()
+        with self.assertRaisesRegex(ValueError, "unsupported views or triggers"):
+            store.Store(self.path)
+        raw = sqlite3.connect(self.path)
+        raw.execute("CREATE TRIGGER lane_tips_no_update BEFORE UPDATE ON lane_tips BEGIN SELECT 1; END")
+        raw.commit()
+        raw.close()
+        with self.assertRaisesRegex(ValueError, "unsupported views or triggers"):
+            store.Store(self.path)
+
     def test_schema16_to18_adds_attempt_and_trunk_candidate_tables(self):
         self.schema16()
         preview = store.migration_preview(self.path)
         self.assertEqual(preview["from_version"], 16)
-        self.assertEqual(preview["to_version"], 18)
-        self.assertEqual(preview["steps"], [16, 17])
+        self.assertEqual(preview["to_version"], store.SCHEMA_VERSION)
+        self.assertEqual(preview["steps"], list(range(16, store.SCHEMA_VERSION)))
         with store.Store(self.path) as migrated:
             connection = migrated.connection
             connection.execute("PRAGMA foreign_keys=OFF")
@@ -68,7 +217,7 @@ class StoreMigrationTests(unittest.TestCase):
                     connection.execute(f"DELETE FROM {table} WHERE run_id='attempt-run'")
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute("INSERT INTO run_attempt_outcomes VALUES ('attempt-run','journey',2,'{}','" + "c" * 64 + "',3)")
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
 
     @staticmethod
     def drop_schema14_resolution(connection):
@@ -78,7 +227,17 @@ class StoreMigrationTests(unittest.TestCase):
         connection.execute("DROP TABLE provenance_park_resolutions")
 
     @staticmethod
+    def drop_schema19(connection):
+        connection.execute("PRAGMA foreign_keys=OFF")
+        for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'lane\\_%' ESCAPE '\\'").fetchall():
+            connection.execute(f"DROP TRIGGER {name}")
+        for name in ("lane_ready", "lane_stage_group_members", "lane_stage_groups", "lane_dependencies",
+                     "lane_assignments", "lane_owners", "lane_tips", "lane_identities"):
+            connection.execute(f"DROP TABLE {name}")
+
+    @staticmethod
     def drop_schema18(connection):
+        StoreMigrationTests.drop_schema19(connection)
         for name in (
             "trunk_candidate_inputs_no_update", "trunk_candidate_inputs_no_delete",
             "trunk_candidates_no_update", "trunk_candidates_no_delete",
@@ -315,7 +474,7 @@ class StoreMigrationTests(unittest.TestCase):
         source.close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertIn("provenance_active_baselines", store._tables(connection))
             self.assertEqual(connection.execute("SELECT count(*) FROM provenance_active_baselines").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT count(*) FROM audit_events").fetchone()[0], 0)
@@ -326,7 +485,7 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
         with store.Store(self.path) as reopened:
-            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
         backups = list((self.root / "migration-backups").glob("*.sqlite3"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
@@ -352,8 +511,8 @@ class StoreMigrationTests(unittest.TestCase):
             connection = migrated.connection
             row = connection.execute("SELECT * FROM promotions WHERE id='promotion-old'").fetchone()
             self.assertEqual((row["receipt_id"], row["proof_kind"], row["proof_id"], row["record_id"], row["record"]), ("receipt-a", "ci-receipt", "receipt-a", "promotion:old", '{"kind":"promotion"}'))
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
-            self.assertEqual([tuple(item) for item in connection.execute("SELECT version,name FROM schema_migrations ORDER BY version")], [(14, "initialize-schema-14"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")])
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
+            self.assertEqual([tuple(item) for item in connection.execute("SELECT version,name FROM schema_migrations ORDER BY version")], [(14, "initialize-schema-14"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS])
 
     def test_schema15_to16_preserves_c19_proofs_receipts_and_promotions(self):
         self.schema6().close()
@@ -371,7 +530,7 @@ class StoreMigrationTests(unittest.TestCase):
             connection.execute("INSERT INTO schema_migrations(version,name) VALUES (15,'initialize-schema-15')")
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(tuple(connection.execute("SELECT id,record FROM approval_authorizations").fetchone()), ("approval-auth-old", '{"kind":"approval-authorization"}'))
             row = connection.execute("SELECT id,proof_kind,proof_id,receipt_id,record FROM promotions").fetchone()
             self.assertEqual(tuple(row), ("promotion-old", "ci-receipt", "receipt-a", "receipt-a", '{"kind":"promotion"}'))
@@ -383,14 +542,14 @@ class StoreMigrationTests(unittest.TestCase):
         self.schema7().close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(
                 tuple(connection.execute("SELECT id, details FROM authority_journal WHERE id = 'schema7-row'").fetchone()),
                 ("schema7-row", "{}"),
             )
             self.assertEqual(
                 [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                [(7, "initialize-schema-7"), (8, "create-durable-operations"), (9, "add-operation-idempotency-keys"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")],
+                [(7, "initialize-schema-7"), (8, "create-durable-operations"), (9, "add-operation-idempotency-keys"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS],
             )
             self.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
         backups = list((self.root / "migration-backups").glob("*.sqlite3"))
@@ -402,7 +561,7 @@ class StoreMigrationTests(unittest.TestCase):
         self.schema8_with_operation().close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             row = connection.execute(
                 "SELECT id, state, request_digest, request_json, idempotency_key FROM operations WHERE id = 'op_historical'"
             ).fetchone()
@@ -413,7 +572,7 @@ class StoreMigrationTests(unittest.TestCase):
             ))
             self.assertEqual(
                 [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                [(8, "initialize-schema-8"), (9, "add-operation-idempotency-keys"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")],
+                [(8, "initialize-schema-8"), (9, "add-operation-idempotency-keys"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS],
             )
 
     def test_schema9_migration_preserves_existing_idempotency_and_legacy_ledger_marker(self):
@@ -449,21 +608,21 @@ class StoreMigrationTests(unittest.TestCase):
             connection.execute("INSERT INTO schema_migrations(version, name) VALUES (9, 'initialize-schema-9')")
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(tuple(connection.execute("SELECT id, idempotency_key, state FROM operations WHERE id = 'op-nine'").fetchone()), ("op-nine", "key-nine", "accepted"))
-            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(9, "initialize-schema-9"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")])
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(9, "initialize-schema-9"), (10, "add-audit-events"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS])
 
     def test_schema10_migration_adds_release_and_provenance_storage_as_one_transition(self):
         self.schema10().close()
         preview = store.migration_preview(self.path)
-        self.assertEqual(preview["steps"], [10, 11, 12, 13, 14, 15, 16, 17])
+        self.assertEqual(preview["steps"], list(range(10, store.SCHEMA_VERSION)))
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(tuple(connection.execute("SELECT id, record FROM audit_events WHERE id = 'audit-old'").fetchone()), ("audit-old", "{}"))
             self.assertEqual(
                 [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                [(10, "initialize-schema-10"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")],
+                [(10, "initialize-schema-10"), (11, "add-release-windows-and-provenance"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS],
             )
             connection.execute(
                 "INSERT INTO provenance_baselines(record_id, authority, target_ref, baseline_head, record_json, created) VALUES ('base-1', 'authority', 'refs/heads/main', 'head-a', '{}', 1)"
@@ -485,38 +644,38 @@ class StoreMigrationTests(unittest.TestCase):
         self.schema11().close()
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(tuple(connection.execute("SELECT id, state, version FROM release_windows WHERE id = 'window-old'").fetchone()), ("window-old", "ambiguous", 2))
             self.assertEqual(tuple(connection.execute("SELECT record_id, baseline_head FROM provenance_baselines").fetchone()), ("baseline-old", "b" * 40))
             self.assertEqual(tuple(connection.execute("SELECT record_id, candidate_commit FROM staged_candidate_provenance").fetchone()), ("provenance-old", "c" * 40))
-            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(11, "initialize-schema-11"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")])
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(11, "initialize-schema-11"), (12, "freeze-release-window-inputs"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_direct_populated_schema12_migration_preserves_active_pointer_and_window(self):
         preview = self.schema12_direct()
-        self.assertEqual(preview["steps"], [12, 13, 14, 15, 16, 17])
+        self.assertEqual(preview["steps"], list(range(12, store.SCHEMA_VERSION)))
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(tuple(connection.execute("SELECT id, state FROM release_windows WHERE id='window-12'").fetchone()), ("window-12", "ambiguous"))
             self.assertEqual(tuple(connection.execute("SELECT window_id, inputs_json FROM release_window_inputs").fetchone()), ("window-12", "{}"))
             self.assertEqual(tuple(connection.execute("SELECT authority, target_ref, record_id, version FROM provenance_active_baselines").fetchone()), ("/authority.git", "refs/heads/main", "baseline-12", 4))
             self.assertEqual(connection.execute("SELECT count(*) FROM provenance_parks").fetchone()[0], 0)
-            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(12, "initialize-schema-12"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")])
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")], [(12, "initialize-schema-12"), (13, "park-unexplained-provenance-heads"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS])
 
     def test_direct_populated_schema13_migration_preserves_park_and_initializer_ledger(self):
         preview = self.schema13_direct()
-        self.assertEqual(preview["steps"], [13, 14, 15, 16, 17])
+        self.assertEqual(preview["steps"], list(range(13, store.SCHEMA_VERSION)))
         with store.Store(self.path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(
                 tuple(connection.execute("SELECT park_id, authority, target_ref, expected_head, observed_head, baseline_record_id, baseline_version FROM provenance_parks").fetchone()),
                 ("provenance-park:" + "a" * 64, "/authority.git", "refs/heads/main", "b" * 40, "c" * 40, "baseline-provenance:" + "d" * 64, 3),
             )
             self.assertEqual(
                 [tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations ORDER BY version")],
-                [(13, "initialize-schema-13"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs")],
+                [(13, "initialize-schema-13"), (14, "add-reviewed-provenance-park-resolutions"), (15, "add-approval-only-authorization-proofs"), (16, "add-test-weakening-authorization"), (17, "record-immutable-run-attempts"), (18, "record-trunk-candidate-inputs-and-outputs"), *LATER_STEPS],
             )
 
     def test_malformed_schema7_operation_table_collision_is_refused_before_backup(self):
@@ -543,7 +702,7 @@ class StoreMigrationTests(unittest.TestCase):
         preview = store.migration_preview(self.path)
         self.assertEqual(preview, store.migration_preview(self.path))
         self.assertEqual(self.path.read_bytes(), before_preview)
-        self.assertEqual(preview["steps"], [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+        self.assertEqual(preview["steps"], list(range(6, store.SCHEMA_VERSION)))
         self.assertNotEqual(preview["input_digest"], preview["output_digest"])
         with store.Store(self.path):
             pass
@@ -571,7 +730,7 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertNotIn("schema_migrations", {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")})
         raw.close()
         with store.Store(self.path) as migrated:
-            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(migrated.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
         self.assertEqual(len(list((self.root / "migration-backups").glob("*.sqlite3"))), 1)
 
     def test_injected_step_failure_rolls_back_and_preserves_recoverable_backup(self):
@@ -663,11 +822,11 @@ class StoreMigrationTests(unittest.TestCase):
     def test_new_empty_store_initializes_and_backup_symlink_collision_refuses(self):
         self.path.touch(mode=0o600)
         with store.Store(self.path) as initialized:
-            self.assertEqual(initialized.connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(initialized.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
             self.assertEqual(initialized.connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-            self.assertEqual(tuple(initialized.connection.execute("SELECT version, name FROM schema_migrations").fetchone()), (18, store.INITIAL_SCHEMA_NAME))
+            self.assertEqual(tuple(initialized.connection.execute("SELECT version, name FROM schema_migrations").fetchone()), (store.SCHEMA_VERSION, store.INITIAL_SCHEMA_NAME))
         with store.Store(self.path) as reopened:
-            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
+            self.assertEqual(reopened.connection.execute("SELECT version FROM schema_version").fetchone()[0], store.SCHEMA_VERSION)
 
         self.path.unlink()
         self.schema6().close()

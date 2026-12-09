@@ -172,3 +172,30 @@ from. `lanes.aligned_boundary` and `lanes.mode_change_allowed` add the reason
 codes `release-behind-integration`, `lane-unintegrated`,
 `lane-open-assignments` and `lane-parked`. Every aligned boundary is a batch
 end; a batch end with carried work is not aligned.
+
+## Lane state tables
+
+**Implemented:** store schema 19, migration `add-durable-lane-tables`
+(tests in `tests/test_store_migrations.py`). **Design:** the commands that
+write these tables.
+
+The durable lane model is stored in eight tables. They are additive: the
+batch-scoped 0.2 `lanes` table keeps its shape and meaning.
+
+| Table | Holds | Mutability |
+| --- | --- | --- |
+| `lane_identities` | Lane ID, authority, name (unique per authority), creator | Immutable |
+| `lane_tips` | Ordered tip history per lane: sequence, tip, previous tip (required after the first entry), cause (`initialize`, `assemble`, `resolve`, `refresh`, `accept-external`), batch and operation | Append-only |
+| `lane_owners` | Ordered owner history per lane: principal, harness label, reason | Append-only |
+| `lane_assignments` | Task assignments: lane, task, principal, harness label and the exact lane tip the task starts from; a reassignment supersedes exactly one earlier assignment | Append-only |
+| `lane_dependencies` | Cross-lane task prerequisites (a lane never depends on itself) | Withdrawn by timestamp, never deleted |
+| `lane_stage_groups` | Named atomic stage groups, one name per authority | Closed by timestamp, never deleted |
+| `lane_stage_group_members` | Ordered lane members of a group | Immutable |
+| `lane_ready` | First-ready records: a durable sequence per exact lane tip, target ref and target head | Cleared with a reason, never deleted |
+
+Update and delete guards are SQLite triggers; the Store refuses to open a
+database whose triggers or table definitions differ from the expected
+schema. The current tip and owner of a lane are the highest-sequence rows; no
+mutable copy is kept that could disagree with the history. Cycle detection,
+readiness ordering and group membership rules are enforced by the code that
+writes these rows, not by the schema alone.

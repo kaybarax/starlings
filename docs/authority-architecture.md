@@ -15,7 +15,7 @@ The implemented cooperative modules are: `service.py` (the `AuthorityService` di
 | Concern | Existing owner to retain behind service | Evidence in current source |
 |---|---|---|
 | Policy parsing/trust and effective policy | `policy.py`, `verifier.py` | trust/plan paths and policy validation |
-| State schema, transactions, request records and leases | `store.py` | schema-18 tables (see [versioning.md](versioning.md)) including durable operation records, idempotency keys, append-only audit events, release windows, provenance records and trunk candidate records, ordered migration steps, `BEGIN IMMEDIATE`, request replay, lease fence |
+| State schema, transactions, request records and leases | `store.py` | schema-19 tables (see [versioning.md](versioning.md)) including durable operation records, idempotency keys, append-only audit events, release windows, provenance records and trunk candidate records, ordered migration steps, `BEGIN IMMEDIATE`, request replay, lease fence |
 | Task/lane/dependency/candidate assembly and staging | `batches.py` | batch owner operations and ref coordination |
 | Git object/ref compare-and-swap | `gitops.py` | protected ref transactions |
 | Check plan, receipt assessment and verification | `verifier.py` | deterministic plan and receipt checks |

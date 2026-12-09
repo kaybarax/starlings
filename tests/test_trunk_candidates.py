@@ -451,8 +451,8 @@ class TrunkCandidateFlowTests(unittest.TestCase):
             finally:
                 connection.close()
             with Store(path) as upgraded:
-                self.assertEqual(upgraded.connection.execute("SELECT version FROM schema_version").fetchone()[0], 18)
-                self.assertEqual(SCHEMA_VERSION, 18)
+                self.assertEqual(upgraded.connection.execute("SELECT version FROM schema_version").fetchone()[0], SCHEMA_VERSION)
+                self.assertGreaterEqual(SCHEMA_VERSION, 18)
                 self.assertIn("trunk_candidate_plan_bindings", {row[0] for row in upgraded.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")})
                 upgraded.connection.execute("PRAGMA foreign_keys=OFF")
                 upgraded.connection.execute(
