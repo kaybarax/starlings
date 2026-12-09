@@ -232,9 +232,11 @@ def session_token(args, environment=None):
     must not run the command with every account role. The variable is read
     from ``environment`` (a copy of the process environment by default) and
     the process environment is never changed, so an in-process caller of
-    ``main`` keeps its variables; no Git, ssh or credential-helper child
-    inherits the token because every child environment Starlings builds
-    drops it (``gitops.SECRET_ENVIRONMENT``).
+    ``main`` keeps its variables. No child process inherits the token: Git
+    and upstream commands, the signer and the GitHub adapter build their own
+    environments without it, the docker and colima probes pass
+    ``gitops.without_secrets()``, and a policy ``pass`` list never forwards
+    it to a check (``gitops.SECRET_ENVIRONMENT``).
     """
     path = getattr(args, "session_file", None)
     env = dict(os.environ if environment is None else environment).pop(SESSION_ENV, None)

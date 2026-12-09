@@ -244,6 +244,28 @@ class PortTests(LaneCliCase):
                 main(["--json", *argv, "--state-dir", str(self.fixture.state), "--directory", str(self.fixture.project)])
                 self.assertEqual(os.environ.get(service_lanes_env()), self.sessions["worker-a"])
 
+    def test_no_probe_or_check_child_inherits_the_session_variable(self):
+        from starlings import cli as cli_module, runner
+
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append((argv[1], kwargs.get("env")))
+            return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.dict(os.environ, {service_lanes_env(): "secret-token-value", "KEPT": "1"}), \
+                mock.patch("shutil.which", return_value="/bin/true"), mock.patch("subprocess.run", side_effect=run):
+            runner.docker("info")
+            cli_module.colima_probe()
+            check_env = runner.candidate_environment(Path("/job"), {"pass": [service_lanes_env(), "KEPT"]})
+        self.assertEqual([name for name, _ in seen], ["info", "status"])
+        for _, env in seen:
+            self.assertIsNotNone(env)
+            self.assertNotIn(service_lanes_env(), env)
+            self.assertEqual(env["KEPT"], "1")
+        self.assertNotIn(service_lanes_env(), check_env)
+        self.assertEqual(check_env["KEPT"], "1")
+
     def test_a_lane_that_is_not_ready_is_not_reported_as_parked(self):
         self.open("alpha")
         status, error = self.refused("lanes", "ready", "b1", "alpha")

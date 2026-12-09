@@ -190,7 +190,8 @@ def docker(*args, timeout=60):
     binary = docker_binary()
     if binary is None:
         raise FileNotFoundError("docker")
-    return subprocess.run([binary, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    return subprocess.run([binary, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, check=False,
+                          env=gitops.without_secrets())
 
 
 def guest_status(image):
@@ -237,7 +238,8 @@ def candidate_environment(job, settings=None):
     for key in ("LANG", "LC_ALL"):
         env[key] = os.environ.get(key, "C")
     for name in settings.get("pass", []):
-        if name in os.environ:
+        # A policy pass list never forwards a bearer secret of the calling command.
+        if name in os.environ and name not in gitops.SECRET_ENVIRONMENT:
             env[name] = os.environ[name]
     return env
 
