@@ -27,7 +27,12 @@ new head. The publication holds every target lease
 policy, and runs only when the trusted policy opts in to managed lanes with
 a mirror authority. Only ``promote`` writes the release branch: a group
 writes the integration target and publishes its members' own lane branches,
-nothing else, and every ref only fast-forwards.
+nothing else, and every ref only fast-forwards. Only ``promote`` advances a
+gated target either: when the trusted policy's staging gate is protected (a
+scope other than ``none``, or required approvals, the rule ``stage`` applies),
+both steps refuse with ``gated-target`` and write nothing. A stage that closes
+``applied`` also ends, as ``landed``, every open single-lane stage whose tip
+the new target contains.
 
 Both steps follow the promotion and upstream journal discipline. Intent is
 committed to ``lane_group_publications`` before the write; the outcome is
@@ -55,7 +60,7 @@ import secrets
 from . import enforcement, gitops, managed_lanes, promotion, provenance, release_windows, stage_groups, upstream
 from .batches import Failure, _guard_staging_provenance, default_owner, stage_write_admission
 from .contracts import Assembly, Candidate, name as contract_name
-from .policy import effective_targets, lane_mode, managed_topology
+from .policy import effective_targets, gate_required, lane_mode, managed_topology
 from .stage_groups import GroupError
 from .store import LeaseHeld, LeaseLost
 from .verifier import current_trust, trusted_policy
@@ -233,6 +238,69 @@ def _governing(ctx, context, value, *, publish, audit_kwargs):
     return trusted["digest"], policy
 
 
+def _refuse_gated_target(store, context, value, policy, audit_kwargs, *, nothing):
+    """Refuse a group write or publication of an integration target the trusted policy gates.
+
+    The rule is the batch-lane ``stage``'s: a staging gate whose scope is not
+    ``none``, or that requires approvals, is a protected gate, and only
+    ``promote`` advances a gated target, after a complete recheck of a passed
+    receipt. A group has no plan, receipt or promotion of its own, so it
+    refuses, audited once, before any journal row or write. Fails closed: a
+    gate that cannot be read counts as protected.
+    """
+    if not gate_required(policy, "staging"):
+        return
+    gates = policy.get("gates") if isinstance(policy, dict) else None
+    gate = gates.get("staging") if isinstance(gates, dict) else None
+    gate = gate if isinstance(gate, dict) else {}
+    scope, approvals = gate.get("scope", "unreadable"), gate.get("approvals", 0)
+    _refuse(store, context, value, GroupError(
+        "policy_denied",
+        f"the trusted policy gates {value['target_ref']}: staging gate scope is {scope} with {approvals} required approval(s); "
+        f"only starlings promote advances a gated target, after a complete recheck of a passed receipt; {nothing}",
+        "gated-target", {"target": value["target_ref"], "scope": scope, "approvals": approvals}), **audit_kwargs)
+
+
+def _both(*callbacks):
+    """One ``also`` callback for ``_close`` that runs each given callback in the same transaction, or None."""
+    callbacks = [callback for callback in callbacks if callback is not None]
+    if not callbacks:
+        return None
+
+    def run(connection):
+        for callback in callbacks:
+            callback(connection)
+    return run
+
+
+def _landed_stage_writer(ctx, value, outcome):
+    """An ``also`` callback for a group stage closing ``applied`` that ends contained single-lane stages ``landed``.
+
+    Every open single-lane stage (``lane_stages``) of the group's authority on
+    the same target whose tip the candidate commit contains is ended
+    ``landed`` in the transaction that records the group stage, so status
+    never shows a lane ``staged`` whose work the target already holds. The
+    ended stage IDs are recorded in the outcome as ``landedStages``.
+    """
+    store = ctx.store
+    authority = stage_groups.group(store, value["group_id"])["authority"]
+    rows = store.connection.execute(
+        "SELECT s.id, s.tip FROM lane_stages s JOIN managed_lane_batches b ON b.name = s.batch "
+        "WHERE b.authority = ? AND s.target_ref = ? AND s.ended IS NULL ORDER BY s.created, s.rowid",
+        (authority, value["target_ref"])).fetchall()
+    contained = [row["id"] for row in rows if gitops.is_ancestor(Path(authority), row["tip"], value["commit_id"])]
+    if not contained:
+        return None
+
+    def record(connection):
+        now = store.clock()
+        ended = [stage_id for stage_id in contained if connection.execute(
+            "UPDATE lane_stages SET ended = ?, end_reason = 'landed' WHERE id = ? AND ended IS NULL", (now, stage_id)).rowcount]
+        if ended:
+            outcome["landedStages"] = ended
+    return record
+
+
 def _lane_names(store, value):
     names = {}
     for member in value["members"]:
@@ -389,6 +457,7 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, sec
     repository = Path(authority)
     target = value["target_ref"]
     digest, policy = _governing(ctx, context, value, publish=False, audit_kwargs={})
+    _refuse_gated_target(store, context, value, policy, {}, nothing="nothing was written")
     extra_updates = tuple(tuple(item) for item in extra_updates)
     _validate_updates(extra_updates)
     try:
@@ -429,6 +498,11 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, sec
     if release_permit is not None:
         lease["_release_permit"] = release_permit
     try:
+        # Policy trust takes this lease: the policy checked above must still be the trusted one.
+        current = current_trust(store.connection, authority)
+        if current is None or current["digest"] != digest:
+            _refuse(store, context, value, GroupError("stale_candidate", "the trusted policy changed while the stage waited for its lease; nothing was written; retry",
+                                                      "policy-changed"))
         try:
             provenance.assert_unparked(store, authority, target)
             promotion.ensure_unparked(store.connection, authority, target)
@@ -458,7 +532,7 @@ def stage_group(ctx, context, candidate_id, *, extra_updates=(), owner=None, sec
         outcome = {"transaction": "committed" if applied else "refused", "observed": observed}
         if not applied:
             outcome["detail"] = detail[-500:]
-        also = _provenance_writer(ctx, value, digest, review_ids, outcome) if state == "applied" else None
+        also = _both(_provenance_writer(ctx, value, digest, review_ids, outcome), _landed_stage_writer(ctx, value, outcome)) if state == "applied" else None
         result = _close(store, context, value, publication_id, state, outcome, also=also)
     except LeaseLost as exc:
         raise GroupError("parked_conflict", f"{exc}; reconcile the group stage before retrying", "lease-lost") from exc
@@ -593,6 +667,7 @@ def publish_group(ctx, context, candidate_id, *, owner=None, seconds=600, releas
     if PUBLISH_AUTHORITY not in context.roles:
         _refuse(store, context, value, GroupError("policy_denied", "publishing a group requires the coordinator role"), allowed=False, **audit_kwargs)
     digest, policy = _governing(ctx, context, value, publish=True, audit_kwargs=audit_kwargs)
+    _refuse_gated_target(store, context, value, policy, audit_kwargs, nothing="nothing was pushed")
     url = policy["authority"]["upstream"]
     authority = stage_groups.group(store, value["group_id"])["authority"]
     repository = Path(authority)
@@ -811,7 +886,7 @@ def _applied_records(ctx, context, group_candidate, row, state, outcome, audit_k
         return
     if row["kind"] == "stage":
         review_ids, digest = _stage_journal(ctx.store, row["id"])
-        yield _provenance_writer(ctx, group_candidate, digest, review_ids, outcome)
+        yield _both(_provenance_writer(ctx, group_candidate, digest, review_ids, outcome), _landed_stage_writer(ctx, group_candidate, outcome))
         return
     names = [name for name in (_lane_name(item["ref"]) for item in row["updates"]) if name is not None]
     authority = stage_groups.group(ctx.store, group_candidate["group_id"])["authority"]

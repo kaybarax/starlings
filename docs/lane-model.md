@@ -875,6 +875,21 @@ that call it.
   so it never sees a lane ref as protected. A retry of an applied stage with
   the same updates returns it; with different updates it is an
   `idempotency_conflict`.
+- **Only an ungated target.** Only `promote` advances a gated target, and a
+  group has no plan, receipt or promotion of its own. When the trusted
+  policy's staging gate is protected (a `scope` other than `none`, or
+  `approvals` above 0, the rule batch-lane `stage` applies), both the stage
+  and the publication refuse with `policy_denied` (`gated-target`, status
+  `blocked`, exit 5), audited once, before any journal row, ref write or
+  push; this also covers publishing a stage applied while the gate was off.
+  A gate that cannot be read counts as protected. The stage re-checks under
+  the target lease that the policy it checked is still the trusted one
+  (policy trust takes the same lease) and otherwise refuses as
+  `stale_candidate` (`policy-changed`). `reconcile` and `resolve` still
+  record the outcome of an earlier write, since they write no ref.
+  Whichever path records a stage `applied` also ends, as `landed`, every
+  open single-lane stage of the authority whose tip the combined commit
+  contains, in the same transaction (`landedStages` in the outcome).
 - **Publish.** `group_publish.publish_group(ctx, context, candidate_id, *,
   owner=None, seconds=600, release_permit=None, hook=None)` needs the
   `coordinator` role (the `authority.publish` row), a trusted managed-lane
