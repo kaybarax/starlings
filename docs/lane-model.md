@@ -109,3 +109,66 @@ mode = "managed"
 `starlings.policy.lane_mode` reads the selector and returns
 `LaneMode(mode, schema, publication)`. The tests are in
 `tests/test_lane_policy.py`.
+
+## Batch lifecycle under rolling lanes
+
+**Implemented:** the lifecycle rules in `starlings.lanes` (pure functions over
+observed state; tests in `tests/test_lane_lifecycle.py`). **Design:** wiring
+them to the lane tables and commands.
+
+In managed-lane mode lanes roll: they are not frozen terminally, and a batch
+is one integration episode over durable lanes rather than the lanes'
+lifetime. A batch pins one shared head of the integration target (the staging
+branch, or the trunk under trunk-only) and every lane taking part starts or
+refreshes from that head.
+
+### When a batch ends
+
+A batch may end only when all three hold:
+
+1. no release window on its targets is open, parked, closing or ambiguous;
+2. no stage request of the batch is queued (queued requests keep their
+   durable handles; they reach a terminal outcome or are cancelled, and are
+   never silently moved to another batch); and
+3. no lane has a stage request or staged candidate in flight.
+
+Unintegrated lane work, open assignments and parked lanes do **not** hold a
+batch open. Ending a batch never rewrites a lane ref, discards a tip or
+deletes history. `lanes.batch_end` returns the decision with stable reason
+codes `active-release-window`, `queued-stage-request` and
+`lane-stage-pending`.
+
+### What carries into the next batch
+
+In managed-lane mode **every lane carries**: its ID, tip and tip history,
+owner and ownership history, open assignments (each still bound to the exact
+tip it started from), dependencies and stage-group membership, and parked
+state with its reason. Reviews carry as history; each stays bound to the exact
+head it reviewed and authorizes nothing else. **Readiness does not carry**:
+ready state and first-ready order are bound to an exact lane tip and target
+head, so a lane becomes ready again, with a new first-ready record, against
+the next batch's pinned head. `lanes.carry_over` reports this per lane, and
+refuses while the batch cannot end.
+
+In the default batch mode **nothing carries**: lanes belong to their batch, as
+in 0.2. Work left on an old batch's lane refs stays there and is not moved
+into the next batch.
+
+### Aligned batch boundary
+
+An **aligned batch boundary** is a batch end at which every lane is fully
+integrated and quiet and the targets agree:
+
+- the batch can end (the three conditions above);
+- the release target equals the integration target (staging equals release;
+  under trunk-only this holds trivially because they are one ref); and
+- every lane tip is contained in the integration target, with no open
+  assignment, park or pending stage on any lane.
+
+At an aligned boundary the next batch starts every lane from the same head
+and carries nothing but identity and history. It is the only point at which
+the lane mode may be switched on or off and the point a cutover is taken
+from. `lanes.aligned_boundary` and `lanes.mode_change_allowed` add the reason
+codes `release-behind-integration`, `lane-unintegrated`,
+`lane-open-assignments` and `lane-parked`. Every aligned boundary is a batch
+end; a batch end with carried work is not aligned.
