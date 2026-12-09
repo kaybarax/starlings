@@ -1101,6 +1101,29 @@ class LaneParkResolutionTests(LaneWorkCase):
         with self.fixture.context() as ctx:
             return [json.loads(row["record"]) for row in ctx.store.connection.execute("SELECT record FROM audit_events WHERE event = 'lane-park-resolution' ORDER BY rowid")]
 
+    def test_accepting_outside_movement_follows_the_out_of_band_history_row(self):
+        from starlings.service import AuthorityContext, ModeConfiguration
+
+        tip, outside = self.diverge()
+        # A session principal never satisfies uid-0, whatever roles it holds.
+        worker = AssignmentTests.session(self, "coordinating-session", roles=("worker", "reviewer", "staging"))
+        status, failure = self.call("resolve_lane_park", "alpha", action="accept", context=principals.session_context(authority_context(), worker), reason="operator review")
+        self.assertEqual((status, failure.code, failure.data["requiredRole"], failure.data["rule"]), ("blocked", "policy_denied", "uid-0", "history.accept_out_of_band"))
+        # Neither does any in-process context in enforced mode.
+        enforced = AuthorityContext(ModeConfiguration("enforced", "gen-1", "sha256:" + "b" * 64, "trusted_startup_configuration"),
+                                    principal_id="uid-0-claim", roles=frozenset({"coordinator"}))
+        status, failure = self.call("resolve_lane_park", "alpha", action="accept", context=enforced, reason="operator review")
+        self.assertEqual((status, failure.code, failure.data["requiredRole"]), ("blocked", "policy_denied", "uid-0"))
+        self.assertEqual(self.ok("lane_view", "alpha")["park"]["reason"], "lane-diverged")
+        denials = [event for event in self.audit_events() if event["outcome"] == "denied"]
+        self.assertEqual([event["authorityEvaluations"][0]["requiredAuthority"] for event in denials], ["uid-0", "uid-0"])
+        self.assertEqual([event["authorityEvaluations"][0]["result"] for event in denials], ["not_enforced_cooperative", "denied_role"])
+        # The cooperative local state owner accepts as it would accept out-of-band history, coordinator or not (it is
+        # recorded as the @external author, which needs the worker role).
+        status, accepted = self.resolve("alpha", "accept", roles=("worker",), principal="cooperative-local-owner")
+        self.assertEqual(status, "ok", getattr(accepted, "message", accepted))
+        self.assertEqual(self.ok("lane_view", "alpha")["tip"], outside)
+
     def test_only_a_coordinator_resolves_a_park_and_the_denial_is_audited(self):
         self.diverge()
         status, failure = self.resolve("alpha", "discard", roles=("worker",), principal="worker-9")

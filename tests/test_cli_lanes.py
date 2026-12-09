@@ -360,6 +360,11 @@ class StatusTests(LaneCliCase):
         gamma = self.lane(self.ok("lanes", "status"), "gamma")
         self.assertEqual((gamma["state"], gamma["park"]["reason"]), ("parked", "lane-diverged"))
         self.assertIn("parked as lane-diverged", self.ok("lanes", "explain", "gamma")["summary"][1])
+        # Accepting the outside commit is an out-of-band history acceptance: a session never may.
+        self.mint("coordinating-session", ["staging", "worker", "reviewer"])
+        status_code, error = self.refused("lanes", "park", "resolve", "gamma", "--action", "accept", "--reason", "x",
+                                          token=self.sessions["coordinating-session"])
+        self.assertEqual((error["code"], error["data"]["requiredRole"], error["data"]["rule"]), ("policy_denied", "uid-0", "history.accept_out_of_band"))
         resolved = self.ok("lanes", "park", "resolve", "gamma", "--action", "discard", "--reason", "stray manual update")
         self.assertEqual(resolved["action"], "discard")
         gamma = self.lane(self.ok("lanes", "status"), "gamma")

@@ -619,8 +619,18 @@ version exposes it.
 ### Resolving movement parks
 
 `resolve_lane_park(ctx, authority, lane, action=..., context=..., reason=...)`
-resolves a `lane-diverged` or `external-movement` park. It needs the
-`coordinator` role. Every attempt is written to the audit log as a
+resolves a `lane-diverged` or `external-movement` park. The authority
+depends on the action and never goes below the protected-operation table:
+`discard` keeps the recorded tip and follows `recovery.resolve`
+(`coordinator`); `accept` makes an outside commit the lane tip, an
+out-of-band history acceptance, and follows `history.accept_out_of_band`
+(`uid-0`), decided by the same function the authority service uses for that
+row (`service.uid0_satisfied`): in cooperative mode only the local state
+owner (the account context, never a session principal, whatever its roles),
+and in enforced mode never on the in-process path, because uid 0 is proven
+only by the authenticated connector, which the lane client port does not
+provide. The accepting operator is also recorded as the `@external` author,
+which needs the `worker` role. Every attempt is written to the audit log as a
 `lane-park-resolution` event: `denied` for a missing role, `refused` with the
 refusal code for any later refusal, `intent` before a discard moves an
 authority lane ref, and `resolved`. The park must still describe the current
@@ -643,7 +653,7 @@ state (`park-outdated` otherwise) and nothing else is written on a refusal.
 - `accept` makes the outside commit the lane tip with cause `accept-external`
   (for an upstream branch, after checking the branch still holds it and
   fetching it, and recording it as the published value). The accepting
-  coordinator is recorded as an author of that exact head under the task name
+  operator is recorded as an author of that exact head under the task name
   `@external`, so the lane cannot be ready until someone else records a
   passing review of it there.
 

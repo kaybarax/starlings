@@ -213,16 +213,24 @@ class LaneService:
             return Response(True, {"status": status, **data})
         return self._mutate(request.method, method, arguments, handler)
 
-    def _mutate(self, name, method, arguments, handler):
+    def _authority(self, name, method, arguments):
+        """The authority, rule, decision and audit result of one call (park accept follows the uid-0 row)."""
+        if name == "lane.park.resolve":
+            return principals.park_resolution_authority(self.context, arguments.get("action"))
         allowed = method.role in self.context.roles
-        record = principals.audit_context(self.context, name, self.context.principal_id, method.role, allowed)
+        return method.role, method.rule, allowed, "authorized_role" if allowed else "denied_role"
+
+    def _mutate(self, name, method, arguments, handler):
+        required, rule, allowed, result = self._authority(name, method, arguments)
+        record = principals.audit_context(self.context, name, self.context.principal_id, required, allowed, result)
         expected = {key: value for key, value in arguments.items()
                     if type(value) is str and key in ("batch", "lane", "task", "head", "name", "group", "candidateId") and len(value) <= 128}
         with audit.scope(self.ctx.store, method=name, record=record, expected=expected) as scope:
             if not allowed:
                 audit.set_outcome(scope, "denied:policy_denied")
-                return _refusal("blocked", "policy_denied", f"{name} requires the {method.role} role, which this principal does not hold",
-                                {"requiredRole": method.role, "rule": method.rule})
+                message = (f"{name} with action accept is an out-of-band history acceptance ({rule}) and needs uid 0: the cooperative local state owner, never a session principal"
+                           if required == "uid-0" else f"{name} requires the {required} role, which this principal does not hold")
+                return _refusal("blocked", "policy_denied", message, {"requiredRole": required, "rule": rule})
             if method.session and self.session is None:
                 audit.set_outcome(scope, "denied:session-required")
                 return _refusal("blocked", "session-required",

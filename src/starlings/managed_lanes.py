@@ -1673,7 +1673,13 @@ DISCARDED_REF_PREFIX = "refs/discarded/lanes/"
 
 
 def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=None, seconds=600):
-    """Resolve a ``lane-diverged`` or ``external-movement`` park; coordinator only, always audited.
+    """Resolve a ``lane-diverged`` or ``external-movement`` park; always audited.
+
+    ``discard`` follows ``recovery.resolve`` (coordinator). ``accept`` follows
+    ``history.accept_out_of_band`` (``uid-0``), decided exactly as the
+    authority service decides that row (``principals.park_resolution_authority``):
+    only the cooperative local state owner, never a session principal, and
+    never on the in-process path in enforced mode.
 
     ``action`` is ``discard`` or ``accept``:
 
@@ -1702,8 +1708,8 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
     c = ctx.store.connection
     row = load_lane(c, gov.authority, lane)
     park = open_park(c, row["id"])
-    allowed = "coordinator" in context.roles
-    record = principals._audit_context(context, "lane.park.resolve", context.principal_id, "coordinator", allowed)
+    required, rule, allowed, result = principals.park_resolution_authority(context, action)
+    record = principals._audit_context(context, "lane.park.resolve", context.principal_id, required, allowed, result)
 
     def audited(outcome, **fields):
         audit.append(ctx.store, record, "lane-park-resolution", laneId=row["id"], parkId=park["id"] if park else None,
@@ -1711,7 +1717,9 @@ def resolve_lane_park(ctx, authority, lane, *, action, context, reason, owner=No
 
     if not allowed:
         audited("denied", refusalCode="policy_denied")
-        raise Failure("blocked", "policy_denied", "resolving a lane park requires the coordinator role")
+        raise Failure("blocked", "policy_denied",
+                      "accepting outside lane movement is an out-of-band history acceptance and needs uid 0 (the local state owner, never a session, in cooperative mode)"
+                      if action == "accept" else "resolving a lane park requires the coordinator role", {"requiredRole": required, "rule": rule})
     try:
         return _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, audited, owner, seconds)
     except Failure as exc:

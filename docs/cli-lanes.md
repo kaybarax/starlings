@@ -55,8 +55,17 @@ leases, parks, review binding, reviewer independence, dependencies).
 | `lanes refresh` | `lane.refresh` | staging (`candidate.refresh`) |
 | `lanes resolution resolve` | `lane.resolution.resolve` | staging (`lane.resolve`) |
 | `lanes publish`, `lanes group publish` | `lane.publish`, `lane.group.publish` | coordinator (`authority.publish`) |
-| `lanes park resolve` | `lane.park.resolve` | coordinator (`recovery.resolve`) |
+| `lanes park resolve --action discard` | `lane.park.resolve` | coordinator (`recovery.resolve`) |
+| `lanes park resolve --action accept` | `lane.park.resolve` | uid 0 (`history.accept_out_of_band`): the cooperative local state owner without a session; refused in enforced mode |
 | `lanes status`, `lanes explain` | `lane.status`, `lane.explain` | none (read-only) |
+
+Accepting outside lane movement is an out-of-band history acceptance, so it
+follows `history.accept_out_of_band` exactly as `starlings provenance
+accept-history` does (one shared decision): the account context of the
+cooperative local state owner, presenting no session. A session principal
+is refused whatever roles it holds. In enforced mode uid 0 is proven only by
+the authenticated connector, which this port does not provide, so accept is
+refused there; discard is unchanged.
 
 Lane creation, batch opening, joining and ending have no row of their own in
 the protected-operation table; they follow `assignment.create`
