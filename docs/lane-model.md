@@ -531,10 +531,17 @@ release-window admission and the park guard, exactly as for a release:
 - every first-parent commit the authority adds over the upstream staging
   head must be a single-lane landing. On a gated staging target that is a
   landed staging promotion whose proof still checks out, with the same
-  checks as a release promotion: a CI receipt still passing and valid, or
-  stale only because the target has since moved on to contain it, with the
-  plan's required approvals still live, or an approval-only proof with
-  enough live independent approvals. On an ungated target it is a staged
+  checks as a release promotion. Its recorded edge must verify as of the
+  promotion intent (promotion record, staged-candidate provenance, real
+  parents and tree, plan and policy trusted at intent, approvals valid at
+  intent, the test-weakening proof, and the approval authorization or the
+  receipt evidence and signature). Then, now: a CI receipt still passing and
+  valid, or stale only because the target has since moved on to contain it,
+  with the plan's required approvals still live, or an approval-only proof
+  with enough live independent approvals. Where a release must still be
+  exactly the authority's release head, a landing must lie on the
+  first-parent path to the authority's staging head, whose other commits
+  are verified as landings of the same publication. On an ungated target it is a staged
   candidate of a landing batch with recorded staged-candidate provenance. A
   staging gate protects its target when its scope is not `none`, when it
   requires approvals, or when it cannot be read; then the ungated rule never
