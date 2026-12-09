@@ -23,8 +23,10 @@ def _release_denied(client, request):
     needed = ["staging"] + (["coordinator"] if mode == "publish" else [])
     if request.arguments.get("allowUnprotected"):
         needed.append("uid-0")
-    context = getattr(getattr(client, "_service", None), "authority_context", None)
-    roles = getattr(context, "roles", None)
+    # Only an in-process client can say which roles it holds; any other
+    # client yields None and the message falls back to generic text.
+    granted = getattr(client, "granted_roles", None)
+    roles = granted() if callable(granted) else None
     missing = [role for role in needed if role != "uid-0" and roles is not None and role not in roles]
     command = "release --publish" if mode == "publish" else "release --dry-run" if mode == "dry-run" else "release"
     if missing:

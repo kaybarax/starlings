@@ -2973,6 +2973,14 @@ class InProcessClient:
     def call(self, request: Request) -> Response:
         return self._service.call(request)
 
+    def granted_roles(self):
+        """Roles the in-process service grants its caller, for refusal text only.
+
+        Not part of the client port: remote clients cannot see them, and
+        callers must treat a missing method or ``None`` as unknown.
+        """
+        return getattr(self._service.authority_context, "roles", None)
+
     def submit(self, request: Request, *, interrupt=None) -> Response:
         return self._service.submit(request, interrupt=interrupt)
 
