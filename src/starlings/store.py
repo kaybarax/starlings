@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -432,6 +432,39 @@ CREATE TRIGGER lane_stages_end_only BEFORE UPDATE ON lane_stages
 CREATE TRIGGER lane_publications_no_update BEFORE UPDATE ON lane_publications BEGIN SELECT RAISE(ABORT, 'lane publications are append-only'); END;
 CREATE TRIGGER lane_publications_no_delete BEFORE DELETE ON lane_publications BEGIN SELECT RAISE(ABORT, 'lane publications are append-only'); END;
 """
+SCHEMA_V21 = SCHEMA
+# Atomic stage group candidates, their reviews, and the journal of their
+# all-or-nothing local stage and remote publication.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS lane_group_candidates(
+    id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES lane_stage_groups(id),
+    target_ref TEXT NOT NULL, target_head TEXT NOT NULL, members_json TEXT NOT NULL,
+    inputs_digest TEXT NOT NULL UNIQUE, commit_id TEXT NOT NULL, tree TEXT NOT NULL,
+    built_by TEXT NOT NULL, audit_ref TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS lane_group_reviews(
+    id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL REFERENCES lane_group_candidates(id),
+    principal_id TEXT NOT NULL, session_id TEXT, harness TEXT,
+    verdict TEXT NOT NULL CHECK(verdict IN ('pass', 'fail', 'request_changes')),
+    authors_json TEXT NOT NULL, independence TEXT NOT NULL CHECK(independence IN ('session', 'harness', 'human')),
+    audit_ref TEXT NOT NULL, recorded REAL NOT NULL, UNIQUE(candidate_id, principal_id));
+CREATE TABLE IF NOT EXISTS lane_group_publications(
+    id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL REFERENCES lane_group_candidates(id),
+    kind TEXT NOT NULL CHECK(kind IN ('stage', 'publish')), destination TEXT NOT NULL, updates_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('intent', 'applied', 'not-applied', 'ambiguous')), outcome_json TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, CHECK((state = 'intent') = (outcome_json IS NULL)));
+CREATE UNIQUE INDEX lane_group_publications_open ON lane_group_publications(candidate_id, kind) WHERE state IN ('intent', 'ambiguous');
+CREATE TRIGGER lane_group_candidates_no_update BEFORE UPDATE ON lane_group_candidates BEGIN SELECT RAISE(ABORT, 'lane group candidates are immutable'); END;
+CREATE TRIGGER lane_group_candidates_no_delete BEFORE DELETE ON lane_group_candidates BEGIN SELECT RAISE(ABORT, 'lane group candidates are immutable'); END;
+CREATE TRIGGER lane_group_reviews_no_update BEFORE UPDATE ON lane_group_reviews BEGIN SELECT RAISE(ABORT, 'lane group reviews are immutable'); END;
+CREATE TRIGGER lane_group_reviews_no_delete BEFORE DELETE ON lane_group_reviews BEGIN SELECT RAISE(ABORT, 'lane group reviews are immutable'); END;
+CREATE TRIGGER lane_group_publications_no_delete BEFORE DELETE ON lane_group_publications BEGIN SELECT RAISE(ABORT, 'lane group publications are journalled, not deleted'); END;
+CREATE TRIGGER lane_group_publications_resolve_only BEFORE UPDATE ON lane_group_publications
+    WHEN NOT ((OLD.state = 'intent' AND NEW.state IN ('applied', 'not-applied', 'ambiguous'))
+              OR (OLD.state = 'ambiguous' AND NEW.state IN ('applied', 'not-applied')))
+        OR NEW.id IS NOT OLD.id OR NEW.candidate_id IS NOT OLD.candidate_id OR NEW.kind IS NOT OLD.kind
+        OR NEW.destination IS NOT OLD.destination OR NEW.updates_json IS NOT OLD.updates_json OR NEW.created IS NOT OLD.created
+    BEGIN SELECT RAISE(ABORT, 'a lane group publication moves from intent to one recorded outcome'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
@@ -446,6 +479,7 @@ SCHEMA_TABLES_V17 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA
 SCHEMA_TABLES_V18 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V18))
 SCHEMA_TABLES_V19 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V19))
 SCHEMA_TABLES_V20 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V20))
+SCHEMA_TABLES_V21 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V21))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -467,8 +501,9 @@ MIGRATION_NAMES = {
     18: "add-durable-lane-tables",
     19: "add-session-principals-and-lane-attribution",
     20: "add-managed-lane-batches-handoffs-parks-and-stages",
+    21: "add-lane-group-candidates-reviews-and-publications",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-21"
+INITIAL_SCHEMA_NAME = "initialize-schema-22"
 
 
 class LeaseHeld(RuntimeError):
@@ -550,7 +585,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA_V17 if version == 17 else SCHEMA_V18 if version == 18 else SCHEMA_V19 if version == 19 else SCHEMA_V20 if version == 20 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA_V17 if version == 17 else SCHEMA_V18 if version == 18 else SCHEMA_V19 if version == 19 else SCHEMA_V20 if version == 20 else SCHEMA_V21 if version == 21 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -578,6 +613,8 @@ _SCHEMA20_TRIGGER_PREFIXES = ("session_principals_", "lane_attributions_")
 _SCHEMA21_TRIGGER_PREFIXES = ("managed_lane_batches_", "managed_lane_batch_lanes_", "lane_handoffs_", "lane_parks_",
                               "lane_stages_", "lane_publications_")
 _SCHEMA21_INDEXES = ("managed_lane_batches_open", "lane_parks_open", "lane_stages_open")
+_SCHEMA22_TRIGGER_PREFIXES = ("lane_group_candidates_", "lane_group_reviews_", "lane_group_publications_")
+_SCHEMA22_INDEXES = ("lane_group_publications_open",)
 
 
 def _validate_current_table_shape(connection, version):
@@ -667,6 +704,8 @@ def _validate_current_table_shape(connection, version):
         allowed_triggers.update(_schema_triggers(*_SCHEMA20_TRIGGER_PREFIXES))
     if version >= 21:
         allowed_triggers.update(_schema_triggers(*_SCHEMA21_TRIGGER_PREFIXES))
+    if version >= 22:
+        allowed_triggers.update(_schema_triggers(*_SCHEMA22_TRIGGER_PREFIXES))
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
 
@@ -834,11 +873,18 @@ def _migration_step(connection, version, migration_start=None):
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (20, ?)", (MIGRATION_NAMES[19],))
     elif version == 20:
         for statement in _schema_statements(SCHEMA):
-            if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES - SCHEMA_TABLES_V20)
+            if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES_V21 - SCHEMA_TABLES_V20)
                                             + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA21_TRIGGER_PREFIXES)
                                             + tuple(f"CREATE UNIQUE INDEX {name} " for name in _SCHEMA21_INDEXES)):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (21, ?)", (MIGRATION_NAMES[20],))
+    elif version == 21:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES - SCHEMA_TABLES_V21)
+                                            + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA22_TRIGGER_PREFIXES)
+                                            + tuple(f"CREATE UNIQUE INDEX {name} " for name in _SCHEMA22_INDEXES)):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (22, ?)", (MIGRATION_NAMES[21],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -856,7 +902,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 21 else SCHEMA_TABLES_V20 if version == 20 else SCHEMA_TABLES_V19 if version == 19 else SCHEMA_TABLES_V18 if version == 18 else SCHEMA_TABLES_V17 if version == 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 22 else SCHEMA_TABLES_V21 if version == 21 else SCHEMA_TABLES_V20 if version == 20 else SCHEMA_TABLES_V19 if version == 19 else SCHEMA_TABLES_V18 if version == 18 else SCHEMA_TABLES_V17 if version == 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -938,6 +984,15 @@ def _validate_database(connection, allow_new=False):
                 ))
                 if index is None or _normalize_table_sql(index["sql"]) != expected_index:
                     raise ValueError(f"state database managed-lane index {name} is missing or malformed")
+        if version >= 22:
+            for name in _SCHEMA22_INDEXES:
+                index = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)).fetchone()
+                expected_index = _normalize_table_sql(next(
+                    statement.strip().rstrip(";") for statement in _schema_statements(SCHEMA)
+                    if statement.strip().startswith(f"CREATE UNIQUE INDEX {name} ")
+                ))
+                if index is None or _normalize_table_sql(index["sql"]) != expected_index:
+                    raise ValueError(f"state database lane group index {name} is missing or malformed")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")
@@ -1016,12 +1071,17 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 20
                 and entries[0]["name"] == "initialize-schema-20"
             )
+            legacy_schema21_init = (
+                versions == list(range(21, version + 1))
+                and entries[0]["version"] == 21
+                and entries[0]["name"] == "initialize-schema-21"
+            )
             legacy_schema19_init = (
                 versions == list(range(19, version + 1))
                 and entries[0]["version"] == 19
                 and entries[0]["name"] == "initialize-schema-19"
             )
-            if not initialized_directly and not legacy_schema20_init and not legacy_schema19_init and not legacy_schema18_init and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and not legacy_schema17_init and versions != list(range(versions[0], version + 1)):
+            if not initialized_directly and not legacy_schema21_init and not legacy_schema20_init and not legacy_schema19_init and not legacy_schema18_init and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and not legacy_schema17_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -1040,6 +1100,7 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-18" if legacy_schema18_init and entry["version"] == 18
                     else "initialize-schema-19" if legacy_schema19_init and entry["version"] == 19
                     else "initialize-schema-20" if legacy_schema20_init and entry["version"] == 20
+                    else "initialize-schema-21" if legacy_schema21_init and entry["version"] == 21
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries

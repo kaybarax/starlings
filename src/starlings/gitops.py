@@ -88,6 +88,9 @@ def is_ancestor(repository, ancestor, descendant):
 def merge_bases(repository, first, second):
     result = git(repository, "merge-base", "--all", first, second, ok=(0, 1))
     return sorted(result.stdout.split())
+def commits_outside(repository, tip, excluded):
+    """Commits reachable from ``tip`` but from none of ``excluded``, newest first."""
+    return git(repository, "rev-list", tip, "--not", *excluded, "--").stdout.split()
 
 
 def update_ref(repository, ref, new, old, message="starlings", hooks=False):

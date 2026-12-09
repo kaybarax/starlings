@@ -141,6 +141,11 @@ def _audit_context(context, method, principal_id, authority, allowed):
     )
 
 
+def audit_context(context, method, principal_id, authority, allowed):
+    """A correlated audit context for one lane-model write evaluated against ``authority``."""
+    return _audit_context(context, method, principal_id, authority, allowed)
+
+
 def _row(row):
     return SessionPrincipal(
         row["id"], row["session_id"], row["issuer"], frozenset(json.loads(row["roles_json"])), row["harness"],
@@ -282,10 +287,39 @@ def _actor(actor):
     return actor.principal_id, None, None, actor.roles
 
 
+@dataclass(frozen=True)
+class Actor:
+    """The identity facts of a live reviewer or author: principal, session, harness label, roles and issuer."""
+
+    principal_id: str
+    session_id: str | None
+    harness: str | None
+    roles: frozenset
+    issuer: str | None
+
+
+def actor_identity(store, context, actor):
+    """Resolve ``actor`` (a session principal or the account context) after the cooperative and liveness checks."""
+    _require_cooperative(context)
+    if isinstance(actor, SessionPrincipal):
+        _check_live(store, context, actor)
+        return Actor(actor.id, actor.session_id, actor.harness, frozenset(actor.roles), actor.issuer)
+    principal_id, session_id, harness, roles = _actor(actor)
+    return Actor(principal_id, session_id, harness, frozenset(roles), None)
+
+
 def attributions(store, lane_id, task, head):
     return [dict(row) for row in store.connection.execute(
         "SELECT * FROM lane_attributions WHERE lane_id = ? AND task = ? AND head = ? ORDER BY recorded, rowid",
         (lane_id, task, head),
+    )]
+
+
+def attributions_of(store, lane_id, task, head, kind):
+    """The ``author`` or ``reviewer`` records of one exact lane, task and head, in recording order."""
+    return [dict(row) for row in store.connection.execute(
+        "SELECT * FROM lane_attributions WHERE lane_id = ? AND task = ? AND head = ? AND kind = ? ORDER BY recorded, rowid",
+        (lane_id, task, head, kind),
     )]
 
 
@@ -307,7 +341,7 @@ def _attribution_refusal(connection, kind, lane_id, task, head, principal_id, se
     return None
 
 
-def _attribute(store, context, actor, *, kind, lane_id, task, head, verdict=None):
+def _attribute(store, context, actor, *, kind, lane_id, task, head, verdict=None, independence=None):
     _require_cooperative(context)
     if isinstance(actor, SessionPrincipal):
         _check_live(store, context, actor)
@@ -332,6 +366,12 @@ def _attribute(store, context, actor, *, kind, lane_id, task, head, verdict=None
         ).fetchone() is not None:
             raise PrincipalError("idempotency_conflict", f"this principal is already recorded as {kind} of this exact head")
         refusal = _attribution_refusal(connection, kind, lane_id, task, head, principal_id, session_id)
+        if refusal is None and independence is not None:
+            # A further reviewer rule (review binding policy) decided inside
+            # the same transaction against the authors recorded now.
+            refusal = independence(connection, [dict(row) for row in connection.execute(
+                "SELECT principal_id, session_id, harness FROM lane_attributions WHERE lane_id = ? AND task = ? AND head = ? AND kind = 'author' ORDER BY recorded, rowid",
+                (lane_id, task, head))])
         if refusal is not None:
             # A refused attribution is audited and committed; nothing else is written.
             record = _audit_context(context, method, principal_id, required, True)
@@ -363,8 +403,13 @@ def record_author(store, context, actor, *, lane_id, task, head):
     return _attribute(store, context, actor, kind="author", lane_id=lane_id, task=task, head=head)
 
 
-def record_review(store, context, actor, *, lane_id, task, head, verdict):
-    """Record a reviewer verdict on an exact head; an author of that head is refused and the refusal audited."""
+def record_review(store, context, actor, *, lane_id, task, head, verdict, independence=None):
+    """Record a reviewer verdict on an exact head; an author of that head is refused and the refusal audited.
+
+    ``independence(connection, authors)`` may add a further refusal, returned
+    as ``(reason, message)``, decided in the same transaction.
+    """
     if verdict not in VERDICTS:
         raise PrincipalError("invalid_request", f"verdict must be one of {', '.join(VERDICTS)}")
-    return _attribute(store, context, actor, kind="reviewer", lane_id=lane_id, task=task, head=head, verdict=verdict)
+    return _attribute(store, context, actor, kind="reviewer", lane_id=lane_id, task=task, head=head, verdict=verdict,
+                      independence=independence)

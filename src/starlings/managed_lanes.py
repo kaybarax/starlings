@@ -687,6 +687,12 @@ def handoff(ctx, authority, batch, lane, task, head):
     The head must descend from the exact lane tip recorded when the task was
     assigned (this replaces the 0.2 batch-base invariant). It is fetched from
     the worker's branch into the authority and pinned by a task ref.
+
+    It records no author: an author attribution needs the authenticated
+    session principal of the worker (``principals.record_author``), which
+    this function is not given. The command or API surface that calls it
+    must record that principal as author of the head, or review binding
+    refuses the head as ``authors-missing``.
     """
     check_object(head, "--head")
     gov = governing(ctx, authority)
@@ -938,24 +944,36 @@ def verify_lanes(ctx, authority, *, owner=None, seconds=600):
     return "ok", {"publication": gov.mode.publication, "verified": verified, "parked": parked, "deferred": deferred}
 
 
-def review_satisfied(store, lane_id, task, head):
-    """Seam: whether an exact head carries a passing recorded review.
+# Review-binding reason codes as this module reports them: a missing review
+# and a rejecting verdict keep their managed-lane names; the rest pass through.
+_REVIEW_CODES = {"review-missing": "unreviewed", "review-rejected": "review-not-passed"}
 
-    This version requires at least one recorded reviewer of the exact lane,
-    task and head (``principals.record_review`` already refuses the head's
-    authors) and every recorded verdict to be ``pass``. Binding a review to
-    every author principal and parking changed candidates is defined with
-    review binding, which replaces this function; callers use only its
-    ``(ok, reason)`` answer.
+
+def review_satisfied(ctx, lane_id, task, head, *, gate="task"):
+    """Whether an exact lane, task and head has a valid review now: an adapter over review binding.
+
+    Answers ``(ok, reason)`` from ``review_binding.review_decision`` under
+    the policy the lane's authority trusts now, for ``gate``: the head needs
+    recorded authors, no rejecting verdict and a ``pass`` recorded after every
+    author by a reviewer independent of all of them at the gate's level.
+    Assembled task heads are reviewed at the ``task`` gate; a refresh
+    resolution (``@refresh``) and an accepted outside tip (``@external``) are
+    reviewed at the ``staging`` gate. ``reason`` is the first review-binding
+    reason, with ``review-missing`` reported as ``unreviewed`` and
+    ``review-rejected`` as ``review-not-passed``; the others
+    (``authors-missing``, ``review-stale``, ``authors-changed``,
+    ``reviewer-not-independent``) keep their names.
     """
-    from . import principals
+    from . import principals, review_binding
 
-    reviewers = [row for row in principals.attributions(store, lane_id, task, head) if row["kind"] == "reviewer"]
-    if not reviewers:
-        return False, "unreviewed"
-    if any(row["verdict"] != "pass" for row in reviewers):
-        return False, "review-not-passed"
-    return True, None
+    try:
+        decision = review_binding.review_decision(ctx, lane_id, task, head, gate=gate)
+    except principals.PrincipalError as exc:
+        return False, exc.code
+    if decision["ok"]:
+        return True, None
+    code = decision["reasons"][0]["code"]
+    return False, _REVIEW_CODES.get(code, code)
 
 
 def pending_handoffs(c, lane_id):
@@ -1009,7 +1027,7 @@ def assemble(ctx, authority, batch, lane, *, owner=None, seconds=600):
             raise Failure("blocked", "lane-staged", f"lane {row['name']!r} has staged candidate {staged['id']}; assemble after it lands or is refreshed", {"stage_id": staged["id"]})
         for item in pending_handoffs(c, row["id"]):
             entry = {"task": item["task"], "handoff_id": item["id"], "head": item["head"]}
-            ok, reason = review_satisfied(ctx.store, row["id"], item["task"], item["head"])
+            ok, reason = review_satisfied(ctx, row["id"], item["task"], item["head"])
             if not ok:
                 result["skipped"].append({**entry, "reason": reason})
                 continue
@@ -1055,15 +1073,15 @@ def _review_reasons(ctx, gov, row, target_head):
             break
         if tip["cause"] == "assemble":
             handoff_row = c.execute("SELECT * FROM lane_handoffs WHERE id = ?", (tip["operation_id"],)).fetchone()
-            ok, reason = review_satisfied(ctx.store, row["id"], handoff_row["task"], handoff_row["head"])
+            ok, reason = review_satisfied(ctx, row["id"], handoff_row["task"], handoff_row["head"])
             if not ok:
                 reasons.append({"code": reason, "task": handoff_row["task"], "head": handoff_row["head"]})
         elif tip["cause"] == "resolve":
-            ok, reason = review_satisfied(ctx.store, row["id"], RESOLUTION_TASK, tip["tip"])
+            ok, reason = review_satisfied(ctx, row["id"], RESOLUTION_TASK, tip["tip"], gate="staging")
             if not ok:
                 reasons.append({"code": reason, "task": RESOLUTION_TASK, "head": tip["tip"]})
         elif tip["cause"] == "accept-external":
-            ok, reason = review_satisfied(ctx.store, row["id"], EXTERNAL_TASK, tip["tip"])
+            ok, reason = review_satisfied(ctx, row["id"], EXTERNAL_TASK, tip["tip"], gate="staging")
             if not ok:
                 reasons.append({"code": reason, "task": EXTERNAL_TASK, "head": tip["tip"]})
     return reasons
@@ -1301,14 +1319,60 @@ def revalidate(ctx, gov, b, row, ready, leases):
     return stale
 
 
-def prerequisites_satisfied(ctx, gov, row):
-    """Seam: whether a lane's cross-lane prerequisites are satisfied.
+def task_state(ctx, gov, lane_id, task, target_head, *, candidate_tips=None):
+    """The ``lane_deps`` state of one task of a managed lane, or None when the lane has no such task.
 
-    Returns ``(ok, reasons)``. This version has no dependency graph and always
-    answers satisfied; the dependency graph replaces this function without
-    changing its callers (readiness and revalidation before staging).
+    ``integrated`` when the task's included handoff head is in
+    ``target_head``; otherwise ``parked`` while the lane has an open park;
+    ``staged`` or ``ready`` when the lane's open stage or readiness covers the
+    included head; ``pending`` for a task that is assigned but not yet
+    included, or included but not ready. ``candidate_tips`` maps the member
+    lanes of a group candidate to their tips in it: a task whose included
+    head that tip contains is also ``ready``, because the group stages it.
     """
-    return True, []
+    c = ctx.store.connection
+    included = included_handoff(c, lane_id, task)
+    assigned = c.execute("SELECT 1 FROM lane_assignments WHERE lane_id = ? AND task = ? LIMIT 1", (lane_id, task)).fetchone()
+    if included is None and assigned is None:
+        return None
+    if included is not None and gitops.is_ancestor(gov.authority, included["head"], target_head):
+        return "integrated"
+    if open_park(c, lane_id) is not None:
+        return "parked"
+    if included is not None:
+        for record, state in ((open_stage(c, lane_id), "staged"), (open_ready(c, lane_id), "ready")):
+            if record is not None and gitops.is_ancestor(gov.authority, included["head"], record["tip"]):
+                return state
+        tip = (candidate_tips or {}).get(lane_id)
+        if tip is not None and gitops.is_ancestor(gov.authority, included["head"], tip):
+            return "ready"
+    return "pending"
+
+
+def prerequisites_satisfied(ctx, gov, row, *, staging_with=frozenset(), candidate_tips=None):
+    """Whether a lane's cross-lane prerequisites are satisfied: an adapter over ``lane_deps``.
+
+    Reads the authority's active dependency edges, observes the state of
+    every task they name (``task_state``) against the current integration
+    target head and asks ``lane_deps.prerequisites_satisfied``. Returns
+    ``(ok, reasons)`` with the ``lane_deps`` reason records; readiness,
+    revalidation before staging and the atomic group stage call it. A group
+    stage passes the other members as ``staging_with`` and every member's
+    tip in the candidate as ``candidate_tips``.
+    """
+    from . import lane_deps
+
+    edges = lane_deps.active_edges(ctx.store, str(gov.authority))
+    if not any(edge.lane_id == row["id"] for edge in edges):
+        return True, []
+    target_head = _target_head(gov)
+    tasks = []
+    for lane_id, task in sorted({(edge.lane_id, edge.task) for edge in edges} | {(edge.prerequisite_lane_id, edge.prerequisite_task) for edge in edges}):
+        state = task_state(ctx, gov, lane_id, task, target_head, candidate_tips=candidate_tips)
+        if state is not None:
+            tasks.append(lane_deps.TaskState(lane_id, task, state))
+    decision = lane_deps.prerequisites_satisfied(edges, tuple(tasks), row["id"], staging_with=frozenset(staging_with))
+    return decision.ok, list(decision.reasons)
 
 
 def _refresh_plan(gov, tip, target_head):
@@ -1542,7 +1606,7 @@ def resolve_refresh(ctx, authority, batch, lane, head, *, owner=None, seconds=60
         for required in (detail["tip"], detail["target_head"]):
             if not gitops.is_ancestor(gov.authority, required, head):
                 raise Failure("invalid", "ancestry", f"resolution head {head} does not descend from {required}; nothing was written", {"head": head, "required": required})
-        ok, reason = review_satisfied(ctx.store, row["id"], RESOLUTION_TASK, head)
+        ok, reason = review_satisfied(ctx, row["id"], RESOLUTION_TASK, head, gate="staging")
         if not ok:
             raise Failure("blocked", "resolution-unreviewed", f"resolution head {head} needs an exact passing review under {RESOLUTION_TASK!r}", {"reason": reason, "head": head})
         reconcile(ctx, gov, [lease], row)
@@ -1637,7 +1701,13 @@ def _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, aud
                 raise Failure("stale", "park-outdated", f"{ref} or the recorded tip changed since the park; nothing was written",
                               {"ref": actual, "recorded": recorded, "park": park_view(park)})
             if restored:
-                resolution.update({"tip": recorded, "discarded": observed, "recovered": True})
+                if _discard_intent_recorded(ctx.store, park["id"]):
+                    # Our own interrupted discard: its intent was audited before the ref moved.
+                    resolution.update({"tip": recorded, "discarded": observed, "recovered": True})
+                else:
+                    # The ref holds the recorded tip again, but no discard of
+                    # this park ever started: something outside put it back.
+                    resolution.update({"tip": recorded, "discarded": observed, "restored": "outside"})
             elif action == "discard":
                 updates = [(ref, recorded, observed or gitops.zero(gov.authority))]
                 if observed is not None:
@@ -1705,6 +1775,15 @@ def _resolve_lane_park(ctx, gov, row, park, action, context, reason, record, aud
     finally:
         _release(ctx, [lease])
     return "ok", {"lane": row["name"], "park_id": park["id"], "park_reason": park["reason"], **resolution}
+
+
+def _discard_intent_recorded(store, park_id):
+    """Whether a discard of ``park_id`` audited its intent (it may have moved the ref before it was interrupted)."""
+    for (record,) in store.connection.execute("SELECT record FROM audit_events WHERE event = 'lane-park-resolution' ORDER BY created, rowid"):
+        fields = json.loads(record)
+        if fields.get("parkId") == park_id and fields.get("outcome") == "intent" and fields.get("action") == "discard":
+            return True
+    return False
 
 
 def _record_external_author(ctx, principals, context, row, head):
