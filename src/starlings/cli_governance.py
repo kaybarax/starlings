@@ -141,7 +141,11 @@ def _terminal_reference(response, handle):
         response_error = _plain(response.error.to_dict())
     except (AttributeError, TypeError, ValueError):
         return None
-    if response_error != outcome["error"]:
+    # The API version names the minor the reading connection selected, not a
+    # property of the stored outcome: an operation recorded before an upgrade
+    # keeps its owner-error detail when replayed under a later minor.
+    if {key: value for key, value in response_error.items() if key != "apiVersion"} != {
+            key: value for key, value in outcome["error"].items() if key != "apiVersion"}:
         return None
     details = outcome["error"].get("details")
     reference = details.get("resultArtifact") if type(details) is dict else None

@@ -199,6 +199,37 @@ class CliGovernanceTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.code),
                          ("parked", "owner_error_unavailable"))
 
+    def test_an_operation_recorded_before_an_upgrade_keeps_its_owner_error_when_replayed(self):
+        commit = self.fixture.head("dev")
+        fence = self.client.call(Request("policy.trust.fence.get", {"commitId": commit})).data
+        request = Request(
+            "policy.trust", {"commitId": commit, "reviewRef": "review:before-upgrade"},
+            {"expectedRef": fence["expectedRef"], "expectedObjectId": fence["expectedObjectId"]},
+            "governance-before-upgrade",
+        )
+        failure = batches.Failure("conflict", "owner-conflict", "original owner message")
+        with patch("starlings.verifier.trust", side_effect=failure), patch(
+            "starlings.service_compat_results.owner_failure",
+            return_value={"status": failure.status, "code": failure.code, "message": failure.message},
+        ):
+            original = self.client.submit(request)
+        # Recorded by a 1.0 connection; the stored terminal error says 1.0.
+        self.assertEqual(original.error.to_dict()["apiVersion"], "1.0")
+        stored = self.context.store.connection.execute(
+            "SELECT terminal_json FROM operations WHERE id = ?", (original.operation_handle["id"],)).fetchone()[0]
+        self.assertEqual(json.loads(stored)["error"]["apiVersion"], "1.0")
+        upgraded = InProcessClient(self.service, api_version="1.1")
+        replayed = upgraded.submit(request)
+        self.assertEqual((replayed.error.to_dict()["apiVersion"],
+                          replayed.operation_handle["terminalOutcome"]["error"]["apiVersion"]), ("1.1", "1.1"))
+        # A 1.1 reading of an outcome whose handle still carries the stored 1.0 stamp.
+        for response in (replayed, replace(replayed, operation_handle=original.operation_handle)):
+            with self.subTest(handle_version=response.operation_handle["terminalOutcome"]["error"]["apiVersion"]):
+                with self.assertRaises(batches.Failure) as caught:
+                    _finish(upgraded, response, request, method=request.method, resource_id=fence["resourceId"])
+                self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
+                                 ("conflict", "owner-conflict", "original owner message"))
+
     def test_owner_error_artifact_agrees_with_optional_api_metadata(self):
         commit = self.fixture.head("dev")
         fence = self.client.call(Request("policy.trust.fence.get", {"commitId": commit})).data

@@ -584,7 +584,7 @@ class FrozenWireShapeLiveTests(LiveShapeChecks, unittest.TestCase):
         service = AuthorityService(context, _service_context(), mirror.authority)
 
         capabilities = self.check("capabilities.get", service.call(Request("capabilities.get")))
-        self.assertEqual(capabilities["apiVersion"], errors.API_VERSION)
+        self.assertEqual(capabilities["apiVersion"], "1.0")
         fence = self.check("authority.fence.get", service.call(Request("authority.fence.get")))
         self.check("authority.sync", service.submit(Request("authority.sync", {}, fence, "freeze-live-sync-0001")))
 

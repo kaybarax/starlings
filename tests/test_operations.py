@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from fixtures import Fixture, policy_text
-from starlings import audit, errors, store
+from starlings import audit, store
 from starlings.audit import AuditFailure
 from starlings.operations import IdempotencyConflict, OperationManager
 from starlings.service import (
@@ -419,7 +419,7 @@ class OperationTests(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertEqual(result.error.code, "stale_candidate")
                 self.assertEqual(result.error.remediation.action, "refresh_candidate_and_replan")
-                self.assertEqual(result.operation_handle["terminalOutcome"]["error"]["apiVersion"], errors.API_VERSION)
+                self.assertEqual(result.operation_handle["terminalOutcome"]["error"]["apiVersion"], "1.0")
                 self.assertEqual(client.get_operation(operation_id).data["state"], "failed" if operation_id == ids[0] else "parked")
         stored_after = [self.context.store.connection.execute(
             "SELECT terminal_json FROM operations WHERE id = ?", (operation_id,)

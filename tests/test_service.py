@@ -313,6 +313,18 @@ class AuthorityServiceTests(unittest.TestCase):
         self.assertFalse(abandoned.data["evidence"]["inputsFrozen"])
         self.assertIsNone(release_windows.active(self.context.store, authority, target))
 
+    def test_each_connection_receives_the_minor_it_selected(self):
+        service = self.client._service
+        for client, version in ((self.client, "1.0"), (InProcessClient(service, api_version="1.0"), "1.0"),
+                                (InProcessClient(service, api_version="1.1"), "1.1")):
+            with self.subTest(version=version):
+                self.assertEqual(client.call(Request("capabilities.get")).data["apiVersion"], version)
+                self.assertEqual(client.call(Request("assignment.create")).error.to_dict()["apiVersion"], version)
+                self.assertEqual(client.get_operation("op_missing").error.to_dict()["apiVersion"], version)
+        with self.assertRaises(ValueError):
+            InProcessClient(service, api_version="1.2")
+        self.assertEqual(errors.ApiError.create("unsupported").to_dict()["apiVersion"], "1.0")
+
     def test_immediate_errors_use_owned_versioned_messages_and_remediations(self):
         results = (
             self.client.call(Request("method-with-secret-/private/token")),
@@ -322,7 +334,7 @@ class AuthorityServiceTests(unittest.TestCase):
         for result in results:
             self.assertFalse(result.ok)
             serialized = result.error.to_dict()
-            self.assertEqual(serialized["apiVersion"], errors.API_VERSION)
+            self.assertEqual(serialized["apiVersion"], "1.0")
             self.assertEqual(serialized["schemaId"], "urn:starlings:authority-api:1")
             self.assertFalse(serialized["retryable"])
             self.assertNotIn("private", serialized["message"])

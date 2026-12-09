@@ -7,6 +7,7 @@ handles and client idempotency are managed here; domain effects stay in owners.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 import base64
 import contextvars
@@ -21,7 +22,7 @@ from datetime import datetime
 
 from . import audit, batches, gitops, promotion, provenance, release_windows, staging_queue, upstream, verifier, weakening
 from . import policy as policy_module
-from .errors import API_VERSION, ApiError, from_stored
+from .errors import DEFAULT_API_VERSION, SUPPORTED_API_VERSIONS, ApiError, from_stored
 from .operations import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     IdempotencyConflict,
@@ -236,10 +237,10 @@ class AuthorityService:
             "release.enqueue.fence.get",
         })
 
-    def capabilities(self):
+    def capabilities(self, api_version=DEFAULT_API_VERSION):
         mode = self.authority_context.mode
         return {
-            "apiVersion": API_VERSION,
+            "apiVersion": api_version,
             "serviceMode": mode.deployment_mode,
             "modeGeneration": mode.generation,
             "modeConfigurationDigest": mode.digest,
@@ -2976,13 +2977,37 @@ class AuthorityService:
 
 
 class InProcessClient:
-    """Cooperative client-port implementation for the same service object."""
+    """Cooperative client-port implementation for the same service object.
 
-    def __init__(self, service: AuthorityService):
+    ``api_version`` is the minor this connection selected, as a handshake's
+    ``selectedMinor`` would; a caller that selects none gets 1.0. Every error
+    and the ``capabilities.get`` result name that minor, never simply the
+    newest one, and a stored terminal error is reported under it too.
+    """
+
+    def __init__(self, service: AuthorityService, api_version=DEFAULT_API_VERSION):
+        if api_version not in SUPPORTED_API_VERSIONS:
+            raise ValueError("unsupported authority API version")
         self._service = service
+        self.api_version = api_version
+
+    def _stamped(self, response, request=None):
+        version = self.api_version
+        changes = {}
+        if response.error is not None and response.error.api_version != version:
+            changes["error"] = response.error.for_version(version)
+        if (response.ok and request is not None and request.method == "capabilities.get"
+                and type(response.data) is dict and "apiVersion" in response.data):
+            changes["data"] = {**response.data, "apiVersion": version}
+        handle = response.operation_handle
+        outcome = handle.get("terminalOutcome") if type(handle) is dict else None
+        error = outcome.get("error") if type(outcome) is dict else None
+        if type(error) is dict and error.get("apiVersion") != version:
+            changes["operation_handle"] = {**handle, "terminalOutcome": {**outcome, "error": {**error, "apiVersion": version}}}
+        return dataclasses.replace(response, **changes) if changes else response
 
     def call(self, request: Request) -> Response:
-        return self._service.call(request)
+        return self._stamped(self._service.call(request), request)
 
     def granted_roles(self):
         """Roles the in-process service grants its caller, for refusal text only.
@@ -2993,16 +3018,16 @@ class InProcessClient:
         return getattr(self._service.authority_context, "roles", None)
 
     def submit(self, request: Request, *, interrupt=None) -> Response:
-        return self._service.submit(request, interrupt=interrupt)
+        return self._stamped(self._service.submit(request, interrupt=interrupt), request)
 
     def accept_operation(self, request: Request) -> Response:
-        return self._service.accept_operation(request)
+        return self._stamped(self._service.accept_operation(request), request)
 
     def execute_operation(self, operation_id: str, *, interrupt=None) -> Response:
-        return self._service.execute_operation(operation_id, interrupt=interrupt)
+        return self._stamped(self._service.execute_operation(operation_id, interrupt=interrupt))
 
     def get_operation(self, operation_id: str) -> Response:
-        return self._service.get_operation(operation_id)
+        return self._stamped(self._service.get_operation(operation_id))
 
 
 def _valid_interrupt(interrupt):
