@@ -153,6 +153,7 @@ class LaneService:
         self.context = authority_context
         self.session = None
         self._called = False
+        self._refused = False
 
     # Connection identity.
 
@@ -166,8 +167,9 @@ class LaneService:
         try:
             principal = principals.resolve_session(self.ctx.store, self.account, session_token)
         except principals.PrincipalError as exc:
-            # Never fall back to the account context.
+            # Never fall back to the account context: every later call is refused too.
             self._called = True
+            self._refused = True
             return Response(False, error=LaneError("conflict", "expired_authority", str(exc), None, "expired_authority"))
         self.session = principal
         self.context = principals.session_context(self.account, principal)
@@ -188,6 +190,8 @@ class LaneService:
 
     def call(self, request):
         self._called = True
+        if self._refused:
+            return Response(False, error=LaneError("conflict", "expired_authority", "the presented session was not accepted; this connection carries no principal", None, "expired_authority"))
         if not isinstance(request, Request) or type(request.arguments) is not dict:
             return _refusal("invalid", "invalid", "a lane call is a typed Request with an arguments object")
         method = METHODS.get(request.method)

@@ -200,6 +200,10 @@ class PortTests(LaneCliCase):
             self.assertEqual(port.call(Request("lane.create", {"name": "x", "owner": "y", "principalId": "forged"})).error.code, "invalid")
             self.assertEqual(port.call(Request("lane.nope", {})).error.code, "unsupported")
             self.assertEqual(port.handshake().error.code, "handshake-order")
+            refused = service_lanes.LaneClient(service_lanes.LaneService(ctx, AuthorityContext(mode, principal_id="p", roles=frozenset({"coordinator"})), self.fixture.authority))
+            self.assertEqual(refused.handshake("0" * 43).error.code, "expired_authority")
+            # A refused handshake never falls back to the account context.
+            self.assertEqual(refused.call(Request("lane.status", {})).error.code, "expired_authority")
 
 
 class StatusTests(LaneCliCase):
