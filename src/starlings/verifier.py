@@ -11,7 +11,7 @@ import tomllib
 
 from . import gitops, signer, topology
 from .adapters import host as adapters_host
-from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs
+from .batches import Failure, check_object, check_text, default_owner, identity, invalid, load_batch, refs, refuse_trusted_managed_lanes
 from .contracts import ApprovalPlan, BoundApprovalPlan, BoundPlan, LANE_REF, Candidate, Evidence, Plan, Receipt, RetryBoundPlan, RetryPlan, plan_from_dict
 from .weakening import TestWeakeningApproval, TestWeakeningAuthorization, TestWeakeningComparison
 from . import check_adapter, provenance
@@ -690,6 +690,7 @@ def plan(ctx, batch, gate, candidate_id=None, *, release_permit=None):
     trusted = current_trust(c, b["authority"])
     if trusted is None:
         raise Failure("blocked", "untrusted-policy", f"no trusted policy for authority {b['authority']}; run starlings policy trust first")
+    refuse_trusted_managed_lanes(ctx, b, f"{gate} planning")
     if trusted["digest"] != b["policy_digest"]:
         raise Failure("blocked", "untrusted-policy", f"batch {batch!r} recorded policy digest {b['policy_digest']} but the trusted policy for {b['authority']} is {trusted['digest']}", {"batch_digest": b["policy_digest"], "trusted_digest": trusted["digest"]})
     policy = trusted_policy(ctx, trusted["digest"])

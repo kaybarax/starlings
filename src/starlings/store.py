@@ -10,7 +10,7 @@ import time
 
 from . import migrations
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 20
 TASKS = """CREATE TABLE IF NOT EXISTS {name}(
     batch TEXT NOT NULL, name TEXT NOT NULL, lane TEXT NOT NULL, owner TEXT NOT NULL, seq INTEGER NOT NULL,
     worktree TEXT NOT NULL, branch TEXT NOT NULL,
@@ -281,6 +281,94 @@ CREATE TABLE IF NOT EXISTS trunk_candidate_failures(
 CREATE TRIGGER trunk_candidate_failures_no_update BEFORE UPDATE ON trunk_candidate_failures BEGIN SELECT RAISE(ABORT, 'trunk candidate failures are immutable'); END;
 CREATE TRIGGER trunk_candidate_failures_no_delete BEFORE DELETE ON trunk_candidate_failures BEGIN SELECT RAISE(ABORT, 'trunk candidate failures are immutable'); END;
 """
+SCHEMA_V18 = SCHEMA
+# Durable managed-lane tables. They are additive and unrelated to the
+# batch-scoped 0.2 ``lanes`` table, which keeps its shape and meaning.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS lane_identities(
+    id TEXT PRIMARY KEY, authority TEXT NOT NULL, name TEXT NOT NULL, created_by TEXT NOT NULL, created REAL NOT NULL,
+    UNIQUE(authority, name));
+CREATE TABLE IF NOT EXISTS lane_tips(
+    lane_id TEXT NOT NULL REFERENCES lane_identities(id), seq INTEGER NOT NULL CHECK(seq > 0),
+    tip TEXT NOT NULL, previous_tip TEXT,
+    cause TEXT NOT NULL CHECK(cause IN ('initialize', 'assemble', 'resolve', 'refresh', 'accept-external')),
+    batch TEXT, operation_id TEXT, recorded REAL NOT NULL,
+    PRIMARY KEY(lane_id, seq), CHECK((seq = 1) = (previous_tip IS NULL)));
+CREATE TABLE IF NOT EXISTS lane_owners(
+    lane_id TEXT NOT NULL REFERENCES lane_identities(id), seq INTEGER NOT NULL CHECK(seq > 0),
+    principal_id TEXT NOT NULL, harness TEXT, reason TEXT NOT NULL, recorded REAL NOT NULL,
+    PRIMARY KEY(lane_id, seq));
+CREATE TABLE IF NOT EXISTS lane_assignments(
+    id TEXT PRIMARY KEY, lane_id TEXT NOT NULL REFERENCES lane_identities(id), task TEXT NOT NULL,
+    principal_id TEXT NOT NULL, harness TEXT, start_tip TEXT NOT NULL,
+    supersedes TEXT UNIQUE REFERENCES lane_assignments(id), created REAL NOT NULL,
+    CHECK(supersedes IS NULL OR supersedes <> id));
+CREATE TABLE IF NOT EXISTS lane_dependencies(
+    lane_id TEXT NOT NULL REFERENCES lane_identities(id), task TEXT NOT NULL,
+    prerequisite_lane_id TEXT NOT NULL REFERENCES lane_identities(id), prerequisite_task TEXT NOT NULL,
+    created REAL NOT NULL, withdrawn REAL,
+    PRIMARY KEY(lane_id, task, prerequisite_lane_id, prerequisite_task), CHECK(lane_id <> prerequisite_lane_id));
+CREATE TABLE IF NOT EXISTS lane_stage_groups(
+    id TEXT PRIMARY KEY, authority TEXT NOT NULL, name TEXT NOT NULL, created_by TEXT NOT NULL,
+    created REAL NOT NULL, closed REAL, UNIQUE(authority, name));
+CREATE TABLE IF NOT EXISTS lane_stage_group_members(
+    group_id TEXT NOT NULL REFERENCES lane_stage_groups(id), lane_id TEXT NOT NULL REFERENCES lane_identities(id),
+    position INTEGER NOT NULL CHECK(position >= 0), PRIMARY KEY(group_id, lane_id), UNIQUE(group_id, position));
+CREATE TABLE IF NOT EXISTS lane_ready(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, lane_id TEXT NOT NULL REFERENCES lane_identities(id),
+    tip TEXT NOT NULL, target_ref TEXT NOT NULL, target_head TEXT NOT NULL,
+    first_ready REAL NOT NULL, cleared REAL, clear_reason TEXT,
+    CHECK((cleared IS NULL) = (clear_reason IS NULL)));
+CREATE UNIQUE INDEX lane_ready_open ON lane_ready(lane_id, tip, target_ref, target_head) WHERE cleared IS NULL;
+CREATE TRIGGER lane_identities_no_update BEFORE UPDATE ON lane_identities BEGIN SELECT RAISE(ABORT, 'lane identities are immutable'); END;
+CREATE TRIGGER lane_identities_no_delete BEFORE DELETE ON lane_identities BEGIN SELECT RAISE(ABORT, 'lane identities are immutable'); END;
+CREATE TRIGGER lane_tips_no_update BEFORE UPDATE ON lane_tips BEGIN SELECT RAISE(ABORT, 'lane tip history is append-only'); END;
+CREATE TRIGGER lane_tips_no_delete BEFORE DELETE ON lane_tips BEGIN SELECT RAISE(ABORT, 'lane tip history is append-only'); END;
+CREATE TRIGGER lane_owners_no_update BEFORE UPDATE ON lane_owners BEGIN SELECT RAISE(ABORT, 'lane ownership history is append-only'); END;
+CREATE TRIGGER lane_owners_no_delete BEFORE DELETE ON lane_owners BEGIN SELECT RAISE(ABORT, 'lane ownership history is append-only'); END;
+CREATE TRIGGER lane_assignments_no_update BEFORE UPDATE ON lane_assignments BEGIN SELECT RAISE(ABORT, 'lane assignments are append-only'); END;
+CREATE TRIGGER lane_assignments_no_delete BEFORE DELETE ON lane_assignments BEGIN SELECT RAISE(ABORT, 'lane assignments are append-only'); END;
+CREATE TRIGGER lane_dependencies_no_delete BEFORE DELETE ON lane_dependencies BEGIN SELECT RAISE(ABORT, 'lane dependencies are withdrawn, not deleted'); END;
+CREATE TRIGGER lane_dependencies_withdraw_only BEFORE UPDATE ON lane_dependencies
+    WHEN OLD.withdrawn IS NOT NULL OR NEW.withdrawn IS NULL OR NEW.lane_id IS NOT OLD.lane_id OR NEW.task IS NOT OLD.task
+        OR NEW.prerequisite_lane_id IS NOT OLD.prerequisite_lane_id OR NEW.prerequisite_task IS NOT OLD.prerequisite_task
+        OR NEW.created IS NOT OLD.created
+    BEGIN SELECT RAISE(ABORT, 'a lane dependency can only be withdrawn once'); END;
+CREATE TRIGGER lane_stage_groups_no_delete BEFORE DELETE ON lane_stage_groups BEGIN SELECT RAISE(ABORT, 'lane stage groups are closed, not deleted'); END;
+CREATE TRIGGER lane_stage_groups_close_only BEFORE UPDATE ON lane_stage_groups
+    WHEN OLD.closed IS NOT NULL OR NEW.closed IS NULL OR NEW.id IS NOT OLD.id OR NEW.authority IS NOT OLD.authority
+        OR NEW.name IS NOT OLD.name OR NEW.created_by IS NOT OLD.created_by OR NEW.created IS NOT OLD.created
+    BEGIN SELECT RAISE(ABORT, 'a lane stage group can only be closed once'); END;
+CREATE TRIGGER lane_stage_group_members_no_update BEFORE UPDATE ON lane_stage_group_members BEGIN SELECT RAISE(ABORT, 'lane stage group members are immutable'); END;
+CREATE TRIGGER lane_stage_group_members_no_delete BEFORE DELETE ON lane_stage_group_members BEGIN SELECT RAISE(ABORT, 'lane stage group members are immutable'); END;
+CREATE TRIGGER lane_ready_no_delete BEFORE DELETE ON lane_ready BEGIN SELECT RAISE(ABORT, 'lane readiness is cleared, not deleted'); END;
+CREATE TRIGGER lane_ready_clear_only BEFORE UPDATE ON lane_ready
+    WHEN OLD.cleared IS NOT NULL OR NEW.cleared IS NULL OR NEW.seq IS NOT OLD.seq OR NEW.lane_id IS NOT OLD.lane_id
+        OR NEW.tip IS NOT OLD.tip OR NEW.target_ref IS NOT OLD.target_ref OR NEW.target_head IS NOT OLD.target_head
+        OR NEW.first_ready IS NOT OLD.first_ready
+    BEGIN SELECT RAISE(ABORT, 'lane readiness can only be cleared once'); END;
+"""
+SCHEMA_V19 = SCHEMA
+# Cooperative session principals and lane authorship/review identity. Only a
+# digest of a session token is stored; revocation is not part of this schema.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS session_principals(
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, token_digest TEXT NOT NULL UNIQUE,
+    issuer TEXT NOT NULL, roles_json TEXT NOT NULL, harness TEXT,
+    mode TEXT NOT NULL CHECK(mode IN ('cooperative', 'enforced')), mode_generation TEXT NOT NULL, peer_uid INTEGER,
+    created REAL NOT NULL, expires REAL NOT NULL, audit_ref TEXT NOT NULL,
+    CHECK(expires > created AND expires - created <= 86400), CHECK((mode = 'cooperative') = (peer_uid IS NULL)));
+CREATE TABLE IF NOT EXISTS lane_attributions(
+    id TEXT PRIMARY KEY, lane_id TEXT NOT NULL REFERENCES lane_identities(id), task TEXT NOT NULL, head TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('author', 'reviewer')), principal_id TEXT NOT NULL, session_id TEXT, harness TEXT,
+    verdict TEXT, audit_ref TEXT NOT NULL, recorded REAL NOT NULL,
+    UNIQUE(lane_id, task, head, kind, principal_id),
+    CHECK((kind = 'author' AND verdict IS NULL) OR (kind = 'reviewer' AND coalesce(verdict, '') IN ('pass', 'fail', 'request_changes'))));
+CREATE TRIGGER session_principals_no_update BEFORE UPDATE ON session_principals BEGIN SELECT RAISE(ABORT, 'session principals are immutable'); END;
+CREATE TRIGGER session_principals_no_delete BEFORE DELETE ON session_principals BEGIN SELECT RAISE(ABORT, 'session principals are immutable'); END;
+CREATE TRIGGER lane_attributions_no_update BEFORE UPDATE ON lane_attributions BEGIN SELECT RAISE(ABORT, 'lane attributions are immutable'); END;
+CREATE TRIGGER lane_attributions_no_delete BEFORE DELETE ON lane_attributions BEGIN SELECT RAISE(ABORT, 'lane attributions are immutable'); END;
+"""
 SCHEMA_TABLES = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA))
 SCHEMA_TABLES_V7 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V7))
 SCHEMA_TABLES_V9 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V9))
@@ -292,6 +380,8 @@ SCHEMA_TABLES_V14 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA
 SCHEMA_TABLES_V15 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V15))
 SCHEMA_TABLES_V16 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V16))
 SCHEMA_TABLES_V17 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V17))
+SCHEMA_TABLES_V18 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V18))
+SCHEMA_TABLES_V19 = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\(", SCHEMA_V19))
 MIGRATION_NAMES = {
     1: "advance-schema-1-to-2",
     2: "rebuild-task-state-constraint",
@@ -310,8 +400,10 @@ MIGRATION_NAMES = {
     15: "add-test-weakening-authorization",
     16: "record-immutable-run-attempts",
     17: "record-trunk-candidate-inputs-and-outputs",
+    18: "add-durable-lane-tables",
+    19: "add-session-principals-and-lane-attribution",
 }
-INITIAL_SCHEMA_NAME = "initialize-schema-18"
+INITIAL_SCHEMA_NAME = "initialize-schema-20"
 
 
 class LeaseHeld(RuntimeError):
@@ -393,7 +485,7 @@ def _normalize_table_sql(statement):
 def _expected_current_tables(version):
     connection = sqlite3.connect(":memory:")
     try:
-        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA_V17 if version == 17 else SCHEMA
+        source = SCHEMA_V7 if version <= 7 else SCHEMA_V8 if version == 8 else SCHEMA_V9 if version == 9 else SCHEMA_V10 if version == 10 else SCHEMA_V11 if version == 11 else SCHEMA_V12 if version == 12 else SCHEMA_V13 if version == 13 else SCHEMA_V14 if version == 14 else SCHEMA_V15 if version == 15 else SCHEMA_V16 if version == 16 else SCHEMA_V17 if version == 17 else SCHEMA_V18 if version == 18 else SCHEMA_V19 if version == 19 else SCHEMA
         for statement in _schema_statements(source):
             connection.execute(statement)
         if version >= 7:
@@ -404,6 +496,20 @@ def _expected_current_tables(version):
         }
     finally:
         connection.close()
+
+
+def _schema_triggers(*prefixes):
+    """Normalized trigger definitions with the given name prefixes, read from the DDL itself."""
+    return {
+        re.match(r"CREATE TRIGGER (\w+) ", statement.strip()).group(1): _normalize_table_sql(statement.strip().rstrip(";"))
+        for statement in _schema_statements(SCHEMA)
+        if statement.strip().startswith(tuple("CREATE TRIGGER " + prefix for prefix in prefixes))
+    }
+
+
+_SCHEMA19_TRIGGER_PREFIXES = ("lane_identities_", "lane_tips_", "lane_owners_", "lane_assignments_", "lane_dependencies_",
+                              "lane_stage_groups_", "lane_stage_group_members_", "lane_ready_")
+_SCHEMA20_TRIGGER_PREFIXES = ("session_principals_", "lane_attributions_")
 
 
 def _validate_current_table_shape(connection, version):
@@ -487,6 +593,10 @@ def _validate_current_table_shape(connection, version):
             "trunk_candidate_failures_no_update": "create trigger trunk_candidate_failures_no_update before update on trunk_candidate_failures begin select raise(abort, 'trunk candidate failures are immutable'); end",
             "trunk_candidate_failures_no_delete": "create trigger trunk_candidate_failures_no_delete before delete on trunk_candidate_failures begin select raise(abort, 'trunk candidate failures are immutable'); end",
         })
+    if version >= 19:
+        allowed_triggers.update(_schema_triggers(*_SCHEMA19_TRIGGER_PREFIXES))
+    if version >= 20:
+        allowed_triggers.update(_schema_triggers(*_SCHEMA20_TRIGGER_PREFIXES))
     if version >= 10 and (any(item["type"] != "trigger" or item["name"] not in allowed_triggers or _normalize_table_sql(item["sql"]) != allowed_triggers[item["name"]] for item in extras) or {item["name"] for item in extras} != set(allowed_triggers)):
         raise ValueError("state database contains unsupported views or triggers")
 
@@ -639,6 +749,19 @@ def _migration_step(connection, version, migration_start=None):
             )):
                 connection.execute(statement)
         connection.execute("INSERT INTO schema_migrations(version, name) VALUES (18, ?)", (MIGRATION_NAMES[17],))
+    elif version == 18:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES_V19 - SCHEMA_TABLES_V18)
+                                            + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA19_TRIGGER_PREFIXES)
+                                            + ("CREATE UNIQUE INDEX lane_ready_open ",)):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (19, ?)", (MIGRATION_NAMES[18],))
+    elif version == 19:
+        for statement in _schema_statements(SCHEMA):
+            if statement.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {name}(" for name in SCHEMA_TABLES - SCHEMA_TABLES_V19)
+                                            + tuple("CREATE TRIGGER " + prefix for prefix in _SCHEMA20_TRIGGER_PREFIXES)):
+                connection.execute(statement)
+        connection.execute("INSERT INTO schema_migrations(version, name) VALUES (20, ?)", (MIGRATION_NAMES[19],))
     violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise ValueError(f"state database migration from schema {version} found foreign key violations")
@@ -656,7 +779,7 @@ def _validate_database(connection, allow_new=False):
         if version >= 2:
             required.update({"trusted_policies", "release_candidates", "plans", "runs", "evidence", "receipts"})
         if version >= 6:
-            required.update(SCHEMA_TABLES if version >= 18 else SCHEMA_TABLES_V17 if version == 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
+            required.update(SCHEMA_TABLES if version >= 20 else SCHEMA_TABLES_V19 if version == 19 else SCHEMA_TABLES_V18 if version == 18 else SCHEMA_TABLES_V17 if version == 17 else SCHEMA_TABLES_V16 if version == 16 else SCHEMA_TABLES_V15 if version == 15 else SCHEMA_TABLES_V14 if version == 14 else SCHEMA_TABLES_V13 if version == 13 else SCHEMA_TABLES_V12 if version == 12 else SCHEMA_TABLES_V11 if version == 11 else SCHEMA_TABLES_V10 if version == 10 else SCHEMA_TABLES_V9 if version == 9 else SCHEMA_TABLES_V7)
         if version >= 7:
             required.add("schema_migrations")
         if version >= 8:
@@ -719,6 +842,16 @@ def _validate_database(connection, allow_new=False):
             )
             if index is None or _normalize_table_sql(index["sql"]) != expected_index:
                 raise ValueError("state database reviewed provenance resolution index is missing or malformed")
+        if version >= 19:
+            index = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'lane_ready_open'"
+            ).fetchone()
+            expected_index = _normalize_table_sql(next(
+                statement.strip().rstrip(";") for statement in _schema_statements(SCHEMA)
+                if statement.strip().startswith("CREATE UNIQUE INDEX lane_ready_open ")
+            ))
+            if index is None or _normalize_table_sql(index["sql"]) != expected_index:
+                raise ValueError("state database lane readiness index is missing or malformed")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise ValueError("state database has foreign key violations")
@@ -787,7 +920,17 @@ def _validate_database(connection, allow_new=False):
                 and entries[0]["version"] == 17
                 and entries[0]["name"] == "initialize-schema-17"
             )
-            if not initialized_directly and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and not legacy_schema17_init and versions != list(range(versions[0], version + 1)):
+            legacy_schema18_init = (
+                versions == list(range(18, version + 1))
+                and entries[0]["version"] == 18
+                and entries[0]["name"] == "initialize-schema-18"
+            )
+            legacy_schema19_init = (
+                versions == list(range(19, version + 1))
+                and entries[0]["version"] == 19
+                and entries[0]["name"] == "initialize-schema-19"
+            )
+            if not initialized_directly and not legacy_schema19_init and not legacy_schema18_init and not legacy_schema7_init and not legacy_schema8_init and not legacy_schema9_init and not legacy_schema10_init and not legacy_schema11_init and not legacy_schema12_init and not legacy_schema13_init and not legacy_schema14_init and not legacy_schema15_init and not legacy_schema16_init and not legacy_schema17_init and versions != list(range(versions[0], version + 1)):
                 raise ValueError("state database migration ledger is incomplete")
             if any(
                 entry["name"] != (
@@ -803,6 +946,8 @@ def _validate_database(connection, allow_new=False):
                     else "initialize-schema-15" if legacy_schema15_init and entry["version"] == 15
                     else "initialize-schema-16" if legacy_schema16_init and entry["version"] == 16
                     else "initialize-schema-17" if legacy_schema17_init and entry["version"] == 17
+                    else "initialize-schema-18" if legacy_schema18_init and entry["version"] == 18
+                    else "initialize-schema-19" if legacy_schema19_init and entry["version"] == 19
                     else MIGRATION_NAMES.get(entry["version"] - 1)
                 )
                 for entry in entries

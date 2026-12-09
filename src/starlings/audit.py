@@ -64,6 +64,9 @@ def append(store, context, event, *, connection=None, **fields):
         },
         "git": {"operation", "refs", "digest", "status"},
         "check-evidence": {"resourceRefs", "evidenceId", "outcome"},
+        # A session token never appears in an audit event.
+        "principal-session-mint": {"sessionId", "sessionPrincipalId", "roles", "expiresAt", "harness", "outcome", "reason"},
+        "lane-attribution": {"laneId", "task", "head", "kind", "sessionId", "harness", "verdict", "outcome", "reason"},
     }
     if event not in allowed_fields or set(fields) - allowed_fields[event]:
         raise AuditFailure("audit event shape is unsupported", context)
