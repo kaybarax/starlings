@@ -1,0 +1,140 @@
+"""Policy tests for the versioned managed-lane opt-in and the default lane mode."""
+
+import copy
+import unittest
+
+from fixtures import Fixture
+from starlings import batches
+from starlings.policy import (
+    LaneMode, PolicyError, effective_targets, lane_mode, managed_topology, parse, preset, render, validate,
+)
+
+MIRROR = {"mode": "mirror", "upstream": "file:///tmp/upstream.git"}
+
+
+def managed_lanes(data, authority=None):
+    data = copy.deepcopy(data)
+    data["schema"] = 2
+    data["lanes"] = {"schema": 1, "mode": "managed"}
+    if authority is not None:
+        data["authority"] = authority
+    return data
+
+
+def trunk(data):
+    data = copy.deepcopy(data)
+    data.pop("staging")
+    data.pop("release")
+    data["schema"] = 2
+    data["managed"] = {"schema": 1, "topology": "trunk-only", "target": "main"}
+    return data
+
+
+class DefaultLaneModeTests(unittest.TestCase):
+    def test_schema1_and_schema2_without_lanes_keep_batch_lanes(self):
+        schema_one = preset("release-only")
+        schema_two = dict(copy.deepcopy(schema_one), schema=2)
+        for data in (schema_one, schema_two, dict(copy.deepcopy(schema_one), authority=MIRROR), trunk(schema_one)):
+            with self.subTest(schema=data["schema"], authority=data["authority"]["mode"], managed="managed" in data):
+                parsed = parse(render(data))
+                self.assertEqual(parsed, data)
+                self.assertNotIn("lanes", parsed)
+                mode = lane_mode(parsed)
+                self.assertIsInstance(mode, LaneMode)
+                self.assertEqual(mode, LaneMode("batch", None, "none"))
+                self.assertFalse(mode.managed)
+
+    def test_default_mirror_policy_is_unchanged_by_the_lane_mode_reader(self):
+        data = dict(preset("each-lane-release"), authority=MIRROR)
+        before = render(data)
+        self.assertEqual(lane_mode(data).mode, "batch")
+        self.assertEqual(render(data), before)
+        self.assertEqual(effective_targets(data), ("main", "dev"))
+        self.assertIsNone(managed_topology(data))
+
+
+class ManagedLaneModeTests(unittest.TestCase):
+    def test_managed_lanes_are_an_explicit_schema2_opt_in_and_roundtrip(self):
+        base = preset("each-lane-release")
+        cases = (
+            (managed_lanes(base), "authority"),
+            (managed_lanes(base, MIRROR), "mirror"),
+            (managed_lanes(trunk(base)), "authority"),
+            (managed_lanes(trunk(base), MIRROR), "mirror"),
+        )
+        for data, publication in cases:
+            with self.subTest(authority=data["authority"]["mode"], managed="managed" in data):
+                text = render(data)
+                self.assertIn('[lanes]\nschema = 1\nmode = "managed"\n', text)
+                parsed = parse(text)
+                self.assertEqual(parsed, data)
+                mode = lane_mode(parsed)
+                self.assertEqual(mode, LaneMode("managed", 1, publication))
+                self.assertTrue(mode.managed)
+
+    def test_managed_lanes_do_not_change_topology_or_targets(self):
+        base = preset("each-lane-release")
+        self.assertEqual(effective_targets(managed_lanes(base, MIRROR)), ("main", "dev"))
+        self.assertIsNone(managed_topology(managed_lanes(base)))
+        self.assertEqual(effective_targets(managed_lanes(trunk(base))), ("main",))
+        self.assertEqual(managed_topology(managed_lanes(trunk(base))).target, "main")
+
+    def test_malformed_or_unversioned_lane_selectors_fail_closed(self):
+        base = managed_lanes(preset("each-lane-release"))
+        cases = [
+            ({"schema": 1}, "required fields"),
+            ({"mode": "managed"}, "required fields"),
+            ({"schema": 1, "mode": "managed", "publish": True}, "unknown fields"),
+            ({"schema": 2, "mode": "managed"}, "only integer lanes schema version 1"),
+            ({"schema": True, "mode": "managed"}, "only integer lanes schema version 1"),
+            ({"schema": "1", "mode": "managed"}, "only integer lanes schema version 1"),
+            ({"schema": 1, "mode": "batch"}, "expected one of managed"),
+            ({"schema": 1, "mode": "mirror"}, "expected one of managed"),
+            ({"schema": 1, "mode": ""}, "expected one of managed"),
+            ("managed", "expected a table"),
+            ([], "expected a table"),
+        ]
+        for value, message in cases:
+            with self.subTest(value=value):
+                data = copy.deepcopy(base)
+                data["lanes"] = value
+                with self.assertRaisesRegex(PolicyError, message):
+                    validate(data)
+
+    def test_lane_selector_requires_policy_schema2(self):
+        data = managed_lanes(preset("each-lane-release"))
+        data["schema"] = 1
+        with self.assertRaisesRegex(PolicyError, r"lanes: the \[lanes\] selector requires policy schema 2"):
+            validate(data)
+
+    def test_managed_lane_mode_is_never_inferred(self):
+        # Neither lane-like branch names nor an upstream select managed lanes.
+        data = dict(preset("each-lane-release"), schema=2, authority=MIRROR, staging="lanes/dev")
+        self.assertEqual(lane_mode(validate(data)).mode, "batch")
+
+
+class ManagedLaneBatchRefusalTests(unittest.TestCase):
+    def test_batch_prepare_refuses_managed_lane_policy_without_writing(self):
+        policy = managed_lanes(preset("each-lane-release"))
+        policy["project"] = "fixture-project"
+        fixture = Fixture(policy=render(policy))
+        self.addCleanup(fixture.close)
+        status, failure = fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))
+        self.assertEqual(status, "invalid")
+        self.assertEqual(batches.EXIT[status], 2)
+        self.assertEqual(failure.code, "unsupported")
+        self.assertIn("managed-lane mode", str(failure))
+        self.assertEqual(failure.data, {"lanes": {"schema": 1, "mode": "managed"}})
+        with fixture.context() as ctx:
+            self.assertEqual(ctx.store.connection.execute("SELECT count(*) FROM batches").fetchone()[0], 0)
+
+    def test_batch_prepare_still_accepts_the_default_lane_mode(self):
+        fixture = Fixture()
+        self.addCleanup(fixture.close)
+        status, data = fixture.call("prepare", "b1", ["ledger"], str(fixture.authority))
+        self.assertEqual(status, "ok")
+        self.assertEqual(data["lanes"], ["ledger"])
+
+
+if __name__ == "__main__":
+    unittest.main()

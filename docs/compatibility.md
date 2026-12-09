@@ -12,7 +12,7 @@ Gate `approvals` keep their 0.2 meaning for schema-1 CI gates in cooperative mod
 
 Schema-1 opaque port bindings remain usable where their existing contract is accepted. Because Starlings cannot compare a structured base and head plan for an opaque binding, weakening detection is reported as unsupported. Unsupported is not equivalent to passed and does not manufacture a `test-weakening` result. The operator may retain the old behavior or provide a supported explicit binding through ordinary policy review. Changing the binding or its protected contract remains a protected policy change.
 
-Schema 2 introduces the `[port]` binding and the closed `[managed]` selector for managed-lane mode (see the policy and managed-lane selector rows in [versioning.md](versioning.md#versioned-surfaces)). The exact key names and validation are defined by the policy schema shipped with the implementation. Unknown schema versions, malformed values, a missing required authority mode, or a managed-lane key under an incompatible schema fail closed with an actionable diagnostic. No mode is inferred from a branch name or remote configuration.
+Schema 2 introduces the `[port]` binding, the closed `[managed]` topology selector and the closed `[lanes]` selector for managed-lane mode (see the policy, managed topology selector and managed-lane mode rows in [versioning.md](versioning.md#versioned-surfaces)). The exact key names and validation are defined by the policy schema shipped with the implementation. Unknown schema versions, malformed values, a missing required authority mode, or a managed-lane key under an incompatible schema fail closed with an actionable diagnostic. No mode is inferred from a branch name or remote configuration.
 
 ## State and receipts
 

@@ -30,6 +30,25 @@ class ManagedTopology:
     target: str
 
 
+@dataclass(frozen=True)
+class LaneMode:
+    """Explicit, versioned lane mode; ``batch`` is the unchanged 0.2 default.
+
+    ``publication`` names where lane refs live: ``none`` for batch lanes,
+    which never leave the authority's private ``refs/starlings`` namespace;
+    ``authority`` for managed lanes held by a local-bare authority; and
+    ``mirror`` for managed lanes that the authority also publishes upstream.
+    """
+
+    mode: str
+    schema: int | None
+    publication: str
+
+    @property
+    def managed(self):
+        return self.mode == "managed"
+
+
 def require(condition, path, message):
     if not condition:
         raise PolicyError(f"{path}: {message}")
@@ -70,6 +89,27 @@ def managed_topology(policy: Mapping) -> ManagedTopology | None:
     require(valid_branch_name(managed["target"]), "managed.target", "expected a valid Git branch name, for example main")
     require("staging" not in policy and "release" not in policy, "managed", "trunk-only policy must omit staging and release")
     return ManagedTopology(managed["schema"], managed["topology"], managed["target"])
+
+
+def lane_mode(policy: Mapping) -> LaneMode:
+    """Return the validated lane mode; absence of ``[lanes]`` is batch mode.
+
+    The managed-lane opt-in is orthogonal to the ``[managed]`` topology
+    selector: it chooses how lanes live and are published, not which targets
+    exist. It is never inferred from branch names or remote layout, and a
+    malformed selector is never treated as the default.
+    """
+    require(isinstance(policy, Mapping), "policy", "expected a table")
+    if "lanes" not in policy:
+        return LaneMode("batch", None, "none")
+    require(type(policy.get("schema")) is int and policy["schema"] == 2, "lanes", "the [lanes] selector requires policy schema 2")
+    lanes = policy["lanes"]
+    table(lanes, "lanes", ("schema", "mode"))
+    require(type(lanes["schema"]) is int and lanes["schema"] == 1, "lanes.schema", "only integer lanes schema version 1 is supported")
+    choice(lanes["mode"], "lanes.mode", ("managed",))
+    authority = policy.get("authority")
+    publication = "mirror" if isinstance(authority, Mapping) and authority.get("mode") == "mirror" else "authority"
+    return LaneMode(lanes["mode"], lanes["schema"], publication)
 
 
 def effective_targets(policy: Mapping) -> tuple[str, ...]:
@@ -113,9 +153,10 @@ def validate(data):
     required = ("schema", "project", "fully_verified_release", "authority", "gates", "checks", "limits")
     if not is_managed:
         required += ("staging", "release")
-    table(data, "policy", required, ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port", "retry", "managed"))
+    table(data, "policy", required, ("assembly", "selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "requires_starlings", "port", "retry", "managed", "lanes"))
     require(type(data["schema"]) is int and data["schema"] in (1, 2), "schema", "only integer schema versions 1 and 2 are supported")
     managed = managed_topology(data)
+    lane_mode(data)
     require(data["schema"] != 1 or "port" not in data, "port", "the [port] binding requires policy schema 2")
     if "port" in data:
         validate_port_binding(data)
@@ -298,7 +339,7 @@ def render(data):
         return json.dumps(item, ensure_ascii=False).replace("\x7f", "\\u007f")
     branches = () if "managed" in data else ("staging", "release")
     lines = [f"{key} = {value(data[key])}" for key in ("schema", "project", *branches, "fully_verified_release", "requires_starlings") if key in data]
-    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port", "retry", "managed") if section in data), ("limits", data["limits"])]:
+    for section, entries in [("authority", data["authority"]), *((("assembly", data["assembly"]),) if "assembly" in data else ()), *((f"gates.{name}", gate) for name, gate in data["gates"].items()), ("checks", data["checks"]), *((section, data[section]) for section in ("selection", "artifacts", "exclusive", "guest", "github", "environment", "identity", "port", "retry", "managed", "lanes") if section in data), ("limits", data["limits"])]:
         lines.extend(["", f"[{section}]"])
         lines.extend(f"{key} = {value(item)}" for key, item in entries.items())
     return "\n".join(lines) + "\n"

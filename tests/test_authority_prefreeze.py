@@ -286,9 +286,11 @@ class DesignDocumentConsistencyTests(unittest.TestCase):
 
     def test_versioning_lists_the_managed_selector_as_policy_schema_2(self):
         text = self.doc("versioning.md")
-        self.assertIn("and the closed `[managed]` selector for managed-lane mode", text)
-        self.assertIn("| Managed-lane selector |", text)
+        self.assertIn("the closed `[managed]` topology selector and the closed `[lanes]` selector for managed-lane mode", text)
+        self.assertIn("| Managed topology selector |", text)
         self.assertIn('`topology = "trunk-only"`', text)
+        self.assertIn("| Managed-lane mode |", text)
+        self.assertIn('`[lanes]` schema 1 with `mode = "managed"`', text)
 
     def test_architecture_authority_mode_matches_the_policy_vocabulary(self):
         from starlings import policy

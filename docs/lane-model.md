@@ -64,3 +64,48 @@ terminal, and the next batch prepares new lanes. Those batch lanes keep their
 existing refs (`refs/starlings/<batch>/lanes/<lane>`), commands and
 semantics. The durable lane model above is what the managed-lane mode adds;
 it does not reinterpret existing batch lanes.
+
+## Managed-lane mode is a versioned opt-in
+
+**Implemented:** policy selection and validation. **Design:** lane operations
+and publication.
+
+Managed-lane mode is selected only by the closed `[lanes]` table in policy
+schema 2:
+
+```toml
+schema = 2
+
+[lanes]
+schema = 1
+mode = "managed"
+```
+
+- **Default.** A policy without `[lanes]` keeps 0.2 batch lanes. Lane refs
+  stay in the authority's private `refs/starlings/<batch>/lanes/` namespace,
+  nothing about lanes is published, and a mirror policy keeps its 0.2
+  `authority sync`, `authority publish` and `authority discard` semantics.
+  Upgrading Starlings does not enable managed lanes.
+- **Orthogonal to topology.** `[managed]` selects the release topology (one
+  trunk target or the staging and release pair); `[lanes]` selects how lanes
+  live and are published. Managed lanes combine with either topology and
+  either authority mode.
+- **Publication.** Managed lanes are published only through the authority.
+  With `authority.mode = "local-bare"` they are authority refs only
+  (`publication = "authority"`). With `authority.mode = "mirror"` the
+  authority also publishes lane branches upstream (`publication = "mirror"`);
+  agents never push lane branches themselves, and lane-branch movement the
+  authority did not make is parked and explained, as for the release targets.
+  Branch naming and the publication and verification steps are defined with
+  their implementation.
+- **Fail closed.** Unknown fields, other `[lanes]` schema versions, other
+  modes and `[lanes]` under policy schema 1 are policy errors. Nothing infers
+  the mode from branch names, remote layout or the presence of a harness.
+- **Not yet operational.** Until managed-lane operations ship, `batch
+  prepare` refuses a managed-lane policy with exit status 2 and code
+  `unsupported` and writes nothing, so the opted-in mode is never silently
+  replaced by batch lanes.
+
+`starlings.policy.lane_mode` reads the selector and returns
+`LaneMode(mode, schema, publication)`. The tests are in
+`tests/test_lane_policy.py`.

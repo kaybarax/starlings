@@ -8,7 +8,7 @@ import socket
 
 from . import gitops, provenance, release_windows
 from .contracts import Assembly, Candidate
-from .policy import managed_topology, parse
+from .policy import lane_mode, managed_topology, parse
 from .state import prepare as prepare_state
 from .store import LeaseHeld, LeaseLost, RequestConflict, Store
 
@@ -232,6 +232,10 @@ def prepare(ctx, batch, lanes, authority, source=None):
         source = (ctx.directory / "starlings.toml").read_bytes()
     policy = parse(source.decode("utf-8"))
     digest = hashlib.sha256(source).hexdigest()
+    if lane_mode(policy).managed:
+        # Managed lanes are durable across batches; batch lanes would silently
+        # substitute the 0.2 behaviour for the opted-in mode.
+        raise Failure("invalid", "unsupported", "this policy opts in to managed-lane mode ([lanes] mode = \"managed\"), which batch prepare does not implement in this version; remove [lanes] to use batch lanes", {"lanes": dict(policy["lanes"])})
     managed = managed_topology(policy)
     if managed is None:
         staging, release = policy["staging"], policy["release"]
